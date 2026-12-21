@@ -536,6 +536,22 @@ import Foundation
     precondition(
       clean["one_shot_initramfs"] == nil && clean["initramfsFallback"] == nil
         && clean["unknown"] == nil)
+
+    // Single Boot must recompute eligibility and preserve only the original claim fields.
+    var retry = roundTrip
+    retry["boot_mode"] = "dual_boot"
+    retry["one_shot_initramfs"] = false
+    retry["initramfsFallback"] = "root-too-large"
+    retry["unknown"] = true
+    let retried = MacOSRemoval.linuxRecord(retry, bootMode: .singleBoot)
+    var expected = record
+    expected["phase"] = "removed"
+    expected["boot_mode"] = "single_boot"
+    expected["one_shot_initramfs"] = true
+    let actualJSON = try JSONSerialization.data(withJSONObject: retried, options: .sortedKeys)
+    let expectedJSON = try JSONSerialization.data(withJSONObject: expected, options: .sortedKeys)
+    precondition(actualJSON == expectedJSON)
+
     for (change, problem) in [
       (["schema": true], "unreadable"),
       (["freeSize": 123.75], "incomplete"),
