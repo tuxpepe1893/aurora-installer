@@ -231,6 +231,14 @@ class WholeDiskImage(unittest.TestCase):
                 with self.assertRaisesRegex(wd.Refusal, text):
                     wd.claim_plan(gpt, chosen, dict(record, **change), self.inspect)
 
+    def append_claim(self, start, size):
+        sector = self.gpt["sector"]
+        spec = (f"start={start // sector}, size={size // sector}, type={wd.LINUX}, "
+                f"name=\"{wd.CLAIM_NAME}\"\n")
+        subprocess.run(["sfdisk", "--quiet", "--append", self.img], input=spec, text=True,
+                       check=True)
+        self.gpt = wd.read_gpt(self.img)
+
     def test_claim_resumes_after_partition_added(self):
         """A claim that stopped after sfdisk --append finishes on the same
         partition; anything else over the range refuses."""
@@ -239,11 +247,7 @@ class WholeDiskImage(unittest.TestCase):
         gpt = wd.read_gpt(self.img)
         self.gpt = gpt
         _, start, size, _ = wd.claim_plan(gpt, chosen, record, self.inspect)
-        spec = (f"start={start // 512}, size={size // 512}, type={wd.LINUX}, "
-                f"name=\"{wd.CLAIM_NAME}\"\n")
-        subprocess.run(["sfdisk", "--quiet", "--append", self.img], input=spec, text=True,
-                       check=True)
-        self.gpt = wd.read_gpt(self.img)
+        self.append_claim(start, size)
         _, _, _, resume = wd.claim_plan(self.gpt, chosen, record, self.inspect)
         self.assertEqual((resume["start"], resume["size"]), (start, size))
         other = json.loads(json.dumps(self.gpt))
@@ -252,6 +256,19 @@ class WholeDiskImage(unittest.TestCase):
                 p["name"] = "someone else's"
         with self.assertRaisesRegex(wd.Refusal, "no longer free"):
             wd.claim_plan(other, chosen, record, self.inspect)
+
+    def test_interrupted_claim_must_match_the_whole_gap(self):
+        chosen = wd.read_chosen(self.chosen)
+        record = self.remove_macos()
+        size = record["freeSize"] - MIB
+        self.append_claim(record["freeOffset"], size)
+        with self.assertRaisesRegex(wd.Refusal, "no longer free"):
+            wd.claim_plan(self.gpt, chosen, record, self.inspect)
+        # Even if the record agrees with the short partition, removing it
+        # from the layout reveals a larger gap between the kept partitions.
+        short = dict(record, freeSize=size, removedSize=size)
+        with self.assertRaisesRegex(wd.Refusal, "no longer free"):
+            wd.claim_plan(self.gpt, chosen, short, self.inspect)
 
     def test_malformed_records_refuse(self):
         chosen = wd.read_chosen(self.chosen)
