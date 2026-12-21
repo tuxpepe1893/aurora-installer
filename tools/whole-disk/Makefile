@@ -53,7 +53,10 @@ guest-test:
 guest-restart:
 	./guest-test.sh --restart
 
+guest-restart-luks:
+	./guest-test.sh --restart-luks
+
 vm-test:
 	./vm-test.sh "$(DIR)"
 
-.PHONY: install check image-test guest-test guest-restart vm-test
+.PHONY: install check image-test guest-test guest-restart guest-restart-luks vm-test

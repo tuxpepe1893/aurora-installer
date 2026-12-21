@@ -8,12 +8,16 @@ if (( EUID == 0 )); then
   echo "Run this as an ordinary user." >&2
   exit 1
 fi
+encrypted=0
 if (( $# == 0 )); then
   restart=0
 elif (( $# == 1 )) && [[ $1 == --restart ]]; then
   restart=1
+elif (( $# == 1 )) && [[ $1 == --restart-luks ]]; then
+  restart=1
+  encrypted=1
 else
-  echo "Usage: guest-test.sh [--restart]" >&2
+  echo "Usage: guest-test.sh [--restart|--restart-luks]" >&2
   exit 1
 fi
 case $(uname -m) in
@@ -57,6 +61,9 @@ mkdir -p "$root/$stdlib"
   "$stdlib"/lib-dynload/*.so
 if (( restart )); then
   "$installer" -D "$root" -m virtio_pci virtio_blk
+  if (( encrypted )); then
+    "$installer" -D "$root" -m dm_crypt
+  fi
 else
   for name in mkfs.hfsplus fsck.hfsplus; do
     path=${HFSPLUS_BIN:-/usr/bin}/$name
@@ -93,6 +100,9 @@ cd /src/tests
 if ! grep -qw aurora_guest_phase=loop /proc/cmdline; then
   modprobe virtio_pci
   modprobe virtio_blk
+  if grep -qw aurora_guest_luks=1 /proc/cmdline; then
+    modprobe dm_crypt
+  fi
   udevadm settle
   PYTHONPATH=/src/tools/whole-disk python3 whole_disk_guest.py
   if grep -qw aurora_guest_phase=finish /proc/cmdline; then
@@ -133,7 +143,7 @@ run_guest() {
     timeout 600 "$qemu" -machine "$machine" -cpu max -accel tcg -smp 2 -m 2304 \
       -no-user-config -nodefaults -no-reboot -display none -nic none -serial stdio -monitor none \
       -kernel "$kernel" -initrd initramfs.cpio "${devices[@]}" \
-      -append "console=$console panic=1 quiet aurora_guest_test=1 aurora_guest_phase=$phase $fixture"
+      -append "console=$console panic=1 quiet aurora_guest_test=1 aurora_guest_phase=$phase aurora_guest_luks=$encrypted $fixture"
   ) | tee "$log"
   # QEMU can exit normally even if the guest panics.
   if grep -q 'Kernel panic' "$log"; then
@@ -141,6 +151,8 @@ run_guest() {
   fi
   if [[ $phase == esp || $phase == root ]]; then
     grep -Fq "test stop at table-$phase" "$log" || { echo "Missing migration stop." >&2; exit 1; }
+  fi
+  if (( restart )) && [[ $phase != finish ]]; then
     grep -Fq 'reboot: Restarting system' "$log" || { echo "Missing guest restart." >&2; exit 1; }
   elif [[ $phase == finish ]]; then
     grep -Fq 'reboot: Power down' "$log" || { echo "Missing guest shutdown." >&2; exit 1; }
@@ -169,10 +181,16 @@ devices=(
   -device "virtio-blk-pci,drive=fixture,serial=aurora-fixture,logical_block_size=4096,physical_block_size=4096"
 )
 # -no-reboot makes QEMU exit on the guest's reset. Recreate the machine
-# from scratch twice, including its kernel, RAM and initial filesystem.
+# from scratch on each boot, including its kernel, RAM and initial filesystem.
 run_guest esp "stopped after ESP switch"
 baseline=$(sed -nE 's/^FIXTURE ([0-9a-f]{64})\r?$/\1/p' "$work/esp.log")
 [[ $baseline =~ ^[0-9a-f]{64}$ ]] || { echo "Missing original GPT digest." >&2; exit 1; }
 fixture="aurora_fixture=$baseline"
 run_guest root "resumed ESP and stopped after root switch"
-run_guest finish "root resumed after second restart"
+if (( encrypted )); then
+  run_guest defer "closed LUKS2 root has a pending grow request"
+  run_guest grow "grew LUKS2 root after restart and unlock"
+  run_guest finish "LUKS2 growth survived restart, repeat claim was a no-op"
+else
+  run_guest finish "root resumed after second restart"
+fi

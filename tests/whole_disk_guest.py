@@ -35,6 +35,11 @@ def parts(disk):
     return [{k: v for k, v in p.items() if k != "node"} for p in wd.read_gpt(disk)["parts"]]
 
 
+def fixture_key():
+    # Public test material for the synthetic root. Guest RAM is lost on reset.
+    Path(KEY).write_bytes(b"aurora-guest-only")
+
+
 def unlock(node):
     wd.run(["cryptsetup", "open", "--key-file", KEY, node, MAPPER])
     return CRYPT
@@ -106,8 +111,7 @@ def populate(disk, encrypted):
     wd.run(["mkfs.vfat", "-F", "16", "-s", "1", esp["node"]])
     dev = root["node"]
     if encrypted:
-        # Public test material for a throwaway synthetic root.
-        Path(KEY).write_bytes(b"aurora-guest-only")
+        fixture_key()
         wd.run(["cryptsetup", "luksFormat", "--batch-mode", "--type", "luks2", "--pbkdf", "pbkdf2",
                 "--pbkdf-force-iterations", "10000", "--key-file", KEY, dev])
         dev = unlock(dev)
@@ -175,9 +179,11 @@ def scenario(encrypted):
 
 
 def restart(phase, cmdline):
-    """Three separate kernel boots. Only the synthetic virtio disk persists."""
+    """Only the synthetic virtio disk persists across guest resets."""
     disk = "/dev/vda"
-    assert phase in ("esp", "root", "finish")
+    encrypted = "aurora_guest_luks=1" in cmdline
+    assert phase in ("esp", "root", "finish") or (encrypted and phase in ("defer", "grow"))
+    assert not Path(CRYPT).exists()
     assert Path("/sys/block/vda/serial").read_text().strip() == "aurora-fixture"
     assert wd.run(["blockdev", "--getsize64", disk]).strip() == str(1800 << 20)
     for option in ("--getss", "--getpbsz"):
@@ -186,10 +192,14 @@ def restart(phase, cmdline):
         # Require a new marked image before partitioning, never a pre-existing GPT.
         with open(disk, "rb") as source:
             assert source.read(8192) == b"aurora-guest-fixture".ljust(8192, b"\0")
-        original, record = populate(disk, encrypted=False)
+        original, record = populate(disk, encrypted)
         with open(disk + "2", "rb") as source:
             stub = hashlib.sha256(source.read(original[1]["size"])).hexdigest()
-        baseline = json.dumps({"parts": original, "stub": stub}, sort_keys=True).encode()
+        reference = {"parts": original, "stub": stub}
+        if encrypted:
+            reference["luks"] = wd.run(["cryptsetup", "luksUUID", disk + "5"]).strip()
+            assert reference["luks"] and not Path(CRYPT).exists()
+        baseline = json.dumps(reference, sort_keys=True).encode()
         with wd.esp_mounted(disk + "3", "/run/test", write=True) as where:
             (Path(where) / "fixture.json").write_bytes(baseline)
             wd.write_atomic(str(Path(where) / wd.RECORD), dict(
@@ -206,13 +216,33 @@ def restart(phase, cmdline):
         reference = json.loads(baseline)
         original = reference["parts"]
         done = json.loads((Path(where) / wd.DONE).read_text())
-        assert (Path(where) / wd.RECORD).is_file() and done["phase"] == "moving"
+        assert done["rootFormat"] == ("crypto_LUKS" if encrypted else "btrfs")
+        if encrypted and phase in ("grow", "finish"):
+            assert not (Path(where) / wd.RECORD).exists() and done["phase"] == "claimed"
+            assert done["claimedPartitionUUID"] == original[4]["uuid"]
+        else:
+            assert (Path(where) / wd.RECORD).is_file() and done["phase"] == "moving"
+            assert not (Path(where) / wd.LUKS_GROW).exists()
     set_chosen(original[2]["uuid"])
     assert current[2]["uuid"] == original[2]["uuid"] and current[2]["start"] == 33 << 20
     for part in current:
         wd.require_geometry(disk, part)
     with open(current[1]["node"], "rb") as source:
         assert hashlib.sha256(source.read(current[1]["size"])).hexdigest() == reference["stub"]
+    if encrypted:
+        assert wd.run(["cryptsetup", "luksUUID", current[4]["node"]]).strip() == reference["luks"]
+        if phase in ("grow", "finish"):
+            # A fresh initramfs must leave the completed outer move alone.
+            final = parts(disk)
+            assert migration(disk) == 0 and parts(disk) == final
+            assert not Path(CRYPT).exists()
+            fixture_key()
+            check_result(disk, original, final, encrypted=True, grown=(phase == "finish"))
+            if phase == "grow":
+                print("PASS guest: grew LUKS2 root after restart and unlock")
+            else:
+                print("PASS guest: LUKS2 growth survived restart, repeat claim was a no-op")
+            return
     if phase == "root":
         assert done["pendingESP"]["uuid"] == original[2]["uuid"]
         assert current[4]["start"] == original[4]["start"]
@@ -226,11 +256,23 @@ def restart(phase, cmdline):
     assert migration(disk) == 0
     final = parts(disk)
     assert migration(disk) == 0 and parts(disk) == final
-    check_result(disk, original, final, encrypted=False)
-    print("PASS guest: root resumed after second restart")
+    if encrypted:
+        # Reboot before unlock to prove the deferred request survives without
+        # an open mapping, a running service or any of this boot's RAM.
+        assert phase == "defer" and not Path(CRYPT).exists()
+        with wd.esp_mounted(current[2]["node"], "/run/test") as where:
+            assert not (Path(where) / wd.RECORD).exists()
+            pending = json.loads((Path(where) / wd.LUKS_GROW).read_text())
+            assert pending == {"rootUUID": original[4]["uuid"]}
+            done = json.loads((Path(where) / wd.DONE).read_text())
+            assert done["phase"] == "claimed" and done["rootFormat"] == "crypto_LUKS"
+        print("PASS guest: closed LUKS2 root has a pending grow request")
+    else:
+        check_result(disk, original, final, encrypted=False)
+        print("PASS guest: root resumed after second restart")
 
 
-def check_result(disk, original, final, encrypted):
+def check_result(disk, original, final, encrypted, grown=False):
     root = original[4]
     expected = [dict(p) for p in original]
     for p, start in zip(expected[1:5], (17, 33, 97, 113)):
@@ -249,13 +291,18 @@ def check_result(disk, original, final, encrypted):
         room -= offset
         dev = unlock(dev)
         assert int(wd.run(["blockdev", "--getsize64", dev])) == room
-        assert btrfs_size(dev) == original[4]["size"] - offset
+        before = btrfs_size(dev)
+        assert before == (room if grown else original[4]["size"] - offset)
+        print(f"Unlocked LUKS2 Btrfs before claim: {before} of {room} bytes")
     wd.run(["mount", "-t", "btrfs", dev, "/mnt"])
     assert Path("/mnt/sentinel").read_text() == "aurora-root-sentinel\n"
     if encrypted:
         with wd.esp_mounted(esp["node"], "/run/test", write=True) as where:
             pending = Path(where) / wd.LUKS_GROW
-            assert pending.exists()
+            if grown:
+                assert not pending.exists()
+            else:
+                assert json.loads(pending.read_text()) == {"rootUUID": root["uuid"]}
             args = SimpleNamespace(chosen="/run/chosen", disk=disk, esp=where, grow_luks=True,
                                    root="/mnt", dry_run=False, yes=True)
             assert wd.cmd_claim(args) == 0
@@ -270,6 +317,9 @@ def check_result(disk, original, final, encrypted):
         assert not (Path(where) / wd.RECORD).exists()
         done = json.loads((Path(where) / wd.DONE).read_text())
         assert (done["phase"], done["claimedPartitionUUID"]) == ("claimed", root["uuid"])
+    if grown:
+        print(f"PASS guest: previously grown LUKS2 Btrfs still has {size} bytes, sentinels intact")
+        return
     case = "LUKS2 after unlock" if encrypted else "interrupted ESP switch and resume"
     print(f"PASS guest: {case}, Btrfs grew to {size} bytes, sentinels intact")
 
