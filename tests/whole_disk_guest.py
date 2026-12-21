@@ -68,6 +68,7 @@ def main():
     if phase == "loop":
         scenario(encrypted=False)
         scenario(encrypted=True)
+        encrypted_copy_space()
     else:
         restart(phase, cmdline)
 
@@ -100,6 +101,59 @@ def btrfs_size(dev):
     return int(re.search(r"^total_bytes\s+(\d+)$", sb, re.MULTILINE)[1])
 
 
+def format_encrypted(dev):
+    fixture_key()
+    wd.run(["cryptsetup", "luksFormat", "--batch-mode", "--type", "luks2", "--pbkdf", "pbkdf2",
+            "--pbkdf-force-iterations", "10000", "--key-file", KEY, dev])
+    return unlock(dev)
+
+
+def encrypted_copy_space():
+    """Test the userland shrink on a disposable encrypted 4K loop partition."""
+    image = "/tmp/shrink.img"
+    with open(image, "xb") as f:
+        f.truncate(4 << 30)
+    disk = attach(image)
+    wd.run(["sfdisk", "--quiet", disk], input="label: gpt\nstart=256, size=786432, type=linux\n")
+    wd.run(["udevadm", "settle"])
+    original = parts(disk)
+    root, = wd.read_gpt(disk)["parts"]
+    assert root["size"] == 3 << 30
+    dev = format_encrypted(root["node"])
+    wd.run(["mkfs.btrfs", "-q", "-K", dev])
+    wd.run(["mount", "-t", "btrfs", dev, "/mnt"])
+    Path("/mnt/sentinel").write_text("shrink test\n")
+    crypt = wd.root_crypt("/mnt")
+    devices = wd.btrfs_devs("/mnt")
+    minimum = wd.align_up(crypt["offset"] + devices[0]["used"] + wd.MIN_CLAIM)
+    wd.crypt_copy_space(crypt, root, minimum, devices)
+    try:
+        wd.crypt_copy_space(crypt, root, minimum - 4096, devices)
+    except wd.Refusal as error:
+        assert "Allocation exceeds" in str(error)
+    else:
+        raise AssertionError("accepted undersized copy space")
+    hole = 2 << 30
+    target = wd.crypt_fs_room(crypt, hole)
+    assert devices[0]["size"] > target
+    notes = []
+    assert wd.crypt_prepare(SimpleNamespace(root="/mnt"), dict(old=root, size=hole), crypt,
+                            lambda phase, **kw: notes.append((phase, kw))) == 0
+    assert notes == [("root-shrinking", {"shrinkTo": target}), ("root-shrunk", {})]
+    wd.run(["umount", "/mnt"])
+    wd.run(["cryptsetup", "close", MAPPER])
+    assert parts(disk) == original
+    dev = unlock(root["node"])
+    assert btrfs_size(dev) == target
+    wd.run(["mount", "-t", "btrfs", "-o", "ro", dev, "/mnt"])
+    assert Path("/mnt/sentinel").read_text() == "shrink test\n"
+    wd.run(["umount", "/mnt"])
+    wd.run(["cryptsetup", "close", MAPPER])
+    wd.run(["losetup", "-d", disk])
+    os.unlink(image)
+    print("PASS guest: encrypted copy space, shrink and reopen with unchanged GPT")
+
+
 def populate(disk, encrypted):
     wd.run(["sfdisk", "--quiet", disk], input=Path("whole_disk_guest.sfdisk").read_text())
     wd.run(["udevadm", "settle"])
@@ -111,10 +165,7 @@ def populate(disk, encrypted):
     wd.run(["mkfs.vfat", "-F", "16", "-s", "1", esp["node"]])
     dev = root["node"]
     if encrypted:
-        fixture_key()
-        wd.run(["cryptsetup", "luksFormat", "--batch-mode", "--type", "luks2", "--pbkdf", "pbkdf2",
-                "--pbkdf-force-iterations", "10000", "--key-file", KEY, dev])
-        dev = unlock(dev)
+        dev = format_encrypted(dev)
     wd.run(["mkfs.btrfs", "-q", "-K", dev])
     wd.run(["mount", "-t", "btrfs", dev, "/mnt"])
     Path("/mnt/sentinel").write_text("aurora-root-sentinel\n")

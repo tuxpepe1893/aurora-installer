@@ -151,20 +151,32 @@ class WholeDiskImage(unittest.TestCase):
         wd.container_info = self.inspect
         try:
             out = io.StringIO()
-            with contextlib.redirect_stdout(out):
+            with contextlib.redirect_stdout(out), mock.patch.object(wd, "check_removal_space") as space:
                 rc = wd.cmd_plan(a, owner=lambda node, group: {"recovery": True, "account": None,
                                                          "phase": None,
                                                          "problem": "no recovery account"})
+            space.assert_not_called()
             self.assertEqual(rc, 3)
             self.assertIn("macOS can't be removed yet: no recovery account", out.getvalue())
             out = io.StringIO()
-            with contextlib.redirect_stdout(out):
+            with contextlib.redirect_stdout(out), mock.patch.object(wd, "check_removal_space") as space:
                 rc = wd.cmd_plan(a, owner=lambda node, group: {"recovery": True, "account": "owner",
                                                          "phase": "finalized", "problem": None})
+            space.assert_called_once()
             self.assertEqual(rc, 0)
             self.assertIn("'/Volumes/Aurora/aura' remove-macos --dry-run", out.getvalue())
             self.assertIn("Owner for future startup changes: owner", out.getvalue())
             self.assertIn("Utilities → Remove macOS…", out.getvalue())
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), mock.patch.object(
+                    wd, "check_removal_space", side_effect=wd.Refusal("no copy space")):
+                rc = wd.cmd_plan(a, owner=lambda node, group: {"recovery": True, "account": "owner",
+                                                              "phase": "finalized", "problem": None})
+            self.assertEqual(rc, 3)
+            self.assertIn("Keep macOS", out.getvalue())
+            self.assertIn("no copy space", out.getvalue())
+            self.assertNotIn("remove-macos", out.getvalue())
+            self.assertNotIn("Utilities →", out.getvalue())
         finally:
             wd.container_info = orig
 
@@ -583,6 +595,50 @@ class V2Planner(unittest.TestCase):
 
     def stage(self, rows=None, v2=None, devs=("/dev/d6",), record=None):
         return wd.v2_stage(self.gpt(rows), self.chosen, record or self.record, v2, devs, self.inspect)
+
+    def test_encrypted_capacity_before_removal(self):
+        rows = dict(self.rows, macos=(513, 6144), root=(9217, 8192), recovery=(17409, 1024))
+        gpt = self.gpt(rows)
+        original = json.dumps(gpt)
+        layout = {"macos": gpt["parts"][1], "own": gpt["parts"][2], "others": []}
+        crypt = dict(node="/dev/dm-9", part="/dev/d6", offset=16 * MIB, length=(8192 - 16) * MIB)
+        limit = (6144 - 16 - 1024) * MIB
+        fs = dict(path=crypt["node"], size=crypt["length"], used=limit, devid="3")
+        minimum = subprocess.CompletedProcess([], 0, "4294967296 bytes (4.00GiB)\n", "")
+        with mock.patch.object(wd, "run", side_effect=AssertionError("unexpected command")), \
+                mock.patch.object(wd.subprocess, "run", return_value=minimum) as inspect, \
+                mock.patch.object(wd, "root_crypt", return_value=crypt), \
+                mock.patch.object(wd, "root_devices", return_value=[crypt["part"]]), \
+                mock.patch.object(wd, "stale_parts", return_value=[]) as stale, \
+                mock.patch.object(wd, "btrfs_devs", return_value=[fs]), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            wd.check_removal_space(gpt, self.chosen, layout, "/fixture")
+            self.assertEqual(inspect.call_args.args[0],
+                             ["btrfs", "inspect-internal", "min-dev-size", "--id", "3", "/fixture"])
+            self.assertIn("cannot be copied in full", out.getvalue())
+            self.assertIn(f"shrink btrfs to {(6144 - 16) * MIB:,} bytes", out.getvalue())
+            self.assertIn(f"{limit:,} bytes", out.getvalue())
+            fs["used"] += 1
+            with self.assertRaisesRegex(wd.Refusal, "Allocation exceeds this by 1 byte"):
+                wd.check_removal_space(gpt, self.chosen, layout, "/fixture")
+            stale.return_value = ["/dev/d6"]
+            with self.assertRaisesRegex(wd.Refusal, "kernel partition geometry"):
+                wd.check_removal_space(gpt, self.chosen, layout, "/fixture")
+            with self.assertRaisesRegex(wd.Refusal, "directly after"):
+                wd.check_removal_space(gpt, self.chosen, dict(layout, macos=layout["own"]), "/fixture")
+
+            # The original fixture fits in full and needs no shrink estimate.
+            stale.return_value = []
+            direct = self.gpt(dict(self.rows, macos=(513, 6144)))
+            crypt["length"] = (4096 - 16) * MIB
+            fs.update(size=crypt["length"], used=2 << 30)
+            inspect.reset_mock()
+            with contextlib.redirect_stdout(io.StringIO()) as summary:
+                wd.check_removal_space(direct, self.chosen, layout, "/fixture")
+            self.assertNotIn("cannot be copied", summary.getvalue())
+            self.assertNotIn("shrink btrfs", summary.getvalue())
+            inspect.assert_not_called()
+        self.assertEqual(original, json.dumps(gpt))
 
     def test_plan_packs_partitions_after_isc(self):
         st = self.stage()
@@ -2581,11 +2637,102 @@ class EncryptedRoot(unittest.TestCase):
     CRYPT = {"node": "/dev/dm-0", "name": "root", "part": "/dev/vda6", "offset": 16 * MIB,
              "length": 100 * 1024 * MIB}
 
+    def test_copy_space_checks_mapping_and_allocation(self):
+        crypt = self.CRYPT
+        part = dict(node=crypt["part"], size=crypt["length"] + crypt["offset"])
+        fs = dict(path=crypt["node"], size=crypt["length"], used=2 << 30)
+        hole = crypt["offset"] + (3 << 30)
+        self.assertEqual(wd.crypt_copy_space(crypt, part, hole + MIB - 1, [fs]), 3 << 30)
+        for devices in ([], [fs, fs], [dict(fs, path="/dev/dm-8")], [dict(fs, size=fs["size"] + 1)],
+                        [dict(fs, used=0)], [dict(fs, used=fs["size"] + 1)]):
+            with self.subTest(devices=devices), self.assertRaises(wd.Refusal):
+                wd.crypt_copy_space(crypt, part, hole, devices)
+        for changed in (dict(part, size=part["size"] - 1), dict(part, node="/dev/vda7")):
+            with self.assertRaises(wd.Refusal):
+                wd.crypt_copy_space(crypt, changed, hole, [fs])
+        with self.assertRaisesRegex(wd.Refusal, "1 GiB reserve"):
+            wd.crypt_copy_space(crypt, part, wd.MIN_CLAIM, [fs])
+        with self.assertRaisesRegex(wd.Refusal, "1,048,576 bytes"):
+            wd.crypt_copy_space(crypt, part, hole - 4096, [fs])
+
+    def test_minimum_shrink_bound_is_required_only_for_shrink(self):
+        target = 2 << 30
+        fs = dict(size=3 << 30, devid="4")
+        result = subprocess.CompletedProcess([], 0, f"{target} bytes (2.00GiB)\n", "")
+        with mock.patch.object(wd.subprocess, "run", return_value=result) as inspect:
+            wd.check_btrfs_shrink("/fixture", fs, fs["size"])
+            inspect.assert_not_called()
+            wd.check_btrfs_shrink("/fixture", fs, target)
+            self.assertEqual(inspect.call_args.kwargs["timeout"], 15)
+            with self.assertRaisesRegex(wd.Refusal, "exceeds the temporary shrink target"):
+                wd.check_btrfs_shrink("/fixture", fs, target - 4096)
+            for code, text, error in ((1, result.stdout, ""), (0, result.stdout, "warning"),
+                                      (0, "unknown", ""), (0, "0 bytes (0.00B)", ""),
+                                      (0, "4294967296 bytes (4.00GiB)", ""),
+                                      (0, result.stdout * 2, "")):
+                inspect.return_value = subprocess.CompletedProcess([], code, text, error)
+                with self.subTest(output=text), self.assertRaises(wd.Refusal):
+                    wd.check_btrfs_shrink("/fixture", fs, target)
+            for error in (FileNotFoundError(), subprocess.TimeoutExpired("btrfs", 15)):
+                inspect.side_effect = error
+                with self.assertRaises(wd.Refusal):
+                    wd.check_btrfs_shrink("/fixture", fs, target)
+
+    def test_shrink_confirms_fresh_device_before_and_after_resize(self):
+        crypt = self.CRYPT
+        part = dict(node=crypt["part"], size=crypt["length"] + crypt["offset"])
+        fs = dict(path=crypt["node"], size=crypt["length"], used=1 << 30, devid="3")
+        target = 3 << 30
+        st = dict(old=part, size=target + crypt["offset"])
+        a = types.SimpleNamespace(root="/fixture")
+        note = mock.Mock()
+        with mock.patch.object(wd, "crypt_problem", return_value=None), \
+                mock.patch.object(wd, "btrfs_devs", return_value=[fs]) as devices, \
+                mock.patch.object(wd, "check_btrfs_shrink") as minimum, \
+                mock.patch.object(wd, "run") as run, mock.patch.object(wd, "PROGRESS"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            minimum.side_effect = wd.Refusal("minimum unknown")
+            with self.assertRaisesRegex(wd.Refusal, "minimum unknown"):
+                wd.crypt_prepare(a, st, crypt, note)
+            minimum.assert_called_once_with(a.root, fs, target)
+            note.assert_not_called()
+            run.assert_not_called()
+            minimum.side_effect = None
+            devices.side_effect = [[fs], [dict(fs, devid="4", size=target)]]
+            with self.assertRaisesRegex(wd.Refusal, "after the resize"):
+                wd.crypt_prepare(a, st, crypt, note)
+            run.assert_called_once_with(["btrfs", "filesystem", "resize", f"3:{target}", a.root])
+            note.assert_called_once_with("root-shrinking", shrinkTo=target)
+
+    def test_allocation_growth_blocks_resize_and_frozen_copy(self):
+        crypt = self.CRYPT
+        part = dict(node=crypt["part"], size=crypt["length"] + crypt["offset"], start=MIB, uuid="U")
+        fs = dict(path=crypt["node"], size=crypt["length"], used=(2 << 30) + 1)
+        hole = crypt["offset"] + (3 << 30)
+        a = types.SimpleNamespace(root="/fixture", reboot_on_stale=True, progress_from=0)
+        plan = dict(root=dict(uuid="U", start=MIB, end=MIB + part["size"]), newRoot=dict(size=hole))
+        note = mock.Mock()
+        with mock.patch.object(wd, "crypt_problem", return_value=None), \
+                mock.patch.object(wd, "btrfs_devs", return_value=[fs]), \
+                mock.patch.object(wd, "run") as run, mock.patch.object(wd, "Direct") as direct, \
+                mock.patch.object(wd, "require_geometry"), mock.patch.object(wd, "PROGRESS"), \
+                mock.patch.object(wd, "frozen") as freeze:
+            with self.assertRaisesRegex(wd.Refusal, "Allocation exceeds"):
+                wd.crypt_prepare(a, dict(old=part, size=hole), crypt, note)
+            note.assert_not_called()
+            with self.assertRaisesRegex(wd.Refusal, "Allocation exceeds"):
+                wd.crypt_move(a, "/dev/vda", dict(parts=[part]), plan, crypt, note)
+            freeze.assert_called_once_with(a.root)
+            run.assert_not_called()
+            direct.assert_not_called()
+
     def test_move_exception_thaws_only_before_gpt_write(self):
-        part = {"node": self.CRYPT["part"], "uuid": "U", "start": 100 * MIB, "size": 50 * MIB}
+        gib = 1 << 30
+        crypt = dict(self.CRYPT, length=50 * gib - self.CRYPT["offset"])
+        part = {"node": crypt["part"], "uuid": "U", "start": 100 * gib, "size": 50 * gib}
         gpt = {"parts": [part]}
-        plan = {"root": {"uuid": "U", "start": 100 * MIB, "end": 150 * MIB},
-                "newRoot": {"start": 20 * MIB, "size": 80 * MIB}}
+        plan = {"root": {"uuid": "U", "start": 100 * gib, "end": 150 * gib},
+                "newRoot": {"start": 20 * gib, "size": 80 * gib}}
         a = types.SimpleNamespace(root="/", reboot_on_stale=True, progress_from=0)
         for failure in ("before write", "readback", "record"):
             with self.subTest(failure=failure), contextlib.ExitStack() as stack:
@@ -2596,7 +2743,7 @@ class EncryptedRoot(unittest.TestCase):
                     self.assertIn(signal.SIGTERM, signal.pthread_sigmask(signal.SIG_BLOCK, []))
                     if failure == "readback":
                         raise wd.Refusal(failure)
-                    return {"parts": [dict(part, start=20 * MIB, size=130 * MIB)]}
+                    return {"parts": [dict(part, start=20 * gib, size=130 * gib)]}
 
                 def note(phase, **kw):
                     if phase == "moved-root":
@@ -2606,7 +2753,8 @@ class EncryptedRoot(unittest.TestCase):
                 stack.enter_context(mock.patch.dict(os.environ, {wd.TEST_NO_RESTART: ""}))
                 stack.enter_context(mock.patch.object(wd, "require_geometry"))
                 stack.enter_context(mock.patch.object(wd, "crypt_problem", return_value=None))
-                stack.enter_context(mock.patch.object(wd, "btrfs_devs", return_value=[{"size": MIB}]))
+                fs = dict(size=MIB, used=MIB, path=crypt["node"])
+                stack.enter_context(mock.patch.object(wd, "btrfs_devs", return_value=[fs]))
                 stack.enter_context(mock.patch.object(wd, "disk_locked", contextlib.nullcontext))
                 dev = stack.enter_context(mock.patch.object(wd, "Direct")).return_value
                 dev.copy.return_value = dev.sha256.return_value = "hash"
@@ -2619,11 +2767,11 @@ class EncryptedRoot(unittest.TestCase):
                 thaw = stack.enter_context(mock.patch.object(wd, "thaw"))
                 restart = stack.enter_context(mock.patch.object(wd, "restart_now"))
                 if failure == "record":
-                    self.assertEqual(wd.crypt_move(a, "/dev/vda", gpt, plan, self.CRYPT, note), 3)
+                    self.assertEqual(wd.crypt_move(a, "/dev/vda", gpt, plan, crypt, note), 3)
                     self.assertIn("Couldn't record the root move", err.getvalue())
                 else:
                     with self.assertRaisesRegex(wd.Refusal, failure):
-                        wd.crypt_move(a, "/dev/vda", gpt, plan, self.CRYPT, note)
+                        wd.crypt_move(a, "/dev/vda", gpt, plan, crypt, note)
                 self.assertEqual(thaw.call_count, int(failure == "before write"))
                 self.assertEqual(restart.call_count, int(failure != "before write"))
                 self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, []), mask)

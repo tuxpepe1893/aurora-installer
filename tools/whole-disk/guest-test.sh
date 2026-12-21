@@ -163,7 +163,7 @@ run_guest() {
 }
 
 if (( ! restart )); then
-  run_guest loop loop-media dual-boot "interrupted ESP switch" "LUKS2 after unlock" "all scenarios"
+  run_guest loop loop-media dual-boot "interrupted ESP switch" "LUKS2 after unlock" "encrypted copy space" "all scenarios"
   exit 0
 fi
 
