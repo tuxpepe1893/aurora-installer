@@ -1626,7 +1626,8 @@ exit "${FAKE_RC:-0}"
         script = script.replace("/dev/kmsg", "/dev/null")
         hook = os.path.join(root, "hook.sh")
         with open(hook, "w") as f:
-            f.write('die() { echo HOOK_DIED >&2; exit 1; }\n' + script)
+            f.write(script)
+        os.chmod(hook, 0o755)
         env = dict(os.environ, COUNTER=counter, FAKE_RC="0")
         return hook, run_dir, counter, env, script
 
@@ -1787,23 +1788,25 @@ exit "${FAKE_RC:-0}"
                     self.assertEqual(f.read().strip(), "1")
 
     def test_dracut_hook_delegates_to_the_shared_runner_and_dies_closed(self):
-        with tempfile.TemporaryDirectory() as d:
-            runner = os.path.join(d, "runner")
-            with open(runner, "w") as f:
-                f.write("#!/bin/bash\nexit 4\n")
-            os.chmod(runner, 0o755)
-            source = os.path.join(HERE, "..", "tools", "whole-disk", "dracut",
-                                  "90aurora-whole-disk", "aurora-whole-disk-initramfs.sh")
-            with open(source) as f:
-                script = f.read()
-            self.assertIn("/usr/lib/aurora-whole-disk/initramfs-runner", script)
-            script = script.replace("/usr/lib/aurora-whole-disk/initramfs-runner", runner)
-            hook = os.path.join(d, "dracut-hook")
-            with open(hook, "w") as f:
-                f.write("die() { echo HOOK_DIED >&2; exit 1; }\n" + script)
-            result = subprocess.run(["bash", hook], capture_output=True, text=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("HOOK_DIED", result.stdout + result.stderr)
+        source = os.path.join(HERE, "..", "tools", "whole-disk", "dracut",
+                              "90aurora-whole-disk", "aurora-whole-disk-initramfs.sh")
+        with open(source) as f:
+            script = f.read()
+        self.assertIn("/usr/lib/aurora-whole-disk/initramfs-runner", script)
+        for code in ("3", "4"):
+            with self.subTest(rc=code):
+                runner, _, counter, env, _ = self.hook_fixture()
+                env["FAKE_RC"] = code
+                hook = script.replace("/usr/lib/aurora-whole-disk/initramfs-runner", '"$RUNNER"')
+                env["RUNNER"] = runner
+                result = subprocess.run(
+                    ["bash", "-c", "die() { echo HOOK_DIED >&2; exit 1; }\n" + hook],
+                    env=env, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("HOOK_DIED", result.stdout + result.stderr)
+                self.assertIn("hook line one", result.stdout + result.stderr)
+                with open(counter) as f:
+                    self.assertEqual(f.read().strip(), "1")
 
 
 class MkinitcpioInitramfs(unittest.TestCase):
