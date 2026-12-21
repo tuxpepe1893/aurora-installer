@@ -31,6 +31,21 @@ final class InstallerViewStateTests: XCTestCase {
     PreviewSimulation.tools = nil
   }
 
+  /// The masthead's Mac glyph matches Stage 1's: the shared SF Symbol,
+  /// size and weight, in the shared square box.
+  func testMachineGlyphIsStageOnesSymbol() {
+    let laptop = RecoveryMachineGlyph(machineName: "MacBook Pro (14-inch, M4 Pro, 2024)")
+    XCTAssertEqual(laptop.symbolName, "laptopcomputer")
+    XCTAssertNotNil(laptop.image)
+    laptop.layoutSubtreeIfNeeded()
+    // The frame is the box, as Stage 1's `.frame(width:height:)` is.
+    XCTAssertEqual(laptop.fittingSize.width, CGFloat(AuroraDesign.MachineGlyph.box))
+    XCTAssertEqual(laptop.fittingSize.height, CGFloat(AuroraDesign.MachineGlyph.box))
+    XCTAssertEqual(RecoveryMachineGlyph(machineName: "Mac mini (2023)").symbolName, "macmini")
+    XCTAssertEqual(RecoveryMachineGlyph(machineName: "Mac Studio").symbolName, "macstudio")
+    XCTAssertEqual(RecoveryMachineGlyph(machineName: "Mac").symbolName, "desktopcomputer")
+  }
+
   override func tearDown() {
     if let window {
       if let sheet = window.attachedSheet { window.endSheet(sheet) }

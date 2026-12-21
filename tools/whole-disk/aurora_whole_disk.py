@@ -547,14 +547,7 @@ def root_devices(root, disk=None, crypt=None):
     if fstype != "btrfs":
         raise Refusal(f"The root file system is {fstype or 'unknown'}, not btrfs: {PRODUCT} can only "
                       "add space to a btrfs root. The freed space stays free.")
-    devs = []
-    for line in run(["btrfs", "filesystem", "show", root]).splitlines():
-        line = line.strip()
-        if line.startswith("devid") and " path " in line:
-            # btrfs keeps the path it was given, e.g. /dev/disk/by-uuid/...
-            devs.append(os.path.realpath(line.split(" path ", 1)[1].strip()))
-    if not devs:
-        raise Refusal("Couldn't list the root file system's devices.")
+    devs = [d["path"] for d in btrfs_devs(root)]
     if crypt and devs == [crypt["node"]]:
         devs = [os.path.realpath(crypt["part"])]
     for d in devs:
@@ -620,6 +613,12 @@ def cmd_plan(a, owner=owner_state):
         print(f"\nmacOS can't be removed yet: {state['problem']}.\nDry run: nothing was changed.")
         return 3
     if layout["macos"]:
+        try:
+            check_removal_space(gpt, chosen, layout)
+        except Refusal as error:
+            print(f"\nKeep macOS. Can't confirm space for migration: {error}\n"
+                  "Dry run: nothing was changed.")
+            return 3
         print("\nTo remove macOS: shut down, press and hold the power button until "
               "“Loading startup options” appears, choose Options, open Terminal "
               "(Utilities → Terminal) and run:\n"
@@ -780,6 +779,24 @@ def v2_plan(parts, to, root_start):
             "newRoot": {"start": root_start, "size": root["start"] - root_start}}
 
 
+def initial_move_plan(parts, devs, to, root_start):
+    """Shared no-overlap checks before removal and on the first move."""
+    order = [parts["stub"], parts["esp"], parts["boot"]] + parts["roots"]
+    for a, b in zip(order, order[1:]):
+        if b["start"] - (a["start"] + a["size"]) >= MIB:
+            raise Refusal(f"{a['node']} and {b['node']} aren't next to each other.")
+    if len(parts["roots"]) != 1 or parts["roots"][0]["node"] not in devs or len(devs) != 1:
+        raise Refusal("The btrfs root isn't on exactly one partition after /boot.")
+    for k in MOVED:
+        if to[k] + parts[k]["size"] > parts[k]["start"]:
+            raise Refusal(f"The {MOVE_NAMES[k]} is bigger than the space macOS had; its copy "
+                          "would overlap it.")
+    plan = v2_plan(parts, to, root_start)
+    if plan["newRoot"]["size"] < MIN_CLAIM:
+        raise Refusal("Less than 1 GiB would be left for the root; nothing to claim.")
+    return plan
+
+
 def v2_stage(gpt, chosen, record, v2, devs, inspect=None):
     """Where a one-root-partition claim stands, from the disk. `v2` is the
     claimed.json of an earlier v2 claim of the same removal (else None),
@@ -795,23 +812,11 @@ def v2_stage(gpt, chosen, record, v2, devs, inspect=None):
     if pending != list(MOVED[len(MOVED) - len(pending):]):
         raise Refusal("The startup container, EFI partition and /boot aren't where a claim "
                       "would have left them; nothing was changed.")
-    order = [parts["stub"], parts["esp"], parts["boot"]] + parts["roots"]
     isc_end = parts["isc"]["start"] + parts["isc"]["size"]
     if len(pending) == len(MOVED):
         if isc_end != lo or lo + n != parts["stub"]["start"]:
             raise Refusal("The space Recovery freed isn't directly before the startup container.")
-        for a, b in zip(order, order[1:]):
-            if b["start"] - (a["start"] + a["size"]) >= MIB:
-                raise Refusal(f"{a['node']} and {b['node']} aren't next to each other.")
-        if len(parts["roots"]) != 1 or parts["roots"][0]["node"] not in devs or len(devs) != 1:
-            raise Refusal("The btrfs root isn't on exactly one partition after /boot.")
-        for k in MOVED:
-            if to[k] + parts[k]["size"] > parts[k]["start"]:
-                raise Refusal(f"The {MOVE_NAMES[k]} is bigger than the space macOS had; its copy "
-                              "would overlap it.")
-        plan = v2_plan(parts, to, root_start)
-        if plan["newRoot"]["size"] < MIN_CLAIM:
-            raise Refusal("Less than 1 GiB would be left for the root; nothing to claim.")
+        plan = initial_move_plan(parts, devs, to, root_start)
         if v2 is not None and v2.get("v2") != plan:
             raise Refusal("claimed.json has another plan than this disk gives; nothing was changed.")
         return {"stage": "initial", "plan": plan, "next": "stub"}
@@ -1517,12 +1522,31 @@ def kick_mountinfo(run_dir):
 
 def btrfs_devs(root):
     """devid, size, used (allocated) and path of each device of the btrfs at `root`."""
-    out = []
+    # An inaccessible device can still appear in a successful listing as
+    # size 0 used 0 path /dev/... MISSING. Neither a shrink nor an encrypted
+    # copy may use that geometry. Never ignore an unrecognised second row.
+    out, expected = [], None
+    error = "Couldn't verify all btrfs root devices and their allocation."
     for line in run(["btrfs", "filesystem", "show", "--raw", root]).splitlines():
-        m = re.match(r"\s*devid\s+(\d+)\s+size\s+(\d+)\s+used\s+(\d+)\s+path\s+(\S+)", line)
-        if m:
-            out.append({"devid": m.group(1), "size": int(m.group(2)), "used": int(m.group(3)),
-                        "path": os.path.realpath(m.group(4))})
+        line = line.strip()
+        if line.startswith("Total devices"):
+            count = re.match(r"Total devices\s+(\d+)\b", line)
+            if not count or expected is not None:
+                raise Refusal(error)
+            expected = int(count[1])
+        if not line.startswith("devid"):
+            continue
+        m = re.fullmatch(r"devid\s+(\d+)\s+size\s+(\d+)\s+used\s+(\d+)\s+path\s+(/\S+)", line)
+        if not m:
+            raise Refusal(error)
+        devid, size, used, path = m[1], int(m[2]), int(m[3]), os.path.realpath(m[4])
+        if not path.startswith("/dev/") or not size or used > size:
+            raise Refusal(error)
+        if any(d["devid"] == devid or d["path"] == path for d in out):
+            raise Refusal(error)
+        out.append({"devid": devid, "size": size, "used": used, "path": path})
+    if (expected is not None and expected != len(out)) or not any(d["used"] for d in out):
+        raise Refusal(error)
     return out
 
 
@@ -1604,17 +1628,100 @@ def crypt_fs_room(crypt, hole):
     return max(0, (hole - crypt["offset"]) // MIB * MIB)
 
 
-def crypt_problem(root, crypt, part, hole):
-    """Why an encrypted root can't be moved into `hole` bytes before it, or
-    None. The partition keeps its table entry (GPT UUID, number, name), so
-    nothing that names it has to change."""
-    devs = btrfs_devs(root)
+def crypt_copy_space(crypt, part, hole, devs):
+    """Check copy geometry and the user's actual Btrfs allocation.
+
+    Check again under freeze before copying or just before a resize. The
+    amount to copy depends on the filesystem size, while the safe shrink
+    limit depends on allocated chunks, including duplicated metadata.
+    """
     if len(devs) != 1 or devs[0]["path"] != crypt["node"]:
-        return "the btrfs root isn't on exactly the one encrypted volume"
+        raise Refusal("the btrfs root isn't on exactly the one encrypted volume")
     if os.path.realpath(crypt["part"]) != os.path.realpath(part["node"]):
-        return f"the encrypted volume is on {crypt['part']}, not on {part['node']}"
-    if crypt["offset"] + crypt["length"] > part["size"]:
-        return "the encrypted volume is bigger than its partition"
+        raise Refusal(f"the encrypted volume is on {crypt['part']}, not on {part['node']}")
+    fs = devs[0]
+    if not (0 <= crypt["offset"] and 0 < fs["used"] <= fs["size"] <= crypt["length"]
+            and crypt["offset"] + crypt["length"] <= part["size"]):
+        raise Refusal("the encrypted volume and btrfs geometry disagree")
+    room = crypt_fs_room(crypt, hole)
+    if room <= MIN_CLAIM:
+        raise Refusal("the aligned copy space cannot hold the encrypted root and 1 GiB reserve")
+    if not root_fits(fs["used"], room):
+        limit = room - MIN_CLAIM
+        excess = fs["used"] - limit
+        raise Refusal(f"btrfs has {fs['used']:,} allocated bytes. The maximum after allowing "
+                      f"for the encrypted data offset, alignment and 1 GiB reserve is {limit:,}. "
+                      f"Allocation exceeds this by {excess:,} {'byte' if excess == 1 else 'bytes'}. "
+                      "Free space reported by df does not measure allocated chunks.")
+    return room
+
+
+def check_btrfs_shrink(root, fs, target):
+    """A second, independent lower bound before recommending a shrink.
+
+    Allocation alone does not describe where the chunks are. Never issue
+    a trial resize to find out whether they can be relocated.
+    """
+    if fs["size"] <= target:
+        return
+    argv = ["btrfs", "inspect-internal", "min-dev-size", "--id", fs["devid"], root]
+    try:
+        result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                env=dict(os.environ, LC_ALL="C"), timeout=15)
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as error:
+        raise Refusal("couldn't query the minimum btrfs device size") from error
+    size = re.fullmatch(r"([1-9][0-9]{0,19}) bytes \([^()\n]+\)", result.stdout.strip())
+    if result.returncode or result.stderr.strip() or not size or int(size[1]) > fs["size"]:
+        raise Refusal("couldn't verify the minimum btrfs device size")
+    minimum = int(size[1])
+    if minimum > target:
+        raise Refusal(f"the btrfs minimum device size of {minimum:,} bytes exceeds "
+                      f"the temporary shrink target of {target:,} bytes")
+
+
+def check_removal_space(gpt, chosen, layout, root="/"):
+    """Model the gap without writing a removal record or moving any data."""
+    crypt = root_crypt(root)
+    devs = root_devices(root, gpt["disk"], crypt)
+    if not crypt:
+        # An unencrypted Btrfs root also supports the second-device path.
+        return
+    if gpt["parts"][1]["uuid"] != layout["macos"]["uuid"]:
+        raise Refusal("the macOS container is not directly after the iSC container")
+    if stale_parts(gpt["disk"], gpt, {p["uuid"] for p in gpt["parts"]}):
+        raise Refusal("the kernel partition geometry differs from the GPT")
+    # Project just the reviewed macOS extent out of the table in memory.
+    kept = dict(gpt, parts=gpt["parts"][:1] + gpt["parts"][2:])
+    parts = v2_parts(kept, layout, chosen, devs)
+    plan = initial_move_plan(parts, devs, *move_targets(parts))
+    part = parts["roots"][0]
+    hole = plan["newRoot"]["size"]
+    print(f"Encrypted root copy space: {hole:,} bytes after partition alignment.")
+    if part["size"] > hole:
+        print(f"The {part['size']:,}-byte partition cannot be copied in full. "
+              f"The copy is {part['size'] - hole:,} bytes too large.")
+    print(f"Encrypted data offset: {crypt['offset']:,} bytes. "
+          f"Aligned filesystem capacity: {crypt_fs_room(crypt, hole):,} bytes.")
+    devices = btrfs_devs(root)
+    room = crypt_copy_space(crypt, part, hole, devices)
+    fs = devices[0]
+    print(f"Btrfs has {fs['used']:,} allocated bytes. The limit with 1 GiB reserved "
+          f"is {room - MIN_CLAIM:,} bytes.")
+    if crypt_need(crypt, fs["size"], part["size"]) > hole:
+        check_btrfs_shrink(root, fs, room)
+        print(f"The move would need to shrink btrfs to {room:,} bytes temporarily. "
+              "Space alone does not guarantee a successful resize.")
+
+
+def crypt_problem(root, crypt, part, hole):
+    """Why an encrypted root can't be moved into the gap, or None."""
+    try:
+        devices = btrfs_devs(root)
+        room = crypt_copy_space(crypt, part, hole, devices)
+        if crypt_need(crypt, devices[0]["size"], part["size"]) > hole:
+            check_btrfs_shrink(root, devices[0], room)
+    except Refusal as error:
+        return str(error)
     try:
         with open("/proc/swaps") as f:
             swaps = f.read()
@@ -1624,9 +1731,6 @@ def crypt_problem(root, crypt, part, hole):
     problem = swap_problem(swaps, file_device, {crypt["node"]})
     if problem:
         return problem
-    if not root_fits(devs[0]["used"], crypt_fs_room(crypt, hole)):
-        return (f"the root holds {gb(devs[0]['used'])} and the space macOS had is {gb(hole)}, "
-                "too little to copy it there")
     return None
 
 
@@ -1726,8 +1830,9 @@ def crypt_move(a, disk, gpt, plan, crypt, note):
     note("moving-root")
     PROGRESS.say(a.progress_from, f"Moving {PRODUCT} into the space macOS had. {KEEP_ON}.")
     with frozen(a.root) as switching:
-        fs = btrfs_devs(a.root)[0]
-        need = crypt_need(crypt, fs["size"], part["size"])
+        devices = btrfs_devs(a.root)
+        crypt_copy_space(crypt, part, new["size"], devices)
+        need = crypt_need(crypt, devices[0]["size"], part["size"])
         if need > new["size"]:
             raise TooBig(f"The encrypted root ({gb(need)}) is bigger than the space macOS had "
                          f"({gb(new['size'])}).")
@@ -1775,18 +1880,23 @@ def crypt_prepare(a, st, crypt, note):
     if problem:
         raise Refusal(f"The encrypted root can't be moved: {problem}. The space macOS had "
                       "stays free.")
-    fs = btrfs_devs(a.root)[0]
+    devices = btrfs_devs(a.root)
+    target = crypt_copy_space(crypt, part, hole, devices)
+    fs = devices[0]
     if crypt_need(crypt, fs["size"], part["size"]) > hole:
-        target = crypt_fs_room(crypt, hole)
+        # Bind the shrink estimate to the fresh device ID used by resize.
+        check_btrfs_shrink(a.root, fs, target)
         print(f"Makes the root file system smaller for now ({gb(fs['size'])} -> {gb(target)}) so "
               "its encrypted partition fits into the space macOS had; this can take a while.",
               flush=True)
         note("root-shrinking", shrinkTo=target)
         PROGRESS.say(None, f"Making room to move {PRODUCT}. {KEEP_ON}.")
         run(["btrfs", "filesystem", "resize", f"{fs['devid']}:{target}", a.root])
-        got = btrfs_devs(a.root)[0]["size"]
-        if got > target:
-            raise Refusal(f"btrfs is {got} bytes, not {target}; nothing more was changed.")
+        resized = btrfs_devs(a.root)
+        crypt_copy_space(crypt, part, hole, resized)
+        got = resized[0]["size"]
+        if resized[0]["devid"] != fs["devid"] or got > target:
+            raise Refusal("the btrfs device or size changed unexpectedly after the resize")
         note("root-shrunk")
     print("Restart: the encrypted root moves into the space macOS had at the next start "
           "(aurora-whole-disk-move.service) and grows to the whole of it after that.")

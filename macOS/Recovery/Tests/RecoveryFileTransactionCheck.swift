@@ -75,6 +75,16 @@ struct AccountSetupFailure: Error {
     try newTransaction.commit()
     let newStatus = try Data(contentsOf: newSnapshot.appendingPathComponent("status"))
     precondition(newStatus == Data("committed\n".utf8))
+    // Explicit mode sets world-readable boot copies even under a restrictive umask.
+    let previousUmask = umask(0o077)
+    defer { _ = umask(previousUmask) }
+    let protectedFile = root.appendingPathComponent("protected.bin")
+    try RecoveryFileTransaction.write(Data("secret".utf8), to: protectedFile)
+    precondition(lstat(protectedFile.path, &info) == 0 && (info.st_mode & 0o7777) == 0o600)
+    let readableFile = root.appendingPathComponent("boot.bin")
+    try RecoveryFileTransaction.write(
+      Data("stage1".utf8), to: readableFile, protect: false, mode: 0o644)
+    precondition(lstat(readableFile.path, &info) == 0 && (info.st_mode & 0o7777) == 0o644)
     print(
       "PASS file rollback bytes, original absence, mode, interruption resume and target binding")
   }

@@ -259,7 +259,8 @@
         (
           try tree.exists("Library"),
           try tree.read(
-            ["Finish Installation.app", "Contents", "Resources", "boot.bin"], limit: 64 << 20)
+            ["Finish Installation.app", "Contents", "Resources", "boot.bin"],
+            limit: RemovalEvidence.maximumStubBootObjectBytes)
         )
       }
       return RemovalEvidence(
@@ -744,6 +745,10 @@
         let next = openat(directory, component, flags)
         if next < 0 {
           if errno == ENOENT || (allowPermissionDenied && errno == EACCES) { return nil }
+          if errno == EACCES {
+            throw RemovalFailure(
+              message: "\(path) couldn’t be read safely.", permissionDenied: true)
+          }
           throw Self.failure(path)
         }
         var info = stat()
@@ -761,6 +766,7 @@
         defer { close(next) }
         guard info.st_size >= 0, info.st_size <= off_t(limit) else { throw Self.failure(path) }
         var data = Data()
+        if info.st_size > 0 { data.reserveCapacity(Int(info.st_size)) }
         var buffer = [UInt8](repeating: 0, count: 1 << 16)
         while true {
           let count = Darwin.read(next, &buffer, buffer.count)

@@ -120,6 +120,8 @@
     let message: String
     /// The message already says what changed, so nothing is appended to it.
     var complete = false
+    /// Opening a file failed with EACCES in an unprivileged scan.
+    var permissionDenied = false
     var errorDescription: String? { message }
   }
 

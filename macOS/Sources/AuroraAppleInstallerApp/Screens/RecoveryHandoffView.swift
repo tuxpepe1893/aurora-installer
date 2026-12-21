@@ -9,16 +9,16 @@ struct RecoveryHandoffView: View {
   var selection = AuroraInstallationSelection()
   var device: MacHeaderDisplay = .unknown
   var onReinstall: (() -> Void)? = nil
-  /// Reports the steps', the dialog's and the footer note's frames in the
-  /// window, for layout tests.
+  /// Reports the art's, the steps', the dialog's and the footer note's frames
+  /// in the window, for layout tests.
   var onLayoutFrame: ((String, CGRect) -> Void)? = nil
   @State private var busy = false
   @State private var failure: String?
   /// A declined shutdown is an instruction, not a failure: a caption.
   @State private var shutdownNote: String?
-  /// The "Shut down this Mac now?" dialog, overlaid low over the page. It
-  /// is up when the page opens; Cancel puts it away and Shut Down… in the
-  /// footer brings it back.
+  /// The "Shut down this Mac now?" dialog, low in the window, under the art
+  /// and the steps. It is up when the page opens; Cancel puts it away and
+  /// Shut Down… in the footer brings it back.
   @State private var showingShutdownConfirmation = true
   @State private var showingShutdownPreview = false
   @State private var showingFailure = false
@@ -98,28 +98,26 @@ struct RecoveryHandoffView: View {
     InstallerPage(
       header: InstallerPageHeader(device: device), step: .restart, centersContent: true
     ) {
-      // The steps start level with the art, and the block keeps a gap
-      // under it. The dialog sits over the art's lower part, so step 3 stays
-      // clear of it and of the footer at every window size.
-      HStack(alignment: .top, spacing: Space.xxl) {
-        art
-          .overlay(alignment: .bottom) {
-            if showingShutdownConfirmation {
-              shutdownDialog
-                .reportingFrame("handoff-dialog", to: onLayoutFrame)
-                // Over the art, covering part of it on purpose, as mocked.
-                .padding(Space.l)
-                .transition(
-                  reduceMotion
-                    ? AnyTransition.opacity
-                    : AnyTransition.opacity.combined(with: .move(edge: .bottom)))
-            }
-          }
-        instructions
-          .reportingFrame("handoff-steps", to: onLayoutFrame)
+      // The steps start level with the art, and the room under them is the
+      // dialog's: on a short window the art gets smaller so neither it nor
+      // step 3 meets the dialog. The room stays when the dialog goes away,
+      // so the page doesn't jump. A page with a long warning takes the room
+      // it needs from the dialog's, never from the steps.
+      VStack(spacing: 0) {
+        HStack(alignment: .top, spacing: Space.xxl) {
+          art
+            .reportingFrame("handoff-art", to: onLayoutFrame)
+            // Outermost, or the row splits its width evenly.
+            .layoutPriority(1)
+          instructions
+            .reportingFrame("handoff-steps", to: onLayoutFrame)
+        }
+        .frame(maxWidth: .infinity)
+        Color.clear
+          .frame(minHeight: Space.xl, maxHeight: Self.dialogRoom)
+          .layoutPriority(1)
+          .accessibilityHidden(true)
       }
-      .frame(maxWidth: .infinity)
-      .padding(.bottom, Space.xl)
     } note: {
       Text(shutdownNote ?? Copy.notReady)
         .reportingFrame("handoff-note", to: onLayoutFrame)
@@ -137,6 +135,18 @@ struct RecoveryHandoffView: View {
         Button(PlainLanguage.recoveryShutDown) { presentDialog() }
           .auroraPrimaryButton().keyboardShortcut(.defaultAction).disabled(busy)
           .focused($shutDownButtonFocused)
+      }
+    }
+    .overlay(alignment: .bottom) {
+      // Low in the window: under the art and the steps, above the footer.
+      if showingShutdownConfirmation {
+        shutdownDialog
+          .reportingFrame("handoff-dialog", to: onLayoutFrame)
+          .padding(.bottom, Self.dialogBottom)
+          .transition(
+            reduceMotion
+              ? AnyTransition.opacity
+              : AnyTransition.opacity.combined(with: .move(edge: .bottom)))
       }
     }
     .animation(
@@ -166,7 +176,11 @@ struct RecoveryHandoffView: View {
   /// The Mac's power button, drawn, with a soft pulse around the key.
   private var art: some View {
     PowerButtonArt(family: guide, glow: flavour.palette.accent.color)
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      // Capped inside the ratio, so a smaller picture leaves its room to
+      // the steps instead of sitting in a wide empty frame.
+      .frame(
+        maxWidth: Self.artWidth, maxHeight: Self.artWidth / PowerButtonArt.notebook.aspectRatio
+      )
       .aspectRatio(PowerButtonArt.notebook.aspectRatio, contentMode: .fit)
       .padding(.top, Space.m)
       .background(flavour.palette.surface.color)
@@ -178,8 +192,6 @@ struct RecoveryHandoffView: View {
               ? flavour.palette.strongBorder.color : flavour.palette.border.color,
             lineWidth: contrast == .increased ? 1.5 : 1)
       )
-      .frame(maxWidth: 470)
-      .layoutPriority(1)
   }
 
   private var instructions: some View {
@@ -215,6 +227,18 @@ struct RecoveryHandoffView: View {
     .frame(maxWidth: .infinity, alignment: .leading)
   }
 
+  /// The art's width on a window with room for it.
+  static let artWidth: CGFloat = 470
+  /// From the dialog's bottom edge to the window's: above the footer.
+  static let dialogBottom = Space.xxl * 3
+  /// The room the page keeps between its content and the footer: the dialog
+  /// at its tallest (a name that takes two lines) and the gap above it.
+  static let dialogRoom: CGFloat = 172
+  /// The dialog's width. The window is never narrower than 800.
+  static let dialogWidth: CGFloat = 460
+  /// The room inside the dialog's edge, all round.
+  static let dialogPadding = Space.xl
+
   /// The confirmation, drawn as the mockups' small dialog. Shutting down
   /// isn't destructive, so Shut Down takes Return and Escape cancels.
   private var shutdownDialog: some View {
@@ -222,7 +246,7 @@ struct RecoveryHandoffView: View {
       BrandImage(flavour.logo, in: flavour.logoSubdirectory)
         .frame(width: 32, height: 32)
         .accessibilityHidden(true)
-      VStack(alignment: .leading, spacing: Space.xs) {
+      VStack(alignment: .leading, spacing: Space.s) {
         Text(Copy.dialogTitle)
           .font(InstallerTheme.heading)
           .accessibilityAddTraits(.isHeader)
@@ -245,11 +269,12 @@ struct RecoveryHandoffView: View {
             .auroraPrimaryButton(size: .regular)
             .disabled(busy)
         }
-        .padding(.top, Space.s)
+        .padding(.top, Space.m)
       }
     }
-    .padding(Space.l + Space.xs)
-    .frame(maxWidth: 460)
+    .padding(Self.dialogPadding)
+    .frame(width: Self.dialogWidth)
+    .fixedSize(horizontal: false, vertical: true)
     .background {
       let shape = RoundedRectangle(cornerRadius: InstallerTheme.cardRadius, style: .continuous)
       if reduceTransparency {

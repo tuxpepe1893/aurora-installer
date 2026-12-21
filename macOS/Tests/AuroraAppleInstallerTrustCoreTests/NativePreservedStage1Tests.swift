@@ -117,6 +117,45 @@
           installed, espUUID: uuid, allowDifferentStage1Code: true))
     }
 
+    func testSameDistroResetWithEarlierValidStage1AsksForBootLoaderUpdate() async throws {
+      var plan = try await NativeESPFileTests.plan(deviceIdentifier: "apple,j700")
+      let uuid = UUID().uuidString.lowercased()
+      for (machO, path) in [
+        (false, AuraStage1Format.standardStage2Path),
+        (true, AuraStage1Format.confinedStage2Path),
+      ] {
+        plan.executeWindow = machO
+        var installed = try NativeBootChain.fillStage1(
+          plan.stage1, uuid: uuid, path: path, windowMilliseconds: plan.windowMilliseconds)
+        installed[0] ^= 1  // Intact Aurora Stage 1 from an earlier revision (e.g. b20 vs b23).
+        XCTAssertThrowsError(try plan.admitWithPaddedReceipt(installed, espUUID: uuid)) {
+          XCTAssertEqual($0 as? NativePreservedInstallError, .earlierStage1)
+        }
+        // Wrong ESP UUID or damaged config still fails closed as invalidStage1.
+        XCTAssertThrowsError(
+          try plan.admitWithPaddedReceipt(installed, espUUID: UUID().uuidString)
+        ) {
+          XCTAssertEqual($0 as? NativeBootChainError, .invalidStage1)
+        }
+        var tampered = installed
+        let magic = Data("AURORA-S1-CFG01\0".utf8)
+        let offset = try XCTUnwrap(tampered.range(of: magic)?.upperBound)
+        tampered[offset + 48] ^= 1
+        XCTAssertThrowsError(try plan.admitWithPaddedReceipt(tampered, espUUID: uuid)) {
+          XCTAssertEqual($0 as? NativeBootChainError, .invalidStage1)
+        }
+      }
+      // Legacy text Stage 1 with modified code still fails as invalidStage1.
+      let legacyPlan = try await NativeESPFileTests.plan(deviceIdentifier: "apple,j314s")
+      XCTAssertTrue(legacyPlan.usesLegacyStage1)
+      var legacy = try NativeLegacyStage1.fill(
+        legacyPlan.stage1, uuid: uuid, path: AuraStage1Format.standardStage2Path)
+      legacy[0] ^= 1
+      XCTAssertThrowsError(try legacyPlan.admitWithPaddedReceipt(legacy, espUUID: uuid)) {
+        XCTAssertEqual($0 as? NativeBootChainError, .invalidStage1)
+      }
+    }
+
     func testAResetRefusesAnEnrolledObjectWithoutTheFullExecuteWindow() async throws {
       var plan = try await NativeESPFileTests.plan(deviceIdentifier: "apple,j700")
       plan.executeWindow = true

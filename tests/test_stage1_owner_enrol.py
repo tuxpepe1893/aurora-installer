@@ -1015,6 +1015,7 @@ class RecoveryEnrolSecurityTests(unittest.TestCase):
 
     def test_aborts_cleanly_after_max_wrong_attempts_and_on_eof(self):
         secret = "RealSecret-77"
+        wrong_attempts = ("WrongPass-11", "WrongPass-22")
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             h = self._make_harness(tmp, expected_pass=secret, expected_user="alice")
@@ -1028,14 +1029,14 @@ class RecoveryEnrolSecurityTests(unittest.TestCase):
                     "--log", str(h["log"]),
                 ],
                 h["env"],
-                [b"bad1", b"bad2"],
+                [attempt.encode() for attempt in wrong_attempts],
             )
             self.assertNotEqual(rc, 0)
             self.assertEqual(tty_out.count("Password for alice to authorise the Aurora update: "), 2)
             self.assertFalse((h["audit"] / "kmutil.count").exists())
             self.assertTrue(final_echo)
-            self._assert_zero_password_leak(tmp, "bad1", tty_out, out, err)
-            self._assert_zero_password_leak(tmp, "bad2", tty_out, out, err)
+            for attempt in wrong_attempts:
+                self._assert_zero_password_leak(tmp, attempt, tty_out, out, err)
 
         # EOF abort
         with tempfile.TemporaryDirectory() as td:

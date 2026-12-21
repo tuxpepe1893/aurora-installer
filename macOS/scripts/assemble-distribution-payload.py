@@ -22,13 +22,21 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import recovery_payload as aurora_recovery
 
-# Every startup volume shows the Aurora mark: Fedora's, Arch Linux's, NixOS's,
-# Debian's and Ubuntu's logos are not used for Aurora releases without their owners' permission.
-AURORA_ICON = ROOT / 'Packaging/DistributionIcons/aurora.icns'
+# As the Asahi Linux installer does, a startup volume shows the logo of the
+# distribution it holds in Startup Options (Ryan, 2026-12-20). A distribution
+# without its own icon, and the UEFI-only payload, show the Aurora mark.
+# provenance.json records each icon; scripts/render-distribution-volume-icons.py
+# renders them from the brand manifest's sources.
+ICONS = ROOT / 'Packaging/DistributionIcons'
+AURORA_ICON = ICONS / 'aurora.icns'
 DISTRIBUTION_ICONS = {
-    distribution: AURORA_ICON
-    for distribution in ('fedora', 'arch', 'nixos', 'omarchy', 'debian', 'ubuntu')
+    distribution: ICONS / (distribution + '.icns')
+    for distribution in ('fedora', 'arch', 'nixos', 'omarchy', 'debian')
 }
+
+
+def distribution_icon_path(distribution):
+    return DISTRIBUTION_ICONS.get(distribution, AURORA_ICON)
 
 
 # The M4 and later Macs the payload must carry a board Stage 2 for, besides the Neo.
@@ -464,7 +472,7 @@ def assemble(bundle, recovery, output, reuse_payload=False, release_id=None):
     if not re.fullmatch(r'(?:fedora|arch|nixos|debian)-(?:kde|gnome|minimal)|ubuntu-(?:gnome|minimal)|omarchy-hyprland', profile):
         raise ValueError('unknown installation profile')
     stage2_members, confined, completion = boot_chain(bundle, complete_oled=True)
-    distribution_icon = regular(DISTRIBUTION_ICONS[profile.split('-')[0]])
+    distribution_icon = regular(distribution_icon_path(profile.split('-')[0]))
     expected_layout = {'fedora': 'fedora', 'arch': 'alarm', 'nixos': 'nixos', 'omarchy': 'alarm',
                        'debian': 'debian', 'ubuntu': 'ubuntu'}[profile.split('-')[0]] + '-btrfs-v1'
     if image['layout_kind'] != expected_layout or image['root_subvolume'] != 'root':

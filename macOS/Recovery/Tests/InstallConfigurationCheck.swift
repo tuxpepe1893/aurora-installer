@@ -149,8 +149,18 @@ import Foundation
       _ = try InstallConfiguration.decode(JSONSerialization.data(withJSONObject: macho))
       preconditionFailure("accepted an unknown Stage 2 path")
     } catch {}
+    // A chooser title reads as its startup name; other names read as given.
+    precondition(
+      InstallConfiguration.systemDisplayName("Aurora, based on Debian testing")
+        == "Aurora Debian Testing")
+    precondition(
+      InstallConfiguration.systemDisplayName("Aurora, based on Ubuntu 26.04")
+        == "Aurora Ubuntu 26.04")
+    for name in ["Aurora Debian Testing", "Aurora Fedora Remix", "My Linux", "Aurora"] {
+      precondition(InstallConfiguration.systemDisplayName(name) == name)
+    }
     print(
-      "PASS strict per-install configuration, raw and Mach-O modes, Stage 2 path per mode, IDs, paths and missing fields"
+      "PASS strict per-install configuration, raw and Mach-O modes, Stage 2 path per mode, IDs, paths and missing fields, startup display names"
     )
   }
 }

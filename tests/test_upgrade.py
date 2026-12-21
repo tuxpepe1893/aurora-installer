@@ -11,6 +11,7 @@ import os
 import plistlib
 import re
 import shlex
+import struct
 import tempfile
 import unittest
 from contextlib import ExitStack, nullcontext, redirect_stdout
@@ -55,6 +56,7 @@ def sample_inspect(
     *,
     container_mb=3814,
     free_mb=2431,
+    os_fw="26.6.2",
     state="installed",
     boot_bin_aligned="yes",
     enrolled_line=(
@@ -70,6 +72,7 @@ def sample_inspect(
         '  System   slot 1 "Aurora" 55A10B28-A674-49C4-8197-2F57012A9E04: unsealed, unencrypted, case-insensitive; writable',
         f"state: {state}",
         "System:",
+        f"  version:         {os_fw} (25G83)",
         "  app:             Finish Installation.app (present)",
         "  recovery marker: .IAPhysicalMedia (armed)" if state.startswith("armed") else "  recovery marker: disabled",
         f"  boot.bin: 3473408 bytes, sha256 855e0af4ba8ba081, m1n1 a7a2cc8b, 16 KiB aligned: {boot_bin_aligned}",
@@ -86,6 +89,57 @@ def policy_tree(group=VGID, *, retired=False, content="a"):
     for part in (".img4", ".recovery.img4", ".fuos.im4m"):
         rows.append(f"{root}/{'1' * 96}{part}\tf\t0644\t0\t0\t1\t64\t1\t1\t1\t1\t{content * 64}\n")
     return "".join(rows)
+
+
+def write_gpt(pt, fault=None):
+    """Synthetic sparse disk with separately checksummed primary and backup maps."""
+    import uuid
+    import zlib
+
+    ss = pt["sectorsize"]
+    sectors = 16384 // ss
+    end = pt["lastlba"] + sectors + 1
+    mbr = bytearray(ss)
+    mbr[510:512] = b"\x55\xaa"
+    mbr[450] = 0xee
+    struct.pack_into("<II", mbr, 454, 1, end)
+    if fault == "hybrid":
+        mbr[466] = 0x83
+    if fault == "short mbr":
+        mbr[454] = 2
+    with open(pt["device"], "r+b") as f:
+        f.truncate((end + 1) * ss)
+        f.write(mbr)
+        for name, here, other, table in (("primary", 1, end, 2), ("backup", end, 1, end - sectors)):
+            entries = bytearray(16384)
+            for part in pt["partitions"]:
+                index = int(part["node"].split("p")[-1]) - 1
+                start = part["start"]
+                if fault == "split" and name == "backup" and index == 7:
+                    start -= 1
+                struct.pack_into("<16s16sQQ", entries, index * 128, uuid.UUID(part["type"]).bytes_le,
+                                 uuid.UUID(part["uuid"]).bytes_le, start, start + part["size"] - 1)
+            header = bytearray(ss)
+            if fault == "mirror" and name == "backup":
+                other = 2
+            struct.pack_into("<8sIIIIQQQQ16sQIII", header, 0, b"EFI PART", 65536, 92, 0, 0, here, other,
+                             pt["firstlba"], pt["lastlba"], uuid.UUID(pt["id"]).bytes_le, table,
+                             128, 128, zlib.crc32(entries))
+            if fault == "overlap" and name == "backup":
+                struct.pack_into("<Q", header, 72, 2)
+            if fault == "large count":
+                struct.pack_into("<I", header, 80, 0xffffffff)
+            if fault == "wrong disk" and name == "primary":
+                header[56] ^= 1
+            struct.pack_into("<I", header, 16, zlib.crc32(header[:92]))
+            if fault == name + " header":
+                header[16] ^= 1
+            if fault == name + " array":
+                entries[0] ^= 1
+            f.seek(here * ss)
+            f.write(header)
+            f.seek(table * ss)
+            f.write(entries)
 
 
 class FakeEnv:
@@ -117,7 +171,7 @@ class FakeEnv:
         self.stub_img.write_bytes(b"STUB" * 1024)
         self.isc_img.write_bytes(b"ISCP" * 512)
         self.backup_dir = self.tmp / "backups"
-        self.inspect_text = inspect_text if inspect_text is not None else sample_inspect()
+        self.inspect_text = inspect_text if inspect_text is not None else sample_inspect(os_fw=os_fw)
         self.default_vol = default_vol
         self.volumes = volumes
         self.stub_rcs = dict(stub_rcs or {})
@@ -289,6 +343,7 @@ class FakeEnv:
             self.events.append(("sfdisk", cmd[-1]))
             start, size = re.search(r"start=(\d+), size=(\d+),", kw["input"]).groups()
             self.sfdisk_json["partitiontable"]["partitions"][0].update(start=int(start), size=int(size))
+            write_gpt(self.sfdisk_json["partitiontable"])
             return subprocess_result(0, "")
         if cmd[0] == "partx":
             self.events.append(("partx", cmd[-1]))
@@ -962,6 +1017,65 @@ class FlowTests(unittest.TestCase):
             self.assertTrue(env.backup_dir.exists())
             self.assertFalse(env.events)
             self.assertFalse(env.journal.exists())
+
+    def test_power_loss_during_media_check_stops_before_confirmation(self):
+        for args in ([], ["--stage-only"], ["--grow-stub", "--grow-target-mb", "4096"]):
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as tmp:
+                env = self.cramped_stub(tmp)[0] if "--grow-stub" in args else FakeEnv(tmp)
+                battery = env.supply("battery", "Battery", "System").parent
+                (battery / "capacity").write_text("51\n")
+                cable = env.supply("charger", "Mains", "System", "1")
+                real = env.fake_run
+
+                def unplug(cmd, **kw):
+                    reply = real(cmd, **kw)
+                    if cmd[1] == "check-firmware":
+                        cable.write_text("0\n")
+                    return reply
+
+                env.fake_run = unplug
+                with mock.patch.object(UG, "input", create=True, return_value="UPGRADE") as prompt:
+                    with self.assertRaisesRegex(UG.Stop, "power adapter"):
+                        self._run(env, args)
+                    prompt.assert_not_called()
+                self.assertFalse(env.events or env.backup_dir.exists())
+
+    def test_power_loss_after_record_or_disarm_preserves_cancellation(self):
+        for args, step in itertools.product(([], ["--stage-only"]), ("save_state", "disarm")):
+            with self.subTest(args=args, step=step), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp, inspect_text=sample_inspect(state="armed: awaiting 1TR"))
+                env.supply("battery", "Battery", "System")
+                cable = env.supply("charger", "Mains", "System", "1")
+                real = env.fake_run
+                save = UG.Upgrade.save_state
+
+                def unplug_after_save(upgrade, state):
+                    save(upgrade, state)
+                    if step == "save_state":
+                        cable.write_text("0\n")
+
+                def unplug_after_disarm(cmd, **kw):
+                    reply = real(cmd, **kw)
+                    if cmd[1] == "disarm":
+                        cable.write_text("0\n")
+                    return reply
+
+                env.fake_run = unplug_after_disarm
+                with mock.patch.object(UG.Upgrade, "save_state", unplug_after_save):
+                    with self.assertRaisesRegex(UG.Stop, "power adapter.*Do not restart.*--cancel") as ctx:
+                        self._run(env, args)
+                self.assertIn(str(env.backup_dir), str(ctx.exception))
+                self.assertEqual(env.events, [("stub", "disarm")] if step == "disarm" else [])
+                self.assertEqual(env.default_vol, "Aurora")
+                self.assertFalse(env.journal.exists())
+                record = env.backup_dir / f"{CONTAINER}-state.json"
+                self.assertTrue(record.exists())
+                backups = {p: p.read_bytes() for p in env.backup_dir.glob("*.zst")}
+                self.assertEqual(len(backups), 2)
+                self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+                self.assertFalse(record.exists())
+                for path, data in backups.items():
+                    self.assertEqual(path.read_bytes(), data)
 
     def test_power_loss_before_growth_or_staging(self):
         steps = ("confirm", "backup", "grow_stub")
@@ -1908,7 +2022,8 @@ class FlowTests(unittest.TestCase):
 
     def test_cancel_rejects_inconsistent_staging_records(self):
         for changes in ({"container": "other"}, {"name": "other"}, {"switched_default": "no"},
-                        {"group": "other"}, {"source_firmware": "other"}, {"stage_only": True},
+                        {"group": "other"}, {"source_firmware": "other"}, {"source_build": None},
+                        {"source_build": ""}, {"source_build": "25G83 "}, {"stage_only": True},
                         {"original_default": None}, {"fallback": ""}, {"retired_policy": 1}):
             with self.subTest(changes=changes), tempfile.TemporaryDirectory() as tmp:
                 env = FakeEnv(tmp)
@@ -1929,7 +2044,7 @@ class FlowTests(unittest.TestCase):
             self._run(env, [])
             path = env.backup_dir / f"{CONTAINER}-state.json"
             state = json.loads(path.read_text())
-            for key in ("policy_action", "policy_digest", "journal_digest", "group", "source_firmware"):
+            for key in ("policy_action", "policy_digest", "journal_digest", "group", "source_firmware", "source_build"):
                 state.pop(key, None)
             path.write_text(json.dumps(state))
             env.events.clear()
@@ -2148,7 +2263,7 @@ class FlowTests(unittest.TestCase):
 
     def test_failed_stage_without_journal_verifies_before_reporting_restoration(self):
         for args in ([], ["--stage-only"]):
-            for change in ("none", "binding", "enrollment", "status", "version"):
+            for change in ("none", "binding", "enrollment", "status", "version", "build", "duplicate"):
                 with self.subTest(args=args, change=change), tempfile.TemporaryDirectory() as tmp:
                     env = FakeEnv(tmp, stub_rcs={"update-firmware": 1})
                     state = env.backup_dir / f"{CONTAINER}-state.json"
@@ -2158,6 +2273,10 @@ class FlowTests(unittest.TestCase):
                         env.rollback_report = env.rollback_report.replace(ENROLLED, "  enrolled Stage 1: none")
                     elif change == "status":
                         env.stub_rcs["readback"] = 1
+                    elif change == "build":
+                        env.rollback_report = env.rollback_report.replace("25G83", "25G84")
+                    elif change == "duplicate":
+                        env.rollback_report += "\n  version:         26.6.2 (25G84)"
                     elif change == "version":
                         env.rollback_report = env.rollback_report.replace("26.6.2", "27.2")
                     with self.assertRaises(UG.Stop) as exc:
@@ -2169,6 +2288,49 @@ class FlowTests(unittest.TestCase):
                     self.assertEqual(env.default_vol, "Aurora")
                     if args:
                         self.assertFalse(env.bless_calls)
+
+    def test_bad_source_build_stops_before_backup(self):
+        for version in ("", "26.6.2 ()", "13.5 (22G74)", "26.6.2 (25G83)\n  version: 26.6.2 (25G84)"):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                env.inspect_text = env.inspect_text.replace("26.6.2 (25G83)", version)
+                with self.assertRaisesRegex(UG.Stop, "source firmware"):
+                    self._run(env, [])
+                self.assertFalse(env.backup_dir.exists())
+                self.assertEqual(env.events, [])
+
+    def test_cancel_rechecks_saved_build_before_restoring_startup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            self._run(env, [])
+            state = env.backup_dir / f"{CONTAINER}-state.json"
+            original = env.rollback_report
+            env.inspect_text = env.inspect_text.replace("25G83", "25G84")
+            env.rollback_report = original.replace("25G83", "25G84")
+            with self.assertRaisesRegex(UG.Stop, "Cannot verify the original firmware"):
+                self._run(env, ["--cancel"])
+            self.assertEqual(env.default_vol, "Macintosh HD")
+            self.assertTrue(state.exists())
+            self.assertFalse(env.journal.exists())
+            env.events.clear()
+            with self.assertRaisesRegex(UG.Stop, "Cannot verify the original firmware"):
+                self._run(env, ["--cancel"])
+            self.assertEqual(env.events, [])
+            env.rollback_report = original
+            self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+            self.assertEqual(env.events, [("bless-set", "Aurora")])
+            self.assertFalse(state.exists())
+
+    def test_cancel_accepts_older_record_without_source_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            self._run(env, [])
+            path = env.backup_dir / f"{CONTAINER}-state.json"
+            state = json.loads(path.read_text())
+            self.assertEqual(state.pop("source_build"), "25G83")
+            path.write_text(json.dumps(state))
+            self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+            self.assertEqual(env.default_vol, "Aurora")
 
     def test_failed_stage_with_journal_verifies_undo_and_keeps_retry_record(self):
         for args in ([], ["--stage-only"]):
@@ -2364,23 +2526,28 @@ class FlowTests(unittest.TestCase):
             tmp,
             inspect_text=sample_inspect(container_mb=2384, free_mb=162),
         )
-        disk_img = Path(tmp) / "nvme0n1.img"
-        disk_img.write_bytes(b"\0" * (16 << 20))
+        disk_img = Path(tmp) / "nvme0n1"
+        disk_img.touch()
         env.parent_disk = str(disk_img)
-        stub_node = str(env.stub_img)
+        stub_node = f"{disk_img}p3"
+        env.info[stub_node] = env.info.pop(str(env.stub_img))
+        env.stub_img = env.stub_img.rename(stub_node)
         env.sfdisk_json = {
             "partitiontable": {
                 "label": "gpt", "unit": "sectors",
-                "device": str(disk_img),
+                "device": str(disk_img), "id": CONTAINER,
                 "sectorsize": 4096,
                 "firstlba": 6,
                 "lastlba": 2_000_000,
                 "partitions": [
-                    {"node": stub_node, "start": 10, "size": 1},
-                    {"node": f"{disk_img}p8", "start": 11, "size": 245},
+                    {"node": stub_node, "start": 10, "size": 1, "type": UG.APFS_TYPE,
+                     "uuid": "AA65F64B-C3C4-4496-82A1-381CEBC71DF5"},
+                    {"node": f"{disk_img}p8", "start": 11, "size": 245,
+                     "type": "C12A7328-F81F-11D2-BA4B-00A0C93EC93B", "uuid": OTHER_GROUP},
                 ],
             }
         }
+        write_gpt(env.sfdisk_json["partitiontable"])
         env.sfdisk_dump = (
             f"label: gpt\n"
             f"device: {disk_img}\n"
@@ -2390,6 +2557,65 @@ class FlowTests(unittest.TestCase):
         env.post_grow_inspect_text = sample_inspect(container_mb=4096, free_mb=3500)
 
         return env, disk_img, stub_node
+
+    def test_growth_needs_matching_gpt_copies_and_protective_mbr(self):
+        faults = ("split", "primary header", "backup header", "primary array", "backup array",
+                  "mirror", "hybrid", "short mbr", "overlap", "large count", "wrong disk", "stale listing")
+        for ss in (512, 4096):
+            with tempfile.TemporaryDirectory() as tmp:
+                env, disk, _ = self.cramped_stub(tmp)
+                pt = env.sfdisk_json["partitiontable"]
+                end = 2048 + (4096 << 20) // ss
+                pt.update(sectorsize=ss, firstlba=34, lastlba=end + 500)
+                stub, neighbor = pt["partitions"]
+                stub.update(start=2048, size=2048)
+                neighbor.update(start=end, size=256)
+                write_gpt(pt)
+                target = 4096 << 20
+                self.assertEqual(UG.plan_stub_growth(env.sfdisk_json, stub["node"], target)["mode"],
+                                 "grow-in-place")
+                self.assertEqual(self._run(env, ["--check", "--grow-stub", "--grow-target-mb", "4096"])[0], 0)
+                for fault in faults:
+                    with self.subTest(ss=ss, fault=fault):
+                        write_gpt(pt, fault)
+                        if fault == "stale listing":
+                            neighbor["start"] += 1
+                        before = disk.stat().st_mtime_ns
+                        for flags in (["--check"], ["--check", "--grow-stub"], ["--grow-stub"]):
+                            with self.assertRaisesRegex(UG.Stop, "GPT"):
+                                self._run(env, [*flags, "--grow-target-mb", "4096"])
+                        self.assertEqual(disk.stat().st_mtime_ns, before)
+                        self.assertFalse(env.events or env.backup_dir.exists())
+
+    def test_backup_gpt_damage_between_growth_steps_blocks_next_write(self):
+        for step in ("backup", "copy", "publication"):
+            with self.subTest(step=step), tempfile.TemporaryDirectory() as tmp:
+                env, disk, _ = self.cramped_stub(tmp)
+                method = {"backup": "backup", "copy": "_copy_and_verify_extent",
+                          "publication": "verify_published_growth"}[step]
+                original = getattr(UG.Upgrade, method)
+
+                def damage():
+                    with disk.open("r+b") as f:
+                        f.seek(-4096, os.SEEK_END)
+                        f.write(b"broken")
+
+                def interrupt(*args):
+                    if step == "publication":
+                        damage()
+                    original(*args)
+                    if step != "publication":
+                        damage()
+
+                with mock.patch.object(UG.Upgrade, method, interrupt):
+                    with self.assertRaisesRegex(UG.Stop, "GPT"):
+                        self._run(env, ["--grow-stub", "--grow-target-mb", "4096"])
+                with disk.open("rb") as f:
+                    f.seek(256 * 4096)
+                    self.assertEqual(f.read(4096), bytes(4096) if step == "backup" else env.stub_img.read_bytes())
+                self.assertEqual(len(env.sfdisk_writes), int(step == "publication"))
+                self.assertFalse(env.apfuse_calls)
+                self.assertTrue(env.backup_dir.exists())
 
     def test_rejects_unknown_or_overlapping_partition_geometry(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2412,12 +2638,14 @@ class FlowTests(unittest.TestCase):
             env, _, _ = self.cramped_stub(tmp)
             pt = env.sfdisk_json["partitiontable"]
             pt["lastlba"] = 255
+            write_gpt(pt)
             with self.assertRaisesRegex(UG.Stop, "immediately after.*aligned 8192 MiB.*filesystem"):
                 self._run(env, ["--check", "--grow-stub"])
             pt["lastlba"] = 3_000_000
             pt["partitions"].pop()
             env.inspect_text = sample_inspect(container_mb=8192, free_mb=162)
             pt["partitions"][0]["size"] = 2_097_152
+            write_gpt(pt)
             with self.assertRaisesRegex(UG.Stop, "already spans.*larger --grow-target-mb"):
                 self._run(env, ["--check", "--grow-stub"])
             self.assertEqual(env.events, [])
@@ -2514,6 +2742,7 @@ class FlowTests(unittest.TestCase):
                 self.assertFalse(env.sfdisk_writes or env.apfuse_calls)
                 if change == "neighbor":
                     env.sfdisk_json["partitiontable"]["partitions"][1]["size"] += 1
+                    write_gpt(env.sfdisk_json["partitiontable"])
                     env.sfdisk_dump = env.sfdisk_dump.replace(" 245,", " 246,")
                 elif change == "short":
                     backup.write_bytes(backup.read_bytes()[:20])
@@ -2533,6 +2762,7 @@ class FlowTests(unittest.TestCase):
         for target in ("file", "directory"):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
                 env, disk, _ = self.cramped_stub(tmp)
+                before = disk.stat().st_mtime_ns
                 sync = os.fsync
                 seen = []
 
@@ -2550,7 +2780,10 @@ class FlowTests(unittest.TestCase):
                     with self.assertRaisesRegex(UG.Stop, "partition table backup"):
                         self._run(env, ["--grow-stub", "--grow-target-mb", "4096"])
                 self.assertEqual(seen, [target])
-                self.assertEqual(disk.read_bytes(), bytes(16 << 20))
+                self.assertEqual(disk.stat().st_mtime_ns, before)
+                with disk.open("rb") as f:
+                    f.seek(256 * 4096)
+                    self.assertEqual(f.read(4096), bytes(4096))
                 self.assertFalse(env.sfdisk_writes or env.apfuse_calls)
 
     def test_changes_during_copy_stop_before_partition_update(self):
@@ -2624,14 +2857,29 @@ class FlowTests(unittest.TestCase):
         for bad_dump in (True, False):
             with self.subTest(bad_dump=bad_dump), tempfile.TemporaryDirectory() as tmp:
                 env, disk, _ = self.cramped_stub(tmp)
+                before = disk.stat().st_mtime_ns
                 if bad_dump:
                     env.sfdisk_dump = env.sfdisk_dump.replace(" 10,", " 12,")
                 else:
                     env.stub_img.write_bytes(b"S" * 8192)
                 with self.assertRaisesRegex(UG.Stop, "planned geometry|size differs"):
                     self._run(env, ["--grow-stub", "--grow-target-mb", "4096"])
-                self.assertEqual(disk.read_bytes(), bytes(16 << 20))
+                self.assertEqual(disk.stat().st_mtime_ns, before)
+                with disk.open("rb") as f:
+                    f.seek(256 * 4096)
+                    self.assertEqual(f.read(4096), bytes(4096))
                 self.assertEqual(env.sfdisk_writes, [])
+
+    def test_changed_build_after_growth_stops_before_staging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env, _, _ = self.cramped_stub(tmp)
+            env.post_grow_inspect_text = env.post_grow_inspect_text.replace("25G83", "25G84")
+            with self.assertRaisesRegex(UG.Stop, "source firmware build after growth"):
+                self._run(env, ["--grow-stub", "--grow-target-mb", "4096"])
+            self.assertEqual(len(env.sfdisk_writes), 1)
+            self.assertTrue(env.backup_dir.exists())
+            self.assertNotIn(("stub", "update-firmware"), env.events)
+            self.assertEqual(env.default_vol, "Aurora")
 
     def test_failed_stage_after_growth_reports_retained_layout(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -177,10 +177,14 @@ public final class RecoveryFileTransaction {
     try Self.write(Data("restored\n".utf8), to: directory.appendingPathComponent("status"))
   }
 
-  public static func write(_ bytes: Data, to path: URL, protect: Bool = true) throws {
+  public static func write(
+    _ bytes: Data, to path: URL, protect: Bool = true, mode: mode_t? = nil
+  ) throws {
     try bytes.write(to: path, options: .atomic)
-    guard !protect || chmod(path.path, 0o600) == 0 else {
-      throw AccountSetupFailure("Cannot protect rollback data.")
+    if let targetMode = mode ?? (protect ? 0o600 : nil) {
+      guard chmod(path.path, targetMode) == 0 else {
+        throw AccountSetupFailure("Cannot protect rollback data.")
+      }
     }
     try flush(path)
     guard try Data(contentsOf: path) == bytes else {

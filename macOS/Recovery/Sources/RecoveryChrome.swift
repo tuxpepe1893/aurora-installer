@@ -150,56 +150,39 @@ final class RecoveryChannelPill: AuroraLayerView {
   }
 }
 
-/// The outline of this Mac: a laptop, or a display on a stand.
-final class RecoveryMachineGlyph: NSView {
-  private let laptop: Bool
+/// This Mac's glyph: the SF Symbol, size and weight Stage 1's masthead
+/// draws (`AuroraDesign.MachineGlyph`), in the text colour. A system
+/// without the symbol shows no glyph; the name and chip still say which
+/// Mac it is.
+final class RecoveryMachineGlyph: NSImageView {
+  /// The symbol name, for tests.
+  let symbolName: String
 
-  init(laptop: Bool) {
-    self.laptop = laptop
+  init(machineName: String) {
+    symbolName = AuroraDesign.MachineGlyph.symbol(forMachine: machineName)
     super.init(frame: .zero)
     translatesAutoresizingMaskIntoConstraints = false
     setAccessibilityElement(false)
+    let configuration = NSImage.SymbolConfiguration(
+      pointSize: CGFloat(AuroraDesign.MachineGlyph.pointSize),
+      weight: AuroraStyle.fontWeight(AuroraDesign.MachineGlyph.weight))
+    image = AuroraStyle.symbol(symbolName, label: machineName)?
+      .withSymbolConfiguration(configuration)
+    imageScaling = .scaleNone
+    imageAlignment = .alignCenter
+    contentTintColor = AuroraTheme.text
+    let box = CGFloat(AuroraDesign.MachineGlyph.box)
     NSLayoutConstraint.activate([
-      widthAnchor.constraint(equalToConstant: CGFloat(AuroraDesign.Size.machineGlyphWidth)),
-      heightAnchor.constraint(equalToConstant: CGFloat(AuroraDesign.Size.machineGlyphHeight)),
+      widthAnchor.constraint(equalToConstant: box),
+      heightAnchor.constraint(equalToConstant: box),
     ])
   }
 
   required init?(coder: NSCoder) { fatalError("Use the programmatic initializer") }
 
-  override var isFlipped: Bool { true }
-
-  override func draw(_ dirtyRect: NSRect) {
-    // The mockups' 30 x 22 outline, drawn in the text colour.
-    AuroraTheme.text.setStroke()
-    let screen = NSBezierPath(
-      roundedRect: laptop
-        ? NSRect(x: 5, y: 2, width: 20, height: 14) : NSRect(x: 3, y: 1, width: 24, height: 15),
-      xRadius: 1.6, yRadius: 1.6)
-    screen.lineWidth = 1.5
-    screen.stroke()
-    let base = NSBezierPath()
-    base.lineWidth = 1.5
-    base.lineJoinStyle = .round
-    if laptop {
-      base.move(to: NSPoint(x: 1.5, y: 18.5))
-      base.line(to: NSPoint(x: 28.5, y: 18.5))
-      base.line(to: NSPoint(x: 27.3, y: 20.1))
-      base.line(to: NSPoint(x: 2.7, y: 20.1))
-      base.close()
-    } else {
-      base.move(to: NSPoint(x: 15, y: 16))
-      base.line(to: NSPoint(x: 15, y: 20))
-      base.move(to: NSPoint(x: 10, y: 20.5))
-      base.line(to: NSPoint(x: 20, y: 20.5))
-    }
-    base.stroke()
-  }
-
-  override func viewDidChangeEffectiveAppearance() {
-    super.viewDidChangeEffectiveAppearance()
-    needsDisplay = true
-  }
+  /// A symbol image view pads its frame past its alignment rectangle; the
+  /// box is the frame, as in Stage 1, so the symbol stays centred in it.
+  override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsets() }
 }
 
 /// Mark, product name, channel; this Mac's name and chip at the trailing edge.
@@ -256,11 +239,11 @@ final class RecoveryMasthead: NSView {
     lines.orientation = .vertical
     lines.alignment = .leading
     lines.spacing = 1
-    let glyph = RecoveryMachineGlyph(laptop: machine.name.hasPrefix("MacBook"))
+    let glyph = RecoveryMachineGlyph(machineName: machine.name)
     let device = NSStackView(views: [glyph, lines])
     device.orientation = .horizontal
     device.alignment = .centerY
-    device.spacing = 10
+    device.spacing = CGFloat(AuroraDesign.MachineGlyph.spacing)
     device.translatesAutoresizingMaskIntoConstraints = false
     device.setAccessibilityElement(true)
     device.setAccessibilityRole(.staticText)

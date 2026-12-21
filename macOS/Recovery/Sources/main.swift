@@ -466,7 +466,7 @@ final class InstallerModel {
         } catch {
           InstallerLog.shared.append("Setup failed: " + error.localizedDescription, level: .error)
           RecoveryTiming.shared.mark("install_failed")
-          RecoveryActions.saveTiming()
+          RecoveryActions.saveTiming(mountESP: false)
           DispatchQueue.main.async {
             if let issue = error as? EnrollmentGateIssue {
               self.environmentIssue = issue

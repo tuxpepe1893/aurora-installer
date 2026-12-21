@@ -198,6 +198,7 @@
       var model = LiveInstallJournalModel()
       model.prepare(helperStep: "stub_files_preflight")
       // During preparation / preflight, never shown even after 61 s or 120 s.
+      XCTAssertNil(model.display(startedAt: start).resizeNote(at: start.addingTimeInterval(120)))
       XCTAssertFalse(model.display(startedAt: start).isMakingRoomOnDisk)
       XCTAssertNil(model.makingRoomStartedAt)
       XCTAssertFalse(
@@ -213,6 +214,12 @@
       let duringResize = model.display(startedAt: start)
       XCTAssertTrue(duringResize.isMakingRoomOnDisk)
       XCTAssertEqual(duringResize.makingRoomStartedAt, apfsEntry)
+      // The pause note is there from the first moment, before macOS can stall.
+      XCTAssertEqual(
+        duringResize.resizeNote(at: apfsEntry), PlainLanguage.installResizePauseNote)
+      XCTAssertEqual(
+        duringResize.resizeNote(at: apfsEntry.addingTimeInterval(61)),
+        PlainLanguage.installResizeSlowReassurance)
       XCTAssertFalse(duringResize.showsResizeSlowReassurance(at: apfsEntry))
       XCTAssertFalse(
         duringResize.showsResizeSlowReassurance(at: apfsEntry.addingTimeInterval(59)))
@@ -231,6 +238,7 @@
       let afterResize = model.display(startedAt: start)
       XCTAssertFalse(afterResize.isMakingRoomOnDisk)
       XCTAssertNil(afterResize.makingRoomStartedAt)
+      XCTAssertNil(afterResize.resizeNote(at: apfsEntry.addingTimeInterval(180)))
       XCTAssertFalse(
         afterResize.showsResizeSlowReassurance(at: apfsEntry.addingTimeInterval(180)))
 
@@ -254,6 +262,9 @@
         startedAt: start
       )
       XCTAssertTrue(withoutEntryTimestamp.isMakingRoomOnDisk)
+      XCTAssertEqual(
+        withoutEntryTimestamp.resizeNote(at: start.addingTimeInterval(120)),
+        PlainLanguage.installResizePauseNote)
       XCTAssertFalse(
         withoutEntryTimestamp.showsResizeSlowReassurance(at: start.addingTimeInterval(120)))
     }

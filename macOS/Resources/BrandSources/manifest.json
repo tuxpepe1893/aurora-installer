@@ -1,7 +1,7 @@
 {
   "AuroraLogo.png": {
     "source": "Aurora Silicon",
-    "description": "The only logo the installer and its startup volumes show."
+    "description": "The installer's logo, and the startup volume icon for the UEFI-only payload and any distribution without its own logo (Packaging/DistributionIcons/provenance.json)."
   },
   "desktopMockups": {
     "source": "Sources/AuroraAppleInstallerApp/DesktopPreview.swift",
@@ -114,7 +114,7 @@
     "attribution": "Debian Open Use Logo, Copyright (c) 1999 Software in the Public Interest, Inc.",
     "license": "LGPL-3.0-or-later or, at our option, CC BY-SA 3.0 Unported (https://creativecommons.org/licenses/by-sa/3.0/); the resized copy is shared under the same terms",
     "license_basis": "https://www.debian.org/logos/ (Open Use Logo licence) and https://www.debian.org/trademark (logo guidelines)",
-    "condition": "Only on the chooser to say the entry installs a Debian-based system, beside the notice that it is not provided or endorsed by Debian. Never part of Aurora's product logo or branding (app icon, masthead, startup volume icon), never in a product name; scaling keeps the original proportions.",
+    "condition": "On the chooser and as the startup volume icon, to say the entry installs a Debian-based system (the volume icon as the Asahi Linux installer uses distribution logos; Ryan, 2026-12-20), beside the notice that it is not provided or endorsed by Debian. Never part of Aurora's own logo (app icon, masthead); scaling keeps the original proportions.",
     "transformation": "Rendered with rsvg-convert 2.62.3 and ImageMagick 7: rsvg-convert of the swirl-only open use logo, trimmed and fitted into 64x64 with transparent margins; proportions and colours kept.",
     "sha256": "2a8d60b23c258d779e723aa17b7be710a8bb0886427a8a12c99a5c0a3829864f"
   },
@@ -124,7 +124,7 @@
     "attribution": "Debian Open Use Logo, Copyright (c) 1999 Software in the Public Interest, Inc.",
     "license": "LGPL-3.0-or-later or, at our option, CC BY-SA 3.0 Unported (https://creativecommons.org/licenses/by-sa/3.0/); the resized copy is shared under the same terms",
     "license_basis": "https://www.debian.org/logos/ (Open Use Logo licence) and https://www.debian.org/trademark (logo guidelines)",
-    "condition": "Only on the chooser to say the entry installs a Debian-based system, beside the notice that it is not provided or endorsed by Debian. Never part of Aurora's product logo or branding (app icon, masthead, startup volume icon), never in a product name; scaling keeps the original proportions.",
+    "condition": "On the chooser and as the startup volume icon, to say the entry installs a Debian-based system (the volume icon as the Asahi Linux installer uses distribution logos; Ryan, 2026-12-20), beside the notice that it is not provided or endorsed by Debian. Never part of Aurora's own logo (app icon, masthead); scaling keeps the original proportions.",
     "transformation": "Rendered with rsvg-convert 2.62.3 and ImageMagick 7: rsvg-convert of the swirl-only open use logo, trimmed and fitted into 128x128 with transparent margins; proportions and colours kept.",
     "sha256": "a478b8da02d841b7ae19aa46abbe3895dd30b07c6ec6d6643db55a34bb3a044a"
   },
@@ -135,7 +135,7 @@
     "license": "Written permission from Arch Linux ARM (Kevin Mihelich), 2026-12-02: identify the Arch Linux ARM choice only, unmodified, small size",
     "permission": "Written permission from Arch Linux ARM (Kevin Mihelich), 2026-12-02: identify the Arch Linux ARM choice only, unmodified, small size",
     "license_basis": "https://terms.archlinux.org/docs/trademark-policy/ (written permission from Arch Linux ARM, Kevin Mihelich, 2026-12-02)",
-    "condition": "Chooser chip only to identify the Arch Linux ARM choice, small size, unmodified colours/proportions, beside the not-endorsed notice; never on Omarchy or as Aurora product branding.",
+    "condition": "Chooser chip and the startup volume icon, to identify the Arch Linux ARM installation, unmodified colours/proportions, beside the not-endorsed notice; never on Omarchy or as Aurora product branding. Volume icon per Ryan, 2026-12-20, under Arch Linux ARM's permission.",
     "transformation": "Rendered with rsvg-convert (1024x1024) and ImageMagick 7: trimmed, fitted into 64x64 with transparent margins; colours and proportions unchanged.",
     "sha256": "7d29a13ec01fa07105ec4a7c95d4698c21f4e5069523265d743b713da3acb2d9"
   },
@@ -157,7 +157,7 @@
     "license": "Written permission from Arch Linux ARM (Kevin Mihelich), 2026-12-02: identify the Arch Linux ARM choice only, unmodified, small size",
     "permission": "Written permission from Arch Linux ARM (Kevin Mihelich), 2026-12-02: identify the Arch Linux ARM choice only, unmodified, small size",
     "license_basis": "https://terms.archlinux.org/docs/trademark-policy/ (written permission from Arch Linux ARM, Kevin Mihelich, 2026-12-02)",
-    "condition": "Chooser chip only (dark appearance) to identify the Arch Linux ARM choice, small size, unmodified colours/proportions, beside the not-endorsed notice; never on Omarchy or as Aurora product branding.",
+    "condition": "Chooser chip (dark appearance) to identify the Arch Linux ARM choice, unmodified colours/proportions, beside the not-endorsed notice; never on Omarchy or as Aurora product branding. The startup volume icon renders from the same source (Packaging/DistributionIcons/provenance.json).",
     "transformation": "Rendered with rsvg-convert (1024x1024) and ImageMagick 7: trimmed, fitted into 64x64 with transparent margins; colours and proportions unchanged.",
     "sha256": "7d29a13ec01fa07105ec4a7c95d4698c21f4e5069523265d743b713da3acb2d9"
   },

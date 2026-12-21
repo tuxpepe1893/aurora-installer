@@ -9,6 +9,10 @@
     /// A startup container's only: the EFI partitions (UUIDs) its bootloader
     /// chainloads, nil when it has no readable boot object.
     var bootPartitions: [String]? = nil
+    /// True when an unprivileged scan got EACCES reading this stub's `boot.bin`
+    /// (for example a 0600 root-owned file). The helper scans as root and never
+    /// defers this check.
+    var bootPartitionsPermissionDenied: Bool? = nil
   }
 
   struct NativeContainerFacts: Decodable, Sendable {

@@ -12,6 +12,7 @@ One row: Aurora mark (32) + "Aurora Installer" (`mastheadTitle`) + channel label
 - Nothing overlays the title. The badge sits in the row.
 - At narrow widths only the trailing Mac or volume name truncates (middle truncation, full text in its help tag). Brand, channel and badge never truncate. Layout test: Developer badge + "Release Candidate" + a 40-character volume name at 800 wide.
 - The mark is `accessibilityHidden` (the title says "Aurora").
+- The Mac's glyph left of its name is one spec in both stages (`AuroraDesign.MachineGlyph`): SF Symbol `laptopcomputer` (MacBook), `macmini`, `macstudio` or `desktopcomputer`, 17 pt light, centred in a 30 x 30 box, 12 from the name. Never a drawn outline.
 - Distro names and maintenance mode names are not in the masthead; the page title carries them.
 - Stage 2 replaces the centred 60-pt "Aurora Linux" wordmark (`AuroraWordmark.swift`).
 

@@ -79,6 +79,13 @@ SECBOOT_PIN = "vendorfw.sha256"
 # The ESP this tool mounts itself is readable by root only while mounted
 # (vfat has no permissions of its own: they come from these options).
 ESP_MOUNT_OPTIONS = "dmask=0077,fmask=0177,nodev,nosuid,noexec"
+# Mounts other tools make for one operation and unmount when it ends:
+# update-aura (and its boot-time aurora-stage2-commit) mounts the ESP at
+# /run/.system-efi under its lock. Using such a mount keeps it busy, so the
+# owner's umount fails (target is busy) and the commit unit fails on the
+# first boot; it can also vanish under this tool. Never reuse them: mount
+# the ESP at this tool's own mountpoint instead.
+TRANSIENT_ESP_MOUNTS = ("/run/.system-efi",)
 STAGE_BUDGET = 512 << 20
 # How long the boot after a change waits for each required radio probe.
 # The wait ends as soon as every required probe is up or a driver reports
@@ -748,7 +755,8 @@ def find_esp(run=subprocess.run, dt=DT, root="/"):
         p = run(["findmnt", "-n", "-r", "-o", "TARGET,OPTIONS", "--source", device],
                 capture_output=True)
         lines = p.stdout.decode().splitlines() if p.returncode == 0 else []
-        mounts = [ln.split(" ", 1) for ln in lines if ln.strip()]
+        mounts = [m for m in (ln.split(" ", 1) for ln in lines if ln.strip())
+                  if m[0] not in TRANSIENT_ESP_MOUNTS]
         rw = [m for m in mounts if len(m) == 2 and "rw" in m[1].split(",")]
         if rw:
             if others_can_read(rw[0][1]):

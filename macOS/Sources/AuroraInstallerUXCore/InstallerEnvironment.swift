@@ -433,6 +433,14 @@
       return date.timeIntervalSince(makingRoomStartedAt)
         > PlainLanguage.installResizeReassuranceThresholdSeconds
     }
+
+    /// The note under the steps while macOS makes room on the disk, from the
+    /// moment the step starts; nil during every other step.
+    public func resizeNote(at date: Date) -> String? {
+      guard isMakingRoomOnDisk else { return nil }
+      return showsResizeSlowReassurance(at: date)
+        ? PlainLanguage.installResizeSlowReassurance : PlainLanguage.installResizePauseNote
+    }
   }
 
   public struct RecoveryStep: Equatable, Sendable, Identifiable {
@@ -791,6 +799,14 @@
     /// The channel a Reset or boot loader update of this installation reads
     /// (`nil` source: the only one there is); `nil` when unknown here.
     func existingInstallationChannel(sourceIdentifier: String?) -> ReleaseChannel?
+    /// What an install report would say about this Mac and the planned
+    /// release; `nil` offers no report. Reading it sends nothing.
+    func installStatsFacts() -> InstallStatsFacts?
+    /// The answer the installed system finds, so it doesn't ask again: `nil`
+    /// leaves the question to it.
+    func handOverInstallStatsChoice(_ shares: Bool?)
+    /// Sends one report the person chose to share. Failure is silent.
+    func sendInstallStats(_ body: Data) async
   }
 
   extension InstallerEnvironment {
@@ -904,5 +920,8 @@
       ReleaseChannelReport(availability: await channelAvailability())
     }
     public func existingInstallationChannel(sourceIdentifier: String?) -> ReleaseChannel? { nil }
+    public func installStatsFacts() -> InstallStatsFacts? { nil }
+    public func handOverInstallStatsChoice(_ shares: Bool?) {}
+    public func sendInstallStats(_ body: Data) async {}
   }
 #endif

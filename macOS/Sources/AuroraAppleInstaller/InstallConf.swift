@@ -30,6 +30,10 @@ public enum InstallConfError: Error, Equatable, Sendable {
 /// keycode, then the four levels' Unicode code points in hex, empty for none.
 /// It follows `keyboard` when both are present.
 ///
+/// `stats`, when present, is whether the owner chose to share anonymous
+/// statistics (`1` or `0`), so the first boot doesn't ask again. Without it
+/// the first boot asks before it sends anything. It comes last.
+///
 /// The lines' own limits add up to more than `maximumBytes`, which bounds the
 /// whole document: a bigger one is refused (`documentTooLarge`), and the app
 /// then hands over without the keymap, which `keyboard` still names.
@@ -57,10 +61,11 @@ public struct InstallConf: Equatable, Sendable {
   public let authorizedKey: String?
   public let keyboard: String?
   public let keymap: String?
+  public let sharesStats: Bool?
 
   public init(
     encrypt: Bool, lane: String, authorizedKey: String? = nil, keyboard: String? = nil,
-    keymap: String? = nil
+    keymap: String? = nil, sharesStats: Bool? = nil
   ) throws {
     guard Self.allowedLanes.contains(lane) else {
       throw InstallConfError.invalidLane
@@ -79,6 +84,7 @@ public struct InstallConf: Equatable, Sendable {
     self.authorizedKey = authorizedKey
     self.keyboard = keyboard
     self.keymap = keymap
+    self.sharesStats = sharesStats
     guard serialized.utf8.count <= Self.maximumBytes else {
       throw InstallConfError.documentTooLarge
     }
@@ -148,6 +154,9 @@ public struct InstallConf: Equatable, Sendable {
     if let keymap {
       lines.append("keymap=\(keymap)")
     }
+    if let sharesStats {
+      lines.append("stats=\(sharesStats ? "1" : "0")")
+    }
     return lines.map { $0 + "\n" }.joined()
   }
 
@@ -185,13 +194,14 @@ public struct InstallConf: Equatable, Sendable {
     let authorizedKey = optional("authorized_key")
     let keyboard = optional("keyboard")
     let keymap = optional("keymap")
-    guard rest.isEmpty else {
+    let stats = optional("stats")
+    guard rest.isEmpty, [nil, "0", "1"].contains(stats) else {
       throw InstallConfError.invalidDocument
     }
     do {
       return try InstallConf(
         encrypt: encrypt, lane: lane, authorizedKey: authorizedKey, keyboard: keyboard,
-        keymap: keymap)
+        keymap: keymap, sharesStats: stats.map { $0 == "1" })
     } catch let error as InstallConfError where error != .invalidLane {
       throw InstallConfError.invalidDocument
     }

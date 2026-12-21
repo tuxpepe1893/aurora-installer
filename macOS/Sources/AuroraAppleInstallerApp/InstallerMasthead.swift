@@ -19,17 +19,17 @@ struct MacHeaderDisplay {
     name: "MacBook Neo", chip: "Apple A18 Pro", symbol: "laptopcomputer",
     powerButtonGuide: .notebook, deviceIdentifier: simulationDeviceIdentifier)
 
+  /// The glyph for a Mac named by its family: the same SF Symbol, by the
+  /// same rule, as Recovery's masthead (`AuroraDesign.MachineGlyph`).
+  static func symbol(forMachine name: String) -> String {
+    AuroraDesign.MachineGlyph.symbol(forMachine: name)
+  }
+
   static func inspect(isSimulation: Bool) -> MacHeaderDisplay {
     if isSimulation { return .simulation }
     guard let identity = try? AppleSiliconHostInspector().inspectIdentity() else { return .unknown }
     let family = MacModelNames.entry(for: identity.deviceIdentifier)?.family
-    let symbol: String
-    switch family {
-    case "MacBook Air", "MacBook Pro", "MacBook Neo": symbol = "laptopcomputer"
-    case "Mac mini": symbol = "macmini"
-    case "Mac Studio": symbol = "macstudio"
-    default: symbol = "desktopcomputer"
-    }
+    let symbol = Self.symbol(forMachine: family ?? "Mac")
     return MacHeaderDisplay(
       name: family ?? "Mac", chip: identity.chip, symbol: symbol,
       powerButtonGuide: MacPowerButtonGuide(
@@ -128,11 +128,29 @@ struct MachineIdentity: View {
   let device: MacHeaderDisplay
   @Environment(\.installerFlavour) private var flavour
 
+  static let glyphBox = CGFloat(AuroraDesign.MachineGlyph.box)
+  static let glyphPointSize = CGFloat(AuroraDesign.MachineGlyph.pointSize)
+  static let glyphSpacing = CGFloat(AuroraDesign.MachineGlyph.spacing)
+
+  /// `AuroraDesign.MachineGlyph.weight` as a SwiftUI weight.
+  static var glyphWeight: Font.Weight {
+    switch AuroraDesign.MachineGlyph.weight {
+    case .light: .light
+    case .regular: .regular
+    case .medium: .medium
+    case .semibold: .semibold
+    case .bold: .bold
+    }
+  }
+
   var body: some View {
-    HStack(spacing: Space.m) {
+    HStack(spacing: Self.glyphSpacing) {
+      // Recovery draws the same symbol at the same size and weight.
       Image(systemName: device.symbol)
-        .font(.title2.weight(.light))
-        .frame(width: 30, height: 30)
+        .font(
+          .system(size: Self.glyphPointSize, weight: Self.glyphWeight)
+        )
+        .frame(width: Self.glyphBox, height: Self.glyphBox)
         .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 1) {
         Text(device.name).font(Font.callout.weight(.semibold))

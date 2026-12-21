@@ -125,6 +125,23 @@
       XCTAssertLessThanOrEqual(largest.serializedData.count, InstallConf.maximumBytes)
     }
 
+    func testCarriesTheStatisticsChoiceLast() throws {
+      for (choice, line) in [(true, "stats=1\n"), (false, "stats=0\n")] {
+        let conf = try InstallConf(
+          encrypt: true, lane: "rc", keyboard: "com.apple.keylayout.US", sharesStats: choice)
+        XCTAssertEqual(
+          conf.serialized,
+          "format=1\nencrypt=1\nlane=rc\nkeyboard=com.apple.keylayout.US\n" + line)
+        XCTAssertEqual(try InstallConf.parse(conf.serialized), conf)
+      }
+      XCTAssertNil(try InstallConf.parse("format=1\nencrypt=1\nlane=rc\n").sharesStats)
+      for tail in ["stats=\n", "stats=yes\n", "stats=1\nstats=1\n", "stats=1\nkeyboard=us\n"] {
+        XCTAssertThrowsError(try InstallConf.parse("format=1\nencrypt=1\nlane=rc\n" + tail)) {
+          XCTAssertEqual($0 as? InstallConfError, .invalidDocument)
+        }
+      }
+    }
+
     func testRejectsKeymapsAFirstBootCouldMisread() {
       for keymap in [
         "", "16:61,41,e6", "16:61,41,e6,c6,", "0:61,,,", "1000:61,,,", "16:6A,,,",

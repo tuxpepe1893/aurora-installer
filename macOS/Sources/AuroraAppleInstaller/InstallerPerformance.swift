@@ -84,14 +84,28 @@
       InstallerTimingRecorder.current?.step(phase, start: start, end: end, completed: completed)
       let elapsed = InstallerLog.duration(nanoseconds: end - min(start, end))
       if let failure {
-        InstallerLog.record(.error, "Stopped \(phase) after \(elapsed): \(reason(for: failure))")
+        // A step stopped on request (a choice changed, the window closed)
+        // didn't go wrong: it reads at the level its start did.
+        InstallerLog.record(
+          isCancellation(failure) ? level : .error,
+          "Stopped \(phase) after \(elapsed): \(reason(for: failure))")
       } else {
         InstallerLog.record(level, "Finished \(phase) in \(elapsed)")
       }
     }
 
+    /// Whether the work stopped because it was asked to, not because it failed.
+    static func isCancellation(_ error: any Error) -> Bool {
+      switch error {
+      case is CancellationError: true
+      case let prefetch as PayloadPrefetchError: prefetch == .cancelled
+      case let urlError as URLError: urlError.code == .cancelled
+      default: false
+      }
+    }
+
     static func reason(for error: any Error) -> String {
-      if error is CancellationError { return "cancelled" }
+      if isCancellation(error) { return "cancelled" }
       if let failure = error as? RestoreFailure { return failure.message }
       if let localized = error as? any LocalizedError,
         let description = localized.errorDescription, !description.isEmpty

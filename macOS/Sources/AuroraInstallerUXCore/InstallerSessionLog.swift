@@ -8,12 +8,19 @@
   struct InstallerSessionLog {
     private var kind = ""
     private var since = ContinuousClock.now
+    private var phaseDurations: [String: Duration] = [:]
+
+    private static let summaryKinds = ["inspecting", "preparing", "installing"]
 
     mutating func entered(_ phase: InstallerSessionPhase) {
       let next = Self.kind(of: phase)
       guard next != kind else { return }
       let elapsed = since.duration(to: .now)
-      let left = Self.title(ofKind: kind)
+      let leftKind = kind
+      let left = Self.title(ofKind: leftKind)
+      if Self.summaryKinds.contains(leftKind) {
+        phaseDurations[leftKind, default: .zero] += elapsed
+      }
       kind = next
       since = .now
       // An instant step, such as leaving the welcome page, needs no timing.
@@ -23,6 +30,27 @@
       for (index, line) in Self.lines(for: phase).enumerated() {
         InstallerLog.record(line.0, source: "Installer", line.1 + (index == 0 ? timing : ""))
       }
+      if next == "recovery" || next == "done", let summary = sessionSummaryLine() {
+        InstallerLog.record(.progress, source: "Installer", summary)
+      }
+    }
+
+    private func sessionSummaryLine() -> String? {
+      var parts: [String] = []
+      for key in Self.summaryKinds {
+        guard let duration = phaseDurations[key], let title = Self.title(ofKind: key) else {
+          continue
+        }
+        parts.append("\(title) \(Self.decimalSeconds(duration))")
+      }
+      guard !parts.isEmpty else { return nil }
+      return "Session phases: \(parts.joined(separator: ", "))"
+    }
+
+    private static func decimalSeconds(_ duration: Duration) -> String {
+      let (whole, attoseconds) = duration.components
+      let seconds = max(0, Double(whole) + Double(attoseconds) / 1e18)
+      return String(format: "%.1f s", seconds)
     }
 
     private static func seconds(_ duration: Duration) -> String {

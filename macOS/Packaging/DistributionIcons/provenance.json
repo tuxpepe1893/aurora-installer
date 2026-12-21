@@ -18,15 +18,115 @@
         1024
       ],
       "used_by": [
-        "fedora",
-        "arch",
-        "nixos",
-        "omarchy",
-        "debian",
-        "ubuntu"
+        "ubuntu",
+        "uefi-only"
       ],
-      "reason": "A startup volume icon is Aurora\u2019s product branding, so every installation shows the Aurora mark. Debian\u2019s logo may not be product branding, Arch Linux\u2019s marks need the Project Lead\u2019s permission, and the Fedora Remix, NixOS and Debian logos the chooser shows are licensed only to identify the base distribution (Resources/BrandSources/manifest.json records each one)."
+      "reason": "The Aurora mark is the fallback: the UEFI-only payload and any distribution without its own logo icon (today Ubuntu, which ships no logo) show it."
+    },
+    "fedora": {
+      "source": "https://fedoraproject.org/w/uploads/8/84/Fedora_Remix_secondary_mark.svg",
+      "brand_manifest_entry": "DistributionLogos/fedora-dark.png",
+      "source_sha256": "681cae643c63f2f3ceabea5af5c21b4e2315d806ecdf78c368b00a046740a1cd",
+      "transformation": "Fedora Remix secondary mark, the sheet's top-left cell in the dark treatment (Fedora Blue #3c6eb4 lozenge, white 'fedora', white 'remix'), as fedora-dark.png. Never the Fedora logo itself. Rendered by scripts/render-distribution-volume-icons.py: trimmed to the mark, fitted centred into 80% of a transparent square at each size.",
+      "sha256": "55055b29b5ea0ae048157eb221ddefd368edfccb3d98f99b249e076bb3ae2bee",
+      "bytes": 125915,
+      "sizes": [
+        16,
+        32,
+        64,
+        128,
+        256,
+        512,
+        1024
+      ],
+      "used_by": [
+        "fedora"
+      ],
+      "reason": "Identifies the installed distribution in Startup Options, as the Asahi Linux installer does with each distribution's logo (Ryan, 2026-12-20)."
+    },
+    "arch": {
+      "source": "https://gitlab.archlinux.org/archlinux/packaging/packages/filesystem/-/raw/main/archlinux-logo.svg",
+      "brand_manifest_entry": "DistributionLogos/arch.png",
+      "source_sha256": "3ffe8ea4e98db43a3ec4dcca55fd4009cd8b8d220f0996aef7a5b427fdf65234",
+      "transformation": "The Arch Linux crystal mark, unmodified colours and proportions. Rendered by scripts/render-distribution-volume-icons.py: trimmed to the mark, fitted centred into 80% of a transparent square at each size.",
+      "sha256": "79c1814d630107e9fe352c4932d7f2d70adee66ba73fc5f525666f85761386e0",
+      "bytes": 116386,
+      "sizes": [
+        16,
+        32,
+        64,
+        128,
+        256,
+        512,
+        1024
+      ],
+      "used_by": [
+        "arch"
+      ],
+      "reason": "Identifies the installed distribution in Startup Options, as the Asahi Linux installer does with each distribution's logo (Ryan, 2026-12-20)."
+    },
+    "nixos": {
+      "source": "https://brand.nixos.org/logos/nixos-logomark-default-gradient-minimal.svg",
+      "brand_manifest_entry": "DistributionLogos/nixos.png",
+      "source_sha256": "62b3a57bdaa8d06f76bef0a3cbd14093234e772033d4347ec6873efc2a4ad329",
+      "transformation": "The NixOS default gradient logomark, unmodified, with clear space; credited in TASL form under About. Rendered by scripts/render-distribution-volume-icons.py: trimmed to the mark, fitted centred into 80% of a transparent square at each size.",
+      "sha256": "781b8ae50299e18f1a2b5b9f154787517b65f94bba524153528b6ddad8f44c80",
+      "bytes": 184207,
+      "sizes": [
+        16,
+        32,
+        64,
+        128,
+        256,
+        512,
+        1024
+      ],
+      "used_by": [
+        "nixos"
+      ],
+      "reason": "Identifies the installed distribution in Startup Options, as the Asahi Linux installer does with each distribution's logo (Ryan, 2026-12-20)."
+    },
+    "omarchy": {
+      "source": "Resources/DistributionLogos/omarchy.png",
+      "brand_manifest_entry": "DistributionLogos/omarchy.png",
+      "source_sha256": "5b8bebb201e3dcfc74376ff49bb0f68eb4a0c6fcc7fe7b6aa5ca13a518f04b46",
+      "transformation": "Aurora Silicon's own Omarchy Mac artwork (512 px source, so no 1024 px record). Rendered by scripts/render-distribution-volume-icons.py: trimmed to the mark, fitted centred into 80% of a transparent square at each size.",
+      "sha256": "b8afa5ea9e4c3a7c1d94e09c2919b55cc10bcdac6cb9a59469b60b59eaa8f8bf",
+      "bytes": 21700,
+      "sizes": [
+        16,
+        32,
+        64,
+        128,
+        256,
+        512
+      ],
+      "used_by": [
+        "omarchy"
+      ],
+      "reason": "Identifies the installed distribution in Startup Options, as the Asahi Linux installer does with each distribution's logo (Ryan, 2026-12-20)."
+    },
+    "debian": {
+      "source": "https://www.debian.org/logos/openlogo-nd.svg",
+      "brand_manifest_entry": "DistributionLogos/debian.png",
+      "source_sha256": "89a3ca1a1bc91610edcc637457e7275a159309f4621829b2a0170e28970cac20",
+      "transformation": "The Debian Open Use Logo (swirl only), unmodified. Rendered by scripts/render-distribution-volume-icons.py: trimmed to the mark, fitted centred into 80% of a transparent square at each size.",
+      "sha256": "3963132eacfe2ca45930969848175ef9d3148c408b55cfe5b15c8f6834ea2d3a",
+      "bytes": 155273,
+      "sizes": [
+        16,
+        32,
+        64,
+        128,
+        256,
+        512,
+        1024
+      ],
+      "used_by": [
+        "debian"
+      ],
+      "reason": "Identifies the installed distribution in Startup Options, as the Asahi Linux installer does with each distribution's logo (Ryan, 2026-12-20)."
     }
   },
-  "reproduction": "For each recorded size, render the source with rsvg-convert -w SIZE -h SIZE SOURCE; encode the seven PNGs as ICNS records icp4,icp5,icp6,ic07,ic08,ic09,ic10 using big-endian 32-bit record and file lengths. No background is added."
+  "reproduction": "aurora: for each recorded size, render the source with rsvg-convert -w SIZE -h SIZE SOURCE. Every other icon: python3 scripts/render-distribution-volume-icons.py SOURCES_DIR, with SOURCES_DIR holding the recorded sources (checked against source_sha256). Each ICNS holds PNG records icp4,icp5,icp6,ic07,ic08,ic09,ic10 (up to the largest recorded size) with big-endian 32-bit record and file lengths. No background is added."
 }

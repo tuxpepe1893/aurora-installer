@@ -466,12 +466,13 @@
       _ timing: InstallerTimingRecorder, outcome: String, in workingDirectory: URL,
       now: Date = Date()
     ) -> URL? {
-      write(
+      let summaryLine = timing.phaseSummaryLine().map { "summary: \($0)\n" } ?? ""
+      return write(
         """
         Aurora installer timing
         time: \(timestamp(now))
         outcome: \(outcome)
-        \(timing.summary)
+        \(summaryLine)\(timing.summary)
         """, prefix: timingPrefix, in: workingDirectory, now: now)
     }
 

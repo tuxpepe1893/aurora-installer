@@ -57,6 +57,7 @@ jobs:
     timeout-minutes: 90
     outputs:
       omarchy: ${{ steps.catalogs.outputs.omarchy }}
+      ubuntu: ${{ steps.catalogs.outputs.ubuntu }}
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
       XCODEBUILDMCP_SENTRY_DISABLED: 'true'
@@ -171,7 +172,11 @@ jobs:
           # then: an Omarchy it can't install must never be offered.
           omarchy=(source/'omarchy-hyprland').exists() or (source/'omarchy-hyprland').is_symlink()
           assert omarchy or os.environ['AURORA_FLAVOUR']!='omarchy','the Omarchy flavour needs omarchy-hyprland at this profiles revision'
-          for profile in sorted(expected|({'omarchy-hyprland'} if omarchy else set())):
+          # Ubuntu ships the same way, both profiles or none: an app without
+          # them hides Ubuntu.
+          ubuntu_profiles={f'ubuntu-{s}' for s in ('gnome','minimal')}
+          ubuntu=any((source/p).exists() or (source/p).is_symlink() for p in ubuntu_profiles)
+          for profile in sorted(expected|({'omarchy-hyprland'} if omarchy else set())|(ubuntu_profiles if ubuntu else set())):
               destination=root/'Profiles'/profile
               destination.mkdir(parents=True)
               for name in ('release.json','trust-root.ed25519.pub','catalog.json','catalog.json.sig'):
@@ -200,10 +205,11 @@ jobs:
                   (destination/'channels'/channel).mkdir(parents=True)
                   shutil.copyfile(original,destination/'channels'/channel/'catalog.signed.json')
           with open(os.environ['GITHUB_ENV'],'a') as environment:
-              environment.write(f'AURORA_ENABLE_OMARCHY={int(omarchy)}\n')
+              environment.write(f'AURORA_ENABLE_OMARCHY={int(omarchy)}\nAURORA_BUNDLE_UBUNTU={int(ubuntu)}\n')
           with open(os.environ['GITHUB_OUTPUT'],'a') as output:
-              output.write(f'omarchy={str(omarchy).lower()}\n')
+              output.write(f'omarchy={str(omarchy).lower()}\nubuntu={str(ubuntu).lower()}\n')
           print('Omarchy', 'bundled' if omarchy else 'not published at this revision')
+          print('Ubuntu', 'bundled' if ubuntu else 'not published at this revision')
           PYCATALOGS
       - name: Require catalogs paired with this execution contract
         env:
@@ -220,6 +226,8 @@ jobs:
           expected={f'{d}-{s}' for d in ('fedora','arch','nixos','debian') for s in ('kde','gnome','minimal')}
           if os.environ['AURORA_ENABLE_OMARCHY']=='1':
               expected.add('omarchy-hyprland')
+          if os.environ['AURORA_BUNDLE_UBUNTU']=='1':
+              expected|={'ubuntu-gnome','ubuntu-minimal'}
           assert {p.name for p in profiles.iterdir()} == expected
           schemas=set()
           models_by_profile={}
@@ -368,6 +376,8 @@ jobs:
           expected={f'{d}-{s}' for d in ('fedora','arch','nixos','debian') for s in ('kde','gnome','minimal')}
           if os.environ['AURORA_ENABLE_OMARCHY']=='1':
               expected.add('omarchy-hyprland')
+          if os.environ['AURORA_BUNDLE_UBUNTU']=='1':
+              expected|={'ubuntu-gnome','ubuntu-minimal'}
           sealed=bool(os.environ['STABLE_RELEASE_TAG']) or os.environ['AURORA_LOCAL_PAYLOAD_TEST_BUILD']=='1'
           assert manifest['sealed']==sealed and set(manifest['profiles'])==expected
           assert {p.name for p in profiles.iterdir()}==expected
@@ -470,6 +480,7 @@ jobs:
           APP_VERSION: ${{ inputs.version }}
           RELEASE_TAG: ${{ inputs.release-tag }}
           OMARCHY: ${{ needs.build.outputs.omarchy }}
+          UBUNTU: ${{ needs.build.outputs.ubuntu }}
           NOTES_PATH: ${{ inputs.notes_path }}
         shell: bash
         run: |
@@ -532,6 +543,8 @@ jobs:
           profiles = 'twelve distribution profiles'
           if os.environ.get('OMARCHY') == 'true':
               profiles = 'twelve distribution profiles and Omarchy'
+          if os.environ.get('UBUNTU') == 'true':
+              profiles += ', plus two Ubuntu profiles'
           footer = '\n'.join([
               '---',
               '',

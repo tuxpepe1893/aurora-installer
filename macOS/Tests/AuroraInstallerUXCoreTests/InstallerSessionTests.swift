@@ -2225,6 +2225,12 @@
   }
 
   final class MockInstallerEnvironment: InstallerEnvironment, @unchecked Sendable {
+    var statsFacts: InstallStatsFacts?
+    private(set) var sentStats = [Data]()
+    private(set) var statsChoices = [Bool?]()
+    func installStatsFacts() -> InstallStatsFacts? { statsFacts }
+    func handOverInstallStatsChoice(_ shares: Bool?) { statsChoices.append(shares) }
+    func sendInstallStats(_ body: Data) async { sentStats.append(body) }
     var accountReply: RecoveryAccountReply? = RecoveryAccountReply(
       ticket: "completed-install",
       target: RecoveryAccountTarget(

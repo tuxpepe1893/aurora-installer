@@ -126,6 +126,11 @@
     }
 
     func failed(_ error: any Error) {
+      // Stopped on request, as when a changed choice makes this file unneeded.
+      if InstallerPerformance.isCancellation(error) {
+        finish(.progress, "\(fileName): download cancelled")
+        return
+      }
       finish(.error, "\(fileName) failed: \(PayloadPrefetchFailure.reason(for: error))")
     }
 

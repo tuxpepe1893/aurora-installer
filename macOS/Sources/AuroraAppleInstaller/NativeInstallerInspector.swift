@@ -83,7 +83,9 @@
           knownInstallations: NativeKnownInstallations.recognize(disk),
           displayGeometry: NativeDiskDisplayGeometry(snapshot: disk.snapshot),
           // Display only: a layout this cannot describe never blocks inspection.
-          diskLayout: try? NativeDiskLayout(disk))
+          // Permission-denied boot objects on other startup containers are
+          // deferred to the privileged helper, which runs as root.
+          diskLayout: try? NativeDiskLayout(disk, deferPermissionDenied: true))
         try Task.checkCancellation()
         return result
       }
@@ -111,15 +113,29 @@
     /// The EFI partitions a startup container's bootloader chainloads. Nil
     /// when its boot object can't be read or parsed: unknown, not none.
     static func bootPartitions(_ tree: any RemovalFileReading) -> [String]? {
-      guard
-        let boot = try? tree.read(
-          ["Finish Installation.app", "Contents", "Resources", "boot.bin"], limit: 64 << 20),
-        let names = RemovalEvidence.efiPartitions(bootObject: boot)
-      else { return nil }
+      bootPartitionProbe(tree).partitions
+    }
+
+    static func bootPartitionProbe(_ tree: any RemovalFileReading) -> (
+      partitions: [String]?, permissionDenied: Bool
+    ) {
+      let boot: Data?
+      do {
+        boot = try tree.read(
+          ["Finish Installation.app", "Contents", "Resources", "boot.bin"],
+          limit: RemovalEvidence.maximumStubBootObjectBytes)
+      } catch let failure as RemovalFailure where failure.permissionDenied {
+        return (nil, true)
+      } catch {
+        return (nil, false)
+      }
+      guard let boot, let names = RemovalEvidence.efiPartitions(bootObject: boot) else {
+        return (nil, false)
+      }
       let parsed = names.map { UUID(uuidString: $0)?.uuidString }
       // One unreadable name makes the whole list unknown.
-      guard parsed.allSatisfy({ $0 != nil }) else { return nil }
-      return parsed.compactMap { $0 }
+      guard parsed.allSatisfy({ $0 != nil }) else { return (nil, false) }
+      return (parsed.compactMap { $0 }, false)
     }
 
     func collect(host: AppleSiliconHostInspection) throws -> NativeCollectedDisk {
@@ -197,9 +213,14 @@
               version = product
               break
             }
+            let probe =
+              stub
+              ? NativeDiskCollector.bootPartitionProbe(tree)
+              : (partitions: nil, permissionDenied: false)
             return NativeSystemVolumeFacts(
               group: group, label: system.name, stub: stub, version: version,
-              bootPartitions: stub ? NativeDiskCollector.bootPartitions(tree) : nil)
+              bootPartitions: probe.partitions,
+              bootPartitionsPermissionDenied: probe.permissionDenied ? true : nil)
           }
           // The booted System volume is normally a mounted snapshot, whose
           // BSD identity differs from the underlying System volume's identity.

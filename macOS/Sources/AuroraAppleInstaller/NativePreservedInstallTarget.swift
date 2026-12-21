@@ -7,9 +7,12 @@
     case imageTooLarge
     /// The kept ESP lacks room for the payload's files and their rollback copies.
     case espFull(requiredBytes: UInt64, availableBytes: UInt64)
-    /// The installed Stage 1 is a Mach-O one an earlier installer enrolled
-    /// unpadded (loading `m1n1/boot.bin`, or with no full execute window in
-    /// Recovery's receipt). This installer only resets padded ones.
+    /// The installed Stage 1 is incompatible with keeping on Reset: either a
+    /// Mach-O object an earlier installer enrolled unpadded (loading
+    /// `m1n1/boot.bin`, or with no full execute window in Recovery's receipt),
+    /// or an intact modern Stage 1 from an earlier revision whose code differs
+    /// from the selected release on a same-distro Reset. Update Boot Loader
+    /// re-enrolls the current Stage 1.
     case earlierStage1
     /// The Linux root partition belongs to a multi-device Btrfs filesystem,
     /// so Reset would overwrite only one member and orphan the others.

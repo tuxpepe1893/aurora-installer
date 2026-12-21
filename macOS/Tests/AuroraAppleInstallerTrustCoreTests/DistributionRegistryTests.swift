@@ -63,7 +63,7 @@
         notice:
           "Aurora, based on Ubuntu 26.04, is not provided or endorsed by Canonical. "
           + "Ubuntu is a registered trademark of Canonical Ltd.",
-        legacyTitles: [], layouts: ["ubuntu-btrfs-v1": "btrfs"], availability: .developerOnly),
+        legacyTitles: [], layouts: ["ubuntu-btrfs-v1": "btrfs"], availability: .everyone),
       Expected(
         id: "omarchy", title: "Omarchy Aurora", shortTitle: "Omarchy",
         desktops: ["hyprland"], defaultDesktop: "hyprland",

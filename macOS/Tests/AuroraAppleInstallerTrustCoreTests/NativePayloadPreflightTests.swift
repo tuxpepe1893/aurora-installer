@@ -204,6 +204,55 @@
           NativePayloadPreflight.portableGRUB(
             bootHeader: header, efi: grub, config: Data(invalid.utf8)))
       }
+      // The staged-marker stub (aurora-platform#123) names the marker through
+      // aurora_marker, which an installed system's ID file may replace.
+      let staged = """
+        set aurora_boot=
+        set aurora_marker=/grub/aurora-boot-\(uuid)
+        set aurora_env="($aurora_esp)/aurora/grub-\(uuid).env"
+        if [ -n "$aurora_esp" ]; then
+          if test -f "$aurora_env"; then
+            set aurora_install_boot=
+            load_env --file="$aurora_env" aurora_install_boot
+            set aurora_marker=/grub/aurora-boot-$aurora_install_boot
+          fi
+        fi
+        if [ -n "$aurora_disk" ]; then
+          for aurora_number in 1 2 3 4; do
+            if test -f "($aurora_disk,gpt$aurora_number)$aurora_marker"; then
+              if [ -n "$aurora_boot" ]; then
+                set aurora_boot=
+                break
+              fi
+              set aurora_boot="$aurora_disk,gpt$aurora_number"
+            fi
+          done
+        fi
+        if [ -n "$aurora_boot" ]; then
+          set root="$aurora_boot"
+          export aurora_boot
+          set prefix=($root)/grub
+          export prefix
+          configfile ($root)/grub/grub.cfg
+        fi
+        """
+      XCTAssertTrue(
+        NativePayloadPreflight.portableGRUB(
+          bootHeader: header, efi: grub, config: Data(staged.utf8)))
+      for invalid in [
+        staged.replacingOccurrences(
+          of: "set aurora_marker=/grub/aurora-boot-\(uuid)",
+          with: "set aurora_marker=/grub/aurora-boot-00000000-0000-0000-0000-000000000001"),
+        staged.replacingOccurrences(
+          of: "set aurora_marker=/grub/aurora-boot-\(uuid)\n", with: ""),
+        staged.replacingOccurrences(
+          of: "gpt$aurora_number)$aurora_marker", with: "gpt2)$aurora_marker"),
+        staged.replacingOccurrences(of: "export aurora_boot", with: ""),
+      ] {
+        XCTAssertFalse(
+          NativePayloadPreflight.portableGRUB(
+            bootHeader: header, efi: grub, config: Data(invalid.utf8)))
+      }
       // No config, another filesystem's UUID, or no prefix from the search.
       XCTAssertFalse(NativePayloadPreflight.portableGRUB(bootHeader: header, efi: grub))
       XCTAssertFalse(

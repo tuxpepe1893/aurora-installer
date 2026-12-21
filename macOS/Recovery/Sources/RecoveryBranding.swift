@@ -20,14 +20,17 @@ enum RecoveryBranding {
 
   static let productName = AuroraDesign.Copy.productName(flavour)
 
-  /// The system being installed, as people know it ("Fedora Remix").
-  static let systemName: String =
+  /// The system being installed, as people know it ("Fedora Remix"). A
+  /// chooser title such as "Aurora, based on Debian testing" reads as the
+  /// startup name, "Aurora Debian Testing", on every page. Where the person
+  /// must pick the volume itself, the pages use `DestinationVolume.name`.
+  static let systemName: String = InstallConfiguration.systemDisplayName(
     previewDistribution
-    ?? configured { $0.distributionName }.flatMap {
-      InstallConfiguration.isDisplayName($0, limit: 80) ? $0 : nil
-    }
-    ?? (flavour == .aurora
-      ? RecoveryActions.volumeName : AuroraDesign.Copy.defaultSystemName(flavour))
+      ?? configured { $0.distributionName }.flatMap {
+        InstallConfiguration.isDisplayName($0, limit: 80) ? $0 : nil
+      }
+      ?? (flavour == .aurora
+        ? RecoveryActions.volumeName : AuroraDesign.Copy.defaultSystemName(flavour)))
 
   /// The channel pill, or nil on the stable channel.
   static let channel: String? = AuroraDesign.Copy.channelLabel(

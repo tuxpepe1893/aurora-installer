@@ -204,8 +204,13 @@
       "Live progress isn’t available. The installer checks the result when it finishes."
     public static let installPreparing = "Preparing the installation…"
     public static let installMakingRoomStep = "Making room on the disk"
-    /// Shown on the Install screen when making room on the disk has been
-    /// running for over a minute.
+    /// Shown as soon as making room on the disk starts. macOS can stop
+    /// responding while it shrinks its own container: the pointer and every
+    /// app, not only this one.
+    public static let installResizePauseNote =
+      "Your Mac may stop responding for up to a minute while macOS makes room. This is normal."
+    /// Replaces that note when making room on the disk has been running for
+    /// over a minute.
     public static let installResizeSlowReassurance =
       "Shrinking a heavily used macOS container can take 30 to 60 minutes while macOS relocates data blocks. The installer is still working."
     public static let installResizeReassuranceThresholdSeconds: TimeInterval = 60

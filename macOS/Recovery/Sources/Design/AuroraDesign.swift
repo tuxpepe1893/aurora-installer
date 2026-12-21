@@ -202,8 +202,6 @@ public enum AuroraDesign {
     public static let mastheadHeight: Double = 40
     public static let mastheadMark: Double = 36
     public static let omarchyMastheadMark: Double = 38
-    public static let machineGlyphWidth: Double = 30
-    public static let machineGlyphHeight: Double = 22
     public static let stepBarHeight: Double = 4
     public static let progressHeight: Double = 6
     public static let checklistDot: Double = 18
@@ -227,7 +225,29 @@ public enum AuroraDesign {
   }
 
   public enum Weight: Equatable, Sendable {
-    case regular, medium, semibold, bold
+    case light, regular, medium, semibold, bold
+  }
+
+  /// This Mac's glyph at the masthead's right. Both stages draw the same SF
+  /// Symbol at the same size and weight, in a square box, beside the Mac's
+  /// name and chip.
+  public enum MachineGlyph {
+    /// The symbol's point size: the system's title 2 size.
+    public static let pointSize: Double = 17
+    public static let weight: Weight = .light
+    /// The square the symbol is centred in.
+    public static let box: Double = 30
+    /// Between the glyph and the name and chip.
+    public static let spacing: Double = Space.m
+
+    /// The SF Symbol for a Mac named by its family or full product name
+    /// ("MacBook Pro", "MacBook Pro (14-inch, M4 Pro, 2024)", "Mac mini").
+    public static func symbol(forMachine name: String) -> String {
+      if name.hasPrefix("MacBook") { return "laptopcomputer" }
+      if name.hasPrefix("Mac mini") { return "macmini" }
+      if name.hasPrefix("Mac Studio") { return "macstudio" }
+      return "desktopcomputer"
+    }
   }
 
   /// A text style: size, weight, whether it is monospaced, letter spacing.

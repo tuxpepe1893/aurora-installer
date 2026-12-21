@@ -21,6 +21,7 @@ The disk operations are performed by `aurora-stub` (aurora-silicon/apfs); this
 is the user-facing command.
 """
 import argparse
+import binascii
 import fcntl
 import hashlib
 import json
@@ -29,6 +30,7 @@ import plistlib
 import re
 import shlex
 import stat
+import struct
 import subprocess
 import sys
 import uuid
@@ -427,6 +429,15 @@ def matches_rollback(journal, prefixes):
     return bool(expected) and actual == expected
 
 
+def firmware_build(report, version):
+    """Read the unique System version and build from aurora-stub inspect."""
+    rows = [line for line in report.splitlines() if line.startswith("  version:")]
+    if len(rows) != 1:
+        return None
+    match = re.fullmatch(rf"  version: +{re.escape(version)} \(([A-Za-z0-9]+)\)", rows[0])
+    return match[1] if match else None
+
+
 def restored_policy_pairs(report):
     """Require both bindings on each role in each reported policy generation."""
     # The inventory digest separately verifies full file names and hashes.
@@ -480,6 +491,71 @@ def parse_container_space(inspect_text):
 
 def _align_up(val, align):
     return ((val + align - 1) // align) * align
+
+
+def verify_growth_gpt(pt):
+    """sfdisk can silently select one of two valid, conflicting partition maps."""
+    disk, ss = pt["device"], pt["sectorsize"]
+
+    def read(lba, size):
+        data = os.pread(f.fileno(), size, lba * ss)
+        if len(data) != size:
+            raise ValueError("short read")
+        return data
+
+    def table(here, other):
+        header = bytearray(read(here, ss))
+        magic, version, length, crc, reserved = struct.unpack_from("<8sIIII", header)
+        header[16:20] = bytes(4)
+        if (magic != b"EFI PART" or version != 0x10000 or length != 92 or reserved
+                or binascii.crc32(header[:length]) != crc):
+            raise ValueError(f"invalid header at sector {here}")
+        current, alternate, first, last = struct.unpack_from("<QQQQ", header, 24)
+        if ((current, alternate) != (here, other) or (first, last) != (pt["firstlba"], pt["lastlba"])
+                or uuid.UUID(bytes_le=bytes(header[56:72])) != uuid.UUID(pt["id"])):
+            raise ValueError("header does not match the disk layout")
+        start, count, size, checksum = struct.unpack_from("<QIII", header, 72)
+        # Bound untrusted lengths before reading either array. Each copy must
+        # occupy its own reserved space, outside the usable partition range.
+        if size != 128 or not 128 <= count <= 4096:
+            raise ValueError("unsupported partition entry layout")
+        low, high = (2, first) if here == 1 else (last + 1, here)
+        if start < low or start * ss + count * size > high * ss:
+            raise ValueError("partition array outside its reserved space")
+        entries = read(start, count * size)
+        if binascii.crc32(entries) != checksum:
+            raise ValueError(f"invalid partition array at sector {start}")
+        return entries
+
+    try:
+        with open(disk, "rb", buffering=0) as f:
+            sectors, remainder = divmod(f.seek(0, os.SEEK_END), ss)
+            if remainder or sectors < 3:
+                raise ValueError("invalid disk size")
+            mbr = read(0, ss)
+            if (mbr[510:512] != b"\x55\xaa" or mbr[446] or mbr[450] != 0xee
+                    or struct.unpack_from("<II", mbr, 454) != (1, min(sectors - 1, 0xffffffff))
+                    or any(mbr[462:510])):
+                raise ValueError("invalid protective MBR")
+            entries = table(1, sectors - 1)
+            if entries != table(sectors - 1, 1):
+                raise ValueError("primary and backup partition arrays disagree")
+
+        # Bind the agreed map to the actual sfdisk snapshot used for planning.
+        actual = {}
+        prefix = disk + ("p" if disk[-1].isdigit() else "")
+        for offset in range(0, len(entries), 128):
+            kind, guid, first, last = struct.unpack_from("<16s16sQQ", entries, offset)
+            if kind != bytes(16):
+                node = prefix + str(offset // 128 + 1)
+                actual[node] = (kind, guid, first, last - first + 1)
+        expected = {p["node"]: (uuid.UUID(p["type"]).bytes_le, uuid.UUID(p["uuid"]).bytes_le,
+                                p["start"], p["size"]) for p in pt["partitions"]}
+        if actual != expected:
+            raise ValueError("partition entries differ from the proposed layout")
+    except (OSError, ValueError, KeyError, AttributeError, TypeError, OverflowError) as e:
+        raise Stop(f"Cannot verify both GPT copies on {disk} ({e}). "
+                   "Keep any backups and check the partition table before retrying.") from e
 
 
 def plan_stub_growth(sfdisk_data, stub_device, target_bytes=GROW_TARGET_MB << 20):
@@ -957,6 +1033,10 @@ class Upgrade:
                 raise Stop(message)
         elif not all(isinstance(state[k], str) and state[k] for k in ("original_default", "fallback")):
             raise Stop(message)
+        if "source_build" in state and (
+                "source_firmware" not in state or not isinstance(state["source_build"], str)
+                or not re.fullmatch(r"[A-Za-z0-9]+", state["source_build"])):
+            raise Stop(message)
         if "policy_digest" in state:
             if (state.get("group") != self.group or state.get("source_firmware", self.old) != self.old
                     or (state["retired_policy"] and "policy_action" not in state)):
@@ -978,6 +1058,14 @@ class Upgrade:
 
     def run(self, command, *more, **kw):
         sys.stdout.flush()
+        if command in ("disarm", "update-firmware") and "--commit" in more:
+            # Saving the recovery record and disarming can each outlast the
+            # previous power check. Leave rollback available on battery.
+            try:
+                check_external_power(growing=bool(self.grow_plan))
+            except Stop as e:
+                raise Stop(f"{e} Do not restart. Keep the recovery record and backups in {self.backups}. "
+                           f"Check recovery with `{self.cancel_command()}`.") from e
         return self.run_helper([self.tool, command, *self.args(), *more], **kw).returncode
 
     def get_default_volume(self):
@@ -1100,6 +1188,10 @@ class Upgrade:
             check_external_power()
         check_stage1_alignment(self.state, TARGET)
         self.require_no_recovery_record()
+        self.source_build = firmware_build(self.state, self.old)
+        if not self.source_build:
+            raise Stop("Cannot identify the source firmware build for rollback. "
+                       "Check aurora-stub inspect against the running OS firmware. Nothing was changed.")
         check_recovery_app(self.apfuse, self.stub, self.state)
         for dev, report in self.armed_siblings.items():
             if "state: incomplete: armed with an invalid recovery app" in report.stdout.splitlines():
@@ -1143,6 +1235,7 @@ class Upgrade:
         plan = plan_stub_growth(sfdisk_data, self.stub, self.grow_target_mb << 20)
         if plan["disk"] != disk:
             raise Stop(f"GPT device does not match {disk}. Nothing was changed.")
+        verify_growth_gpt(sfdisk_data["partitiontable"])
         partition_mb = (plan["old_size"] * plan["sector_size"]) >> 20
         if partition_mb > total_mb:
             raise Stop(f"{self.stub} already spans {partition_mb} MiB, but APFS reports {total_mb} MiB. "
@@ -1278,6 +1371,7 @@ class Upgrade:
             raise Stop(f"GPT dump changed on {disk}. Keep the original backup at {backup} and check the layout.")
         self.verify_gpt_backup(backup, dump, sync=sync)
         check_external_power(growing=True)
+        verify_growth_gpt(self.grow_layout["partitiontable"])
 
     def save_gpt_backup(self, path, dump):
         # A previous attempt can leave a valid recovery copy. Never truncate it.
@@ -1344,6 +1438,7 @@ class Upgrade:
             current = json.loads(out("sfdisk", "--json", disk))
             if current != dict(self.grow_layout, partitiontable=expected) or parent_disk_of(self.stub) != disk:
                 raise Stop("The partition table differs from the intended layout.")
+            verify_growth_gpt(expected)
             bounds = plan["new_start"] * plan["sector_size"], plan["target_bytes"]
             if kernel_extent(self.stub) != bounds:
                 raise Stop("Linux still reports a different partition offset or size.")
@@ -1405,6 +1500,8 @@ class Upgrade:
                            capture_output=True, text=True)
         if r.returncode != 0 or f"container {self.container}:" not in r.stdout or f"volume group {self.group}" not in r.stdout:
             raise Stop(f"stub identity check failed after growing {self.stub}; backups are in {self.backups}")
+        if firmware_build(r.stdout, self.old) != self.source_build:
+            raise Stop(f"Cannot verify the source firmware build after growth. Keep the backups in {self.backups}.")
         _, new_free = parse_container_space(r.stdout)
         if new_free is None or new_free < MIN_FREE_MB:
             raise Stop(f"stub still has insufficient free space after grow ({new_free} MB < {MIN_FREE_MB} MB)")
@@ -1504,6 +1601,8 @@ class Upgrade:
             grow_note=grow_note,
             fallback_note=fallback_note,
         ))
+        # Checking restore media can take minutes.
+        check_external_power(growing=bool(self.grow_plan))
         if input("Type UPGRADE to go on, anything else to stop: ").strip() != "UPGRADE":
             raise Stop("stopped. Nothing was changed.")
 
@@ -1610,13 +1709,14 @@ class Upgrade:
         result = subprocess.run([self.tool, "inspect", *self.args()], capture_output=True, text=True)
         report = result.stdout
         lines = report.splitlines()
+        build = firmware_build(report, self.old)
         states = [line for line in lines if line.startswith("state:")]
         enrolled = [line for line in lines if line.startswith("  enrolled Stage 1:")]
         if (result.returncode or f"volume group {self.group}" not in lines
                 or len(states) != 1 or not re.fullmatch(r"state: (installed|armed: .+)", states[0])
                 or len(enrolled) != 1 or not enrolled[0].startswith("  enrolled Stage 1: kernelcache.custom.")
                 or not enrolled[0].endswith(", bound to its manifest: yes")
-                or not re.search(rf"^  version: +{re.escape(self.old)} \([^)]+\)$", report, re.MULTILINE)
+                or not build or ("source_build" in state and build != state["source_build"])
                 or not re.search(r"^  boot/active: +[0-9A-F]+ \(same as Preboot\)$", report, re.MULTILINE)
                 or not restored_policy_pairs(report)
                 or not re.search(r"^journal .+: no update in progress$", report, re.MULTILINE)):
@@ -1689,6 +1789,7 @@ class Upgrade:
             "name": self.name,
             "group": self.group,
             "source_firmware": self.old,
+            "source_build": self.source_build,
             "policy_digest": self.policy_digest,
             "stage_only": self.stage_only,
             "original_default": self.default,

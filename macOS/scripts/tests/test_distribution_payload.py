@@ -606,7 +606,8 @@ class DistributionPayloadTests(unittest.TestCase):
         t6050 = {'apple,' + board for board in payload.T6050_STAGE2_REQUIRED}
         firmware = json.loads((SCRIPT.parent / 'firmware-qualification.json').read_text())
         experimental = firmware['pins']['26B123']['experimental_boards']
-        self.assertEqual(set(caution), t6050 | {'apple,' + b for b in experimental}
+        # K114s is a lab Mac: Fedora, NixOS, Arch, Debian and Omarchy have started on it.
+        self.assertEqual(set(caution), (t6050 - {'apple,k114s'}) | {'apple,' + b for b in experimental}
                          | {'apple,j804', 'apple,j833ct', 'apple,j813'})
         for board, versions in qualified.items():
             self.assertIn('27.2', versions, board)
@@ -706,15 +707,28 @@ class DistributionPayloadTests(unittest.TestCase):
                     icon = archive.read(metadata['icon'])
                 self.assertEqual(icon[:4], b'icns')
                 self.assertEqual(int.from_bytes(icon[4:8], 'big'), len(icon))
-                self.assertIn(distribution, provenance['aurora']['used_by'])
-                self.assertEqual(hashlib.sha256(icon).hexdigest(), provenance['aurora']['sha256'])
-                self.assertEqual(icon, payload.DISTRIBUTION_ICONS[distribution].read_bytes())
+                # The distribution's own logo, or the Aurora mark when it has none.
+                name, = [key for key, record in provenance.items() if distribution in record['used_by']]
+                self.assertEqual(name, distribution if distribution != 'ubuntu' else 'aurora')
+                self.assertEqual(hashlib.sha256(icon).hexdigest(), provenance[name]['sha256'])
+                self.assertEqual(len(icon), provenance[name]['bytes'])
+                self.assertEqual(icon, payload.distribution_icon_path(distribution).read_bytes())
                 if distribution in observed:
                     self.assertEqual(icon, observed[distribution])
                 observed[distribution] = icon
-        # Every system's startup volume shows the Aurora mark.
-        self.assertEqual(set(provenance), {'aurora'})
-        self.assertEqual(len(set(observed.values())), 1)
+        # Each distribution with a logo shows its own; only Ubuntu falls back.
+        self.assertEqual(set(provenance), {'aurora', 'fedora', 'arch', 'nixos', 'omarchy', 'debian'})
+        self.assertEqual(len(set(observed.values())), 6)
+        self.assertEqual(observed['ubuntu'], payload.AURORA_ICON.read_bytes())
+        for name, record in provenance.items():
+            data = (payload.ROOT / 'Packaging/DistributionIcons' / (name + '.icns')).read_bytes()
+            self.assertEqual(hashlib.sha256(data).hexdigest(), record['sha256'], name)
+
+    def test_a_distribution_without_its_own_icon_shows_the_aurora_mark(self):
+        self.assertEqual(payload.distribution_icon_path('ubuntu'), payload.AURORA_ICON)
+        self.assertEqual(payload.distribution_icon_path('future'), payload.AURORA_ICON)
+        self.assertEqual(payload.distribution_icon_path('fedora'),
+                         payload.ROOT / 'Packaging/DistributionIcons/fedora.icns')
 
     def test_debian_profiles_require_the_debian_layout(self):
         for layout in ('alarm-btrfs-v1', 'fedora-btrfs-v1', 'debian-ext4-v1'):

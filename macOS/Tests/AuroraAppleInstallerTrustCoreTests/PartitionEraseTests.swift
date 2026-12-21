@@ -1,4 +1,5 @@
 #if os(macOS)
+  import Darwin
   import Foundation
   import XCTest
 
@@ -599,6 +600,110 @@
         NativeDiskCollector.bootPartitions(
           Naming(value: "chosen.asahi,efi-system-partition=\(Fixture.uuid(811).lowercased())")),
         [Fixture.uuid(811)])
+    }
+
+    func testBootPartitionProbeDistinguishesPermissionDeniedAndAcceptsPaddedBootObjects() throws {
+      struct Denied: RemovalFileReading {
+        func read(_ components: [String], limit: Int) throws -> Data? {
+          throw RemovalFailure(message: "permission denied", permissionDenied: true)
+        }
+      }
+      struct OtherFailure: RemovalFileReading {
+        func read(_ components: [String], limit: Int) throws -> Data? {
+          throw RemovalFailure(message: "too large")
+        }
+      }
+      struct Padded: RemovalFileReading {
+        let esp: String
+        func read(_ components: [String], limit: Int) throws -> Data? {
+          XCTAssertEqual(limit, RemovalEvidence.maximumStubBootObjectBytes)
+          XCTAssertGreaterThanOrEqual(limit, 150 << 20)
+          var image = AuroraRemovalTests.auroraStage1(esp: esp)
+          image.append(Data(count: 70 << 20))
+          return image
+        }
+      }
+      let denied = NativeDiskCollector.bootPartitionProbe(Denied())
+      XCTAssertNil(denied.partitions)
+      XCTAssertTrue(denied.permissionDenied)
+      let failed = NativeDiskCollector.bootPartitionProbe(OtherFailure())
+      XCTAssertNil(failed.partitions)
+      XCTAssertFalse(failed.permissionDenied)
+      let padded = NativeDiskCollector.bootPartitionProbe(
+        Padded(esp: Fixture.uuid(811).lowercased()))
+      XCTAssertEqual(padded.partitions, [Fixture.uuid(811)])
+      XCTAssertFalse(padded.permissionDenied)
+
+      // RemovalFileTree marks EACCES as permissionDenied when running unprivileged.
+      if geteuid() != 0 {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("boot.bin")
+        try Data("stage1".utf8).write(to: file)
+        XCTAssertEqual(chmod(file.path, 0o000), 0)
+        defer { _ = chmod(file.path, 0o600) }
+        let fd = open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        let tree = try RemovalFileTree(descriptor: fd)
+        XCTAssertThrowsError(try tree.read(["boot.bin"], limit: 1 << 20)) {
+          let failure = $0 as? RemovalFailure
+          XCTAssertEqual(failure?.permissionDenied, true)
+        }
+      }
+    }
+
+    func testPermissionDeniedBootObjectDefersOnlyOnDisplayLayoutNotInHelper() throws {
+      var fixture = try Fixture.base()
+      fixture.addContainer(
+        uuid: Fixture.uuid(801), size: 2_499_805_184, after: 1 << 30,
+        volumes: Fixture.systemVolumes("NixOS Air", number: 81),
+        systems: [
+          NativeSystemVolumeFacts(
+            group: Fixture.uuid(819), label: "NixOS Air", stub: true, version: "13.5",
+            bootPartitions: nil, bootPartitionsPermissionDenied: true)
+        ])
+      let esp = fixture.add("EFI", uuid: Fixture.uuid(811), size: 500 << 20, after: 2 << 30)
+      fixture.add("Linux Filesystem", uuid: Fixture.uuid(812), size: 4 << 30)
+      let disk = try fixture.collect()
+
+      // The Partitions screen defers EACCES to the privileged helper.
+      let display = try NativeDiskLayout(disk, deferPermissionDenied: true)
+      let row = try XCTUnwrap(display.regions.first { $0.uuid == esp })
+      XCTAssertNil(row.eraseRefusal)
+      XCTAssertTrue(row.isErasable)
+
+      // The helper's strict check (default) still refuses unreadable boot objects.
+      let strict = try NativeDiskLayout(disk)
+      XCTAssertEqual(
+        strict.regions.first { $0.uuid == esp }?.eraseRefusal,
+        "The bootloader of “NixOS Air” couldn’t be read, so any EFI partition might be the one it starts from. Erase “NixOS Air” first."
+      )
+      XCTAssertThrowsError(
+        try AuroraRemovalPlan(erasing: esp, disks: fixture.disk, collect: fixture.collect)
+      ) {
+        XCTAssertEqual(
+          ($0 as? RemovalFailure)?.message,
+          "The bootloader of “NixOS Air” couldn’t be read, so any EFI partition might be the one it starts from. Erase “NixOS Air” first. Nothing was changed."
+        )
+      }
+
+      // A genuinely missing or corrupt boot object still refuses on the Partitions screen.
+      var missingFixture = try Fixture.base()
+      missingFixture.addContainer(
+        uuid: Fixture.uuid(802), size: 2_499_805_184, after: 1 << 30,
+        volumes: Fixture.systemVolumes("Broken", number: 82),
+        systems: [
+          NativeSystemVolumeFacts(
+            group: Fixture.uuid(829), label: "Broken", stub: true, version: "13.5")
+        ])
+      let otherESP = missingFixture.add(
+        "EFI", uuid: Fixture.uuid(813), size: 500 << 20, after: 2 << 30)
+      let missingDisplay = try NativeDiskLayout(
+        try missingFixture.collect(), deferPermissionDenied: true)
+      XCTAssertEqual(
+        missingDisplay.regions.first { $0.uuid == otherESP }?.eraseRefusal,
+        "The bootloader of “Broken” couldn’t be read, so any EFI partition might be the one it starts from. Erase “Broken” first."
+      )
     }
 
     func testApplesPartitionsAreProtectedByPositionToo() throws {

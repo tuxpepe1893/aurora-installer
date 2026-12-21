@@ -340,13 +340,16 @@ enum RecoveryActions {
     try check(inRecovery && geteuid() == 0, "Open Aurora Installer in its paired Recovery.")
     try verifyVolume()
   }
-  static func esp() throws -> URL {
+  static func esp(mountIfNeeded: Bool = true) throws -> URL {
     var info = try disk(espUUID)
     try check(
       (info["DiskUUID"] as? String)?.uppercased() == espUUID
         && (info["Content"] as? String) == "EFI",
       "The startup partition does not match this installation.")
     if (info["MountPoint"] as? String)?.isEmpty != false {
+      guard mountIfNeeded else {
+        throw RecoveryFailure(message: "The startup partition is not mounted.")
+      }
       try run("/usr/sbin/diskutil", ["mount", espUUID])
       info = try disk(espUUID)
     }
@@ -1387,10 +1390,13 @@ extension RecoveryActions {
             JSONSerialization.data(
               withJSONObject: pending, options: [.prettyPrinted, .sortedKeys]), to: receipt)
         }
-        // A later Reset compares these with the payload's Stage 1.
-        try RecoveryFileTransaction.write(raw, to: volume.appendingPathComponent(stubStage1Path))
+        // A later Reset compares these with the payload's Stage 1, and the
+        // unprivileged app reads boot.bin to check which EFI partition stays.
         try RecoveryFileTransaction.write(
-          stage1, to: volume.appendingPathComponent(stubStage1MachOPath))
+          raw, to: volume.appendingPathComponent(stubStage1Path), protect: false, mode: 0o644)
+        try RecoveryFileTransaction.write(
+          stage1, to: volume.appendingPathComponent(stubStage1MachOPath), protect: false,
+          mode: 0o644)
       },
       finish: {
         // The volume starts its new Stage 1 again instead of this app.
@@ -1431,11 +1437,14 @@ extension RecoveryActions {
   /// The Recovery timing log, kept on the stub with the setup state and on the
   /// startup partition, where Linux and a later installer run can read it
   /// without APFS. Best effort: a timing log never stops setup.
+  /// When `mountESP` is false (such as on the failure path), the ESP copy is
+  /// written only if the ESP is already mounted, so logging never mounts the
+  /// ESP read-write on its own.
   static let timingESPPath = "aurora/logs/recovery-timing.log"
-  static func saveTiming() {
+  static func saveTiming(mountESP: Bool = true) {
     guard inRecovery else { return }
     RecoveryTiming.shared.save(to: state.appendingPathComponent("timing.log"))
-    if let espRoot = try? esp() {
+    if let espRoot = try? esp(mountIfNeeded: mountESP) {
       RecoveryTiming.shared.save(to: espRoot.appendingPathComponent(timingESPPath))
     }
   }

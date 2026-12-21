@@ -508,15 +508,27 @@ public struct VerifiedArtifactStager: Sendable {
           return report
         }
         group.addTask {
-          let staged = try await self.stageSingle(
-            url: part.sourceURL,
-            fileName: part.fileName,
-            expectedDigest: part.expectedDigest,
-            expectedSizeBytes: part.expectedSizeBytes,
-            in: stagingDirectory,
-            onBytes: onBytes
-          )
-          return (index, staged.fileURL)
+          func stagePart() async throws -> URL {
+            try Task.checkCancellation()
+            return try await self.stageSingle(
+              url: part.sourceURL,
+              fileName: part.fileName,
+              expectedDigest: part.expectedDigest,
+              expectedSizeBytes: part.expectedSizeBytes,
+              in: stagingDirectory,
+              onBytes: onBytes
+            ).fileURL
+          }
+
+          do {
+            return (index, try await stagePart())
+          } catch ArtifactStageError.sizeMismatch(let expected, let actual)
+            where expected == part.expectedSizeBytes && actual < expected
+          {
+            // A transfer can finish early without a network error. Give just
+            // this part one more attempt in the same download slot.
+            return (index, try await stagePart())
+          }
         }
       }
       while next < min(Self.partsInFlight, missing.count) { start() }

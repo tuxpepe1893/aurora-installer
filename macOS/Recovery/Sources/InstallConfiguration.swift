@@ -84,6 +84,21 @@ struct InstallConfiguration: Decodable {
     return config
   }
 
+  /// The installed system's name for the pages' words. A chooser title in
+  /// the "Aurora, based on …" form reads as its startup name, the same name
+  /// a new startup volume gets ("Aurora Debian Testing"); every other name
+  /// reads as given. A volume made before the startup names, or kept by a
+  /// reset, still carries the chooser title, and the done page would say
+  /// "Aurora, based on Debian testing is ready". Keep this table in step
+  /// with each `DistributionDescriptor`'s `title` and `startupName`.
+  static func systemDisplayName(_ name: String) -> String {
+    let startupNames = [
+      "Aurora, based on Debian testing": "Aurora Debian Testing",
+      "Aurora, based on Ubuntu 26.04": "Aurora Ubuntu 26.04",
+    ]
+    return startupNames[name] ?? name
+  }
+
   /// A short single-line name with no control characters, for the
   /// presentation names.
   static func isDisplayName(_ value: String, limit: Int) -> Bool {

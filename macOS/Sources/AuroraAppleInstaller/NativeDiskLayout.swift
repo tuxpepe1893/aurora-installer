@@ -94,7 +94,7 @@
       self.removableStartupContainerUUID = removableStartupContainerUUID
     }
 
-    init(_ disk: NativeCollectedDisk) throws {
+    init(_ disk: NativeCollectedDisk, deferPermissionDenied: Bool = false) throws {
       let snapshot = disk.snapshot
       let rows = try NativeDiskInventory.extents(snapshot)
       let known = try NativeKnownInstallations.recognize(disk)
@@ -206,7 +206,8 @@
         case .appleSystem:
           regions[index].eraseRefusal = "Apple’s system partitions are never erased."
         default:
-          regions[index].eraseRefusal = NativePartitionErase.refusal(members: members, disk: disk)
+          regions[index].eraseRefusal = NativePartitionErase.refusal(
+            members: members, disk: disk, deferPermissionDenied: deferPermissionDenied)
         }
       }
       let removable: String?

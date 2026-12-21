@@ -331,6 +331,16 @@
       }
     }
 
+    /// How a failure is logged. `listSnapshots` refuses a volume that isn't
+    /// mounted (-69854); the inspector reads that as "no evidence here" and
+    /// goes on, so it is detail, not an error.
+    var failureLevel: InstallerLogLevel {
+      switch self {
+      case .apfsSnapshots: .debug
+      default: .error
+      }
+    }
+
     var auditName: String {
       switch self {
       case .rootDiskInfo:
@@ -393,13 +403,14 @@
       let process = Process()
       process.executableURL = command.executableURL
       process.arguments = command.arguments
-      return try Self.collect(process: process, auditName: command.auditName)
+      return try Self.collect(
+        process: process, auditName: command.auditName, failureLevel: command.failureLevel)
     }
 
     /// Internal fixture entry point; production callers use the fixed command enum.
     static func collect(
       process: Process, auditName: String, timeout: DispatchTimeInterval = .seconds(120),
-      onStarted: @Sendable () -> Void = {}
+      failureLevel: InstallerLogLevel = .error, onStarted: @Sendable () -> Void = {}
     ) throws -> Data {
       try Task.checkCancellation()
       let output = Pipe()
@@ -442,7 +453,9 @@
       if let log {
         let failed = process.terminationReason != .exit || process.terminationStatus != 0
         let captured = failed ? errors.finish() : (data: Data(), truncated: false)
-        log.end(process, standardError: captured.data, truncated: captured.truncated)
+        log.end(
+          process, standardError: captured.data, truncated: captured.truncated,
+          failureLevel: failureLevel)
       }
       try Task.checkCancellation()
       guard process.terminationReason == .exit,

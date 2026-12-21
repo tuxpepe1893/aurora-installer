@@ -153,6 +153,7 @@
       let body = try String(contentsOf: url, encoding: .utf8)
       XCTAssertTrue(body.hasPrefix("Aurora installer timing\n"), body)
       XCTAssertTrue(body.contains("outcome: finished"), body)
+      XCTAssertTrue(body.contains("summary: Prepare: "), body)
       XCTAssertTrue(body.contains("2.00  stub_files"), body)
       let names = try FileManager.default.contentsOfDirectory(
         atPath: root.appendingPathComponent("diagnostics").path)
@@ -160,6 +161,60 @@
       XCTAssertEqual(
         names.filter { $0.hasPrefix("installation-timing-") }.count,
         EngineFailureDiagnosticsStore.maximumRetainedReports)
+    }
+
+    func testPhaseSummaryLineReportsPrepareDiskChangesAndPhases() throws {
+      let second: UInt64 = 1_000_000_000
+      let timing = InstallerTimingRecorder(
+        operation: "install", origin: 10 * second, started: Date(timeIntervalSince1970: 0),
+        bootSession: "boot-1")
+      timing.step("source_owner", start: 10 * second, end: 13 * second, completed: true)
+      timing.step("staging_space", start: 13 * second, end: 22 * second, completed: true)
+      // Overlapped payload download runs alongside apfs_preparation and stub_files.
+      timing.step("payload_download", start: 22 * second, end: 53 * second, completed: true)
+      timing.step("apfs_preparation", start: 22 * second, end: 40 * second, completed: true)
+      timing.step("stub_files", start: 40 * second, end: 50 * second, completed: true)
+      timing.step("os_partitions", start: 50 * second, end: 55 * second, completed: true)
+      timing.step("payload_download_wait", start: 55 * second, end: 55 * second, completed: true)
+      timing.step("payload_images", start: 55 * second, end: 87 * second, completed: true)
+      timing.step("esp_files", start: 87 * second, end: 95 * second, completed: true)
+      timing.step("finishing", start: 95 * second, end: 107 * second, completed: true)
+      timing.step("recovery_handoff", start: 107 * second, end: 112 * second, completed: true)
+
+      let line = try XCTUnwrap(timing.phaseSummaryLine())
+      XCTAssertEqual(
+        line,
+        "Prepare: 102.0 s, disk changes: 90.0 s ("
+          + "preflight 12.0 s, payload_download 31.0 s, apfs_preparation 18.0 s, "
+          + "stub_files 10.0 s, os_partitions 5.0 s, payload_download_wait 0.0 s, "
+          + "payload_images 32.0 s, esp_files 8.0 s, finishing 12.0 s, recovery_handoff 5.0 s)")
+    }
+
+    func testPhaseSummaryLineHandlesEmptyPreflightStopAndDiskStop() throws {
+      let second: UInt64 = 1_000_000_000
+      let empty = InstallerTimingRecorder(
+        operation: "install", origin: 10 * second, started: Date(timeIntervalSince1970: 0),
+        bootSession: "boot-1")
+      XCTAssertNil(empty.phaseSummaryLine())
+
+      let preflightStopped = InstallerTimingRecorder(
+        operation: "install", origin: 10 * second, started: Date(timeIntervalSince1970: 0),
+        bootSession: "boot-1")
+      preflightStopped.step(
+        "source_owner", start: 10 * second, end: 14 * second, completed: false)
+      XCTAssertEqual(
+        preflightStopped.phaseSummaryLine(),
+        "Prepare: 4.0 s, disk changes: 0.0 s (preflight 4.0 s)")
+
+      let diskStopped = InstallerTimingRecorder(
+        operation: "install", origin: 10 * second, started: Date(timeIntervalSince1970: 0),
+        bootSession: "boot-1")
+      diskStopped.step("apfs_preparation", start: 15 * second, end: 19 * second, completed: true)
+      diskStopped.step("stub_files", start: 19 * second, end: 33 * second, completed: false)
+      XCTAssertEqual(
+        diskStopped.phaseSummaryLine(),
+        "Prepare: 23.0 s, disk changes: 18.0 s ("
+          + "preflight 5.0 s, apfs_preparation 4.0 s, stub_files 14.0 s (stopped))")
     }
 
     private func lines(_ url: URL) throws -> [[String: Any]] {

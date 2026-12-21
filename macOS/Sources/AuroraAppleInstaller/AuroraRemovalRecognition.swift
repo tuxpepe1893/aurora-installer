@@ -165,6 +165,11 @@
   /// What the files prove, without keeping their contents (stub_info.json names
   /// the Mac's administrators). Digests let execution recheck the exact files.
   struct RemovalEvidence: Codable, Equatable, Sendable {
+    /// Maximum size of a startup container's `boot.bin` read for removal or
+    /// erase checks. Covers execute-window-padded Mach-O Stage 1 objects
+    /// (~146 MiB for a 128 MiB execute window) while keeping reads bounded.
+    static let maximumStubBootObjectBytes = 256 << 20
+
     let espBootObject: SHA256Digest?
     let stubInfo: SHA256Digest?
     let stubVolumeGroup: String?
@@ -310,17 +315,17 @@
     static func auroraStage1Partition(bootObject: Data) -> String? {
       let magic = Data("AURORA-S1-CFG01\0".utf8)
       let bodySize = 4 + 4 + 40 + 192
-      let bytes = [UInt8](bootObject)
       guard let first = bootObject.range(of: magic),
         bootObject.range(of: magic, in: first.upperBound..<bootObject.endIndex) == nil
       else { return nil }
-      let start = first.upperBound - bootObject.startIndex
-      guard start + bodySize + 4 <= bytes.count else { return nil }
-      let body = Array(bytes[start..<(start + bodySize)])
+      let start = first.upperBound
+      guard start + bodySize + 4 <= bootObject.endIndex else { return nil }
+      let block = [UInt8](bootObject[start..<(start + bodySize + 4)])
+      let body = Array(block[0..<bodySize])
       func word(_ offset: Int) -> UInt32 {
-        (0..<4).reduce(UInt32(0)) { $0 | UInt32(bytes[offset + $1]) << (8 * $1) }
+        (0..<4).reduce(UInt32(0)) { $0 | UInt32(block[offset + $1]) << (8 * $1) }
       }
-      guard word(start) == 1, word(start + bodySize) == crc32(body) else { return nil }
+      guard word(0) == 1, word(bodySize) == crc32(body) else { return nil }
       let field = body[8..<48].prefix { $0 != 0 }
       guard body[(8 + field.count)..<48].allSatisfy({ $0 == 0 }),
         let uuid = UUID(uuidString: String(decoding: field, as: UTF8.self))

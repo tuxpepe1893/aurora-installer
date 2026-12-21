@@ -9,7 +9,9 @@
   /// It preserves Apple's system container and Recovery partition, the
   /// running macOS, and EFI partitions needed by startup containers that stay.
   enum NativePartitionErase {
-    static func refusal(members: [RemovalPartition], disk: NativeCollectedDisk) -> String? {
+    static func refusal(
+      members: [RemovalPartition], disk: NativeCollectedDisk, deferPermissionDenied: Bool = false
+    ) -> String? {
       let snapshot = disk.snapshot
       guard !members.isEmpty else { return "There’s nothing to erase here." }
       // The running store must be identifiable even when the selected row
@@ -53,7 +55,10 @@
           !facts.systems.isEmpty
         else { return unknown(part.identifier) }
         for system in facts.systems where system.stub {
-          guard let boot = system.bootPartitions else { return unknown("“\(system.label)”") }
+          guard let boot = system.bootPartitions else {
+            if deferPermissionDenied, system.bootPartitionsPermissionDenied == true { continue }
+            return unknown("“\(system.label)”")
+          }
           if let part = members.first(where: { $0.type == "EFI" && boot.contains($0.uuid) }) {
             return
               "“\(system.label)” starts Linux from the EFI partition \(part.identifier). Erase “\(system.label)” together with it."

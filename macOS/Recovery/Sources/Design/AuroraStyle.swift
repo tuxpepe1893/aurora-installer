@@ -46,13 +46,7 @@ enum AuroraStyle {
   }
 
   static func font(_ style: AuroraDesign.TextStyle) -> NSFont {
-    let weight: NSFont.Weight
-    switch style.weight {
-    case .regular: weight = .regular
-    case .medium: weight = .medium
-    case .semibold: weight = .semibold
-    case .bold: weight = .bold
-    }
+    let weight = fontWeight(style.weight)
     let size = CGFloat(style.size)
     return style.monospaced
       ? .monospacedSystemFont(ofSize: size, weight: weight)
@@ -113,6 +107,16 @@ enum AuroraStyle {
     let (a, b, c, d) = AuroraDesign.Motion.easing
     return CAMediaTimingFunction(
       controlPoints: Float(a), Float(b), Float(c), Float(d))
+  }
+
+  static func fontWeight(_ weight: AuroraDesign.Weight) -> NSFont.Weight {
+    switch weight {
+    case .light: return .light
+    case .regular: return .regular
+    case .medium: return .medium
+    case .semibold: return .semibold
+    case .bold: return .bold
+    }
   }
 
   /// An SF Symbol, or nil where the system lacks it (callers show words only).
