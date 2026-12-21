@@ -208,7 +208,9 @@
       ) throws -> (any NativeInstallationFinishing)? { self }
       func prepare(
         journal: URL, authorization: MachineOwnerAuthorization,
-        sourceBootstrap: NativeSourceBootstrap, recovery: PreparedNativeRecoveryTemplate
+        sourceBootstrap: NativeSourceBootstrap, recovery: PreparedNativeRecoveryTemplate,
+        bootMode _: BootMode,
+        remotePrefetch _: NativeVendorFirmware.RemotePrefetch?
       ) async throws {
         guard FileManager.default.fileExists(atPath: esp.path) else {
           throw NativeHandoffValidationError.invalidTarget
@@ -1791,13 +1793,8 @@
         }
         func prepare(
           journal _: URL, authorization _: MachineOwnerAuthorization,
-          sourceBootstrap _: NativeSourceBootstrap, recovery _: PreparedNativeRecoveryTemplate
-        ) async throws {
-          XCTFail("Expected remotePrefetch overload to be called")
-        }
-        func prepare(
-          journal _: URL, authorization _: MachineOwnerAuthorization,
           sourceBootstrap _: NativeSourceBootstrap, recovery _: PreparedNativeRecoveryTemplate,
+          bootMode _: BootMode,
           remotePrefetch: NativeVendorFirmware.RemotePrefetch?
         ) async throws {
           XCTAssertNotNil(remotePrefetch)
@@ -1933,7 +1930,9 @@
         }
         func prepare(
           journal _: URL, authorization _: MachineOwnerAuthorization,
-          sourceBootstrap _: NativeSourceBootstrap, recovery _: PreparedNativeRecoveryTemplate
+          sourceBootstrap _: NativeSourceBootstrap, recovery _: PreparedNativeRecoveryTemplate,
+          bootMode _: BootMode,
+          remotePrefetch _: NativeVendorFirmware.RemotePrefetch?
         ) async throws {}
       }
 
@@ -2143,7 +2142,9 @@
     }
     func prepare(
       journal _: URL, authorization _: MachineOwnerAuthorization,
-      sourceBootstrap _: NativeSourceBootstrap, recovery _: PreparedNativeRecoveryTemplate
+      sourceBootstrap _: NativeSourceBootstrap, recovery _: PreparedNativeRecoveryTemplate,
+      bootMode _: BootMode,
+      remotePrefetch _: NativeVendorFirmware.RemotePrefetch?
     ) async throws {
       events.record("finishing")
     }

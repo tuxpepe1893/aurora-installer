@@ -85,7 +85,9 @@
       ]
       guard configuration.count <= 65_536, manifest.count <= 1 << 20,
         var config = try? JSONSerialization.jsonObject(with: configuration) as? [String: Any],
-        Set(config.keys).subtracting(["allowCustomBootArguments"]) == required,
+        Set(config.keys).subtracting(["allowCustomBootArguments", "installBootMode"]) == required,
+        config["installBootMode"].map({ ($0 as? String).flatMap(BootMode.init(rawValue:)) != nil })
+          ?? true,
         config["schema"] as? Int == 2,
         let esp = config["espUUID"] as? String,
         esp.uppercased() == installation.espUUID.uppercased(),

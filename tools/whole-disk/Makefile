@@ -2,6 +2,7 @@
 PREFIX ?= /usr
 LIBDIR ?= $(PREFIX)/lib/aurora-whole-disk
 UNITDIR ?= $(PREFIX)/lib/systemd/system
+DRACUTDIR ?= $(PREFIX)/lib/dracut/modules.d/90aurora-whole-disk
 PYTHON ?= /usr/bin/python3
 REPO := ../..
 
@@ -13,10 +14,15 @@ install:
 	printf '#!/bin/sh\nexec %s -I %s/aurora_whole_disk.py "$$@"\n' '$(PYTHON)' '$(LIBDIR)' \
 		> $(DESTDIR)$(PREFIX)/bin/aurora-whole-disk
 	chmod 0755 $(DESTDIR)$(PREFIX)/bin/aurora-whole-disk
-	for u in aurora-whole-disk-move.service aurora-whole-disk-claim.service; do \
+	for u in aurora-whole-disk-move.service aurora-whole-disk-claim.service aurora-whole-disk-grow-luks.service; do \
 		install -Dm0644 $$u $(DESTDIR)$(UNITDIR)/$$u && \
 		sed -i 's#/usr/bin/aurora-whole-disk#$(PREFIX)/bin/aurora-whole-disk#' $(DESTDIR)$(UNITDIR)/$$u; \
 	done
+	install -Dm0755 dracut/90aurora-whole-disk/module-setup.sh $(DESTDIR)$(DRACUTDIR)/module-setup.sh
+	sed -i -e 's#@PREFIX@#$(PREFIX)#g' -e 's#@LIBDIR@#$(LIBDIR)#g' -e 's#@PYTHON@#$(PYTHON)#g' \
+		$(DESTDIR)$(DRACUTDIR)/module-setup.sh
+	install -Dm0755 dracut/90aurora-whole-disk/aurora-whole-disk-initramfs.sh \
+		$(DESTDIR)$(DRACUTDIR)/aurora-whole-disk-initramfs.sh
 
 check:
 	cd $(REPO) && $(PYTHON) -I -m unittest discover -s tests -p 'test_whole_disk.py' -v
@@ -26,4 +32,7 @@ check:
 image-test:
 	./image-test.sh $(DIR) $(DIR)/logs $(or $(MODE),fresh)
 
-.PHONY: install check image-test
+vm-test:
+	./vm-test.sh "$(DIR)"
+
+.PHONY: install check image-test vm-test

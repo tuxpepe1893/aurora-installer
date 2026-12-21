@@ -1,0 +1,11 @@
+[Unit]
+Description=Grow the Single Boot encrypted root file system after unlock
+ConditionPathExists=|/boot/efi/aurora/whole-disk/grow-luks.json
+ConditionPathExists=|/boot/aurora/whole-disk/grow-luks.json
+ConditionPathExists=|/efi/aurora/whole-disk/grow-luks.json
+After=local-fs.target aurora-whole-disk-claim.service
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/aurora-whole-disk claim --grow-luks --yes
+StandardOutput=journal+console

@@ -527,12 +527,12 @@ import Foundation
     refused("doesn’t match the disk") {
       _ = try MacOSRemoval.resume(journal: complete, installation: installation, now: before)
     }
-    // A stale claim flag in a journal must never reach Linux's record.
+    // An unrelated EFI claim flag in a journal must never schedule a migration.
     var stale = roundTrip
     stale["one_shot_initramfs"] = true
     stale["initramfsFallback"] = "stale"
     stale["unknown"] = true
-    let clean = MacOSRemoval.linuxRecord(stale)
+    let clean = MacOSRemoval.linuxRecord(stale, bootMode: .dualBoot)
     precondition(
       clean["one_shot_initramfs"] == nil && clean["initramfsFallback"] == nil
         && clean["unknown"] == nil)
@@ -557,9 +557,81 @@ import Foundation
     refused("doesn’t match") {
       _ = try MacOSRemoval.resume(journal: shrunken, installation: installation, now: before)
     }
-    let linux = MacOSRemoval.linuxRecord(roundTrip)
+    let linux = MacOSRemoval.linuxRecord(roundTrip, bootMode: .dualBoot)
     precondition(
       linux["phase"] as? String == "removed" && linux["kept"] == nil && linux["disk"] == nil)
+    precondition(linux["boot_mode"] as? String == "dual_boot" && linux["one_shot_initramfs"] == nil)
+    precondition(MacOSRemoval.initramfsRootFits(journal))
+    let single = MacOSRemoval.linuxRecord(roundTrip, bootMode: .singleBoot)
+    precondition(
+      single["boot_mode"] as? String == "single_boot"
+        && single["one_shot_initramfs"] as? Bool == true)
+    var largeRoot = roundTrip
+    largeRoot["kept"] = (roundTrip["kept"] as! [[String: Any]]).map { part in
+      var part = part
+      if part["uuid"] as? String == root {
+        part["size"] = UInt64(43_972_388 * 4096)
+      }
+      return part
+    }
+    let largeSingle = MacOSRemoval.linuxRecord(largeRoot, bootMode: .singleBoot)
+    precondition(
+      largeSingle["boot_mode"] as? String == "single_boot"
+        && largeSingle["one_shot_initramfs"] == nil
+        && largeSingle["initramfsFallback"] as? String == "root-too-large")
+    var extraPart = roundTrip
+    var extraKept = roundTrip["kept"] as! [[String: Any]]
+    extraKept.append([
+      "uuid": "77777777-7777-4777-8777-777777777777", "type": "Linux Filesystem",
+      "offset": UInt64(60_000_000_000), "size": UInt64(1024 * 1024),
+    ])
+    extraPart["kept"] = extraKept
+    precondition(!MacOSRemoval.initramfsRootFits(extraPart))
+    let extraSingle = MacOSRemoval.linuxRecord(extraPart, bootMode: .singleBoot)
+    precondition(
+      extraSingle["one_shot_initramfs"] == nil
+        && extraSingle["initramfsFallback"] as? String == "layout-not-supported")
+
+    var gapped = roundTrip
+    var gappedKept = roundTrip["kept"] as! [[String: Any]]
+    let bootIndex = gappedKept.firstIndex { $0["uuid"] as? String == boot }!
+    let bootSize = gappedKept[bootIndex]["size"] as! UInt64
+    gappedKept[bootIndex]["size"] = bootSize - UInt64(2 * 1024 * 1024)
+    gapped["kept"] = gappedKept
+    precondition(!MacOSRemoval.initramfsRootFits(gapped))
+
+    var reordered = roundTrip
+    var reorderedKept = roundTrip["kept"] as! [[String: Any]]
+    let espIndex = reorderedKept.firstIndex { $0["uuid"] as? String == esp }!
+    reorderedKept[espIndex]["type"] = "Linux Filesystem"
+    reordered["kept"] = reorderedKept
+    precondition(!MacOSRemoval.initramfsRootFits(reordered))
+
+    let mib = UInt64(1024 * 1024)
+    func keptPart(_ uuid: String, _ type: String, _ offset: UInt64, _ size: UInt64)
+      -> [String: Any]
+    {
+      ["uuid": uuid, "type": type, "offset": offset, "size": size]
+    }
+    let tooLittleRootSpace: [String: Any] = [
+      "installationStoreUUID": stubStore,
+      "espUUID": esp,
+      "freeOffset": 17 * mib,
+      "freeSize": 63 * mib,
+      "kept": [
+        keptPart(isc, "Apple_APFS_ISC", 1 * mib, 16 * mib),
+        keptPart(stubStore, "Apple_APFS", 80 * mib, 16 * mib),
+        keptPart(esp, "EFI", 96 * mib, 8 * mib),
+        keptPart(boot, "Linux Filesystem", 104 * mib, 16 * mib),
+        keptPart(root, "Linux Filesystem", 120 * mib, 16 * mib),
+        keptPart(recovery, "Apple_APFS_Recovery", 144 * mib, 16 * mib),
+      ],
+    ]
+    precondition(!MacOSRemoval.initramfsRootFits(tooLittleRootSpace))
+    let smallSingle = MacOSRemoval.linuxRecord(tooLittleRootSpace, bootMode: .singleBoot)
+    precondition(
+      smallSingle["one_shot_initramfs"] == nil
+        && smallSingle["initramfsFallback"] as? String == "layout-not-supported")
     for (change, why) in [
       (["phase": "deletin"], "unreadable"), (["espUUID": boot], "another installation"),
       (["installationStoreUUID": root], "another startup container"),

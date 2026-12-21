@@ -15,7 +15,7 @@ extension RecoveryActions {
     let config = try configuration.get()
     return WholeDiskInstallation(
       systemUUID: config.systemUUID.uppercased(), groupUUID: config.groupUUID.uppercased(),
-      espUUID: config.espUUID.uppercased())
+      espUUID: config.espUUID.uppercased(), bootMode: config.installationBootMode)
   }
 
   private static func plist(_ arguments: [String]) throws -> [String: Any] {
@@ -360,7 +360,7 @@ extension RecoveryActions {
     try check(
       try MacOSRemoval.resume(journal: journal, installation: installation, now: after) == .finish,
       "The removal could not be verified. Don’t restart. Save Window → Installer Log.")
-    try publishWholeDiskClaim(journal)
+    try publishWholeDiskClaim(journal, bootMode: installation.bootMode)
     InstallerLog.shared.append("macOS was removed; every kept partition verified.")
     return
       "macOS was removed. Restart into Aurora; it adds the freed space to Linux on its next start (or run `sudo aurora-whole-disk claim`)."
@@ -392,9 +392,10 @@ extension RecoveryActions {
   }
 
   /// The record Linux reads, written only after the deletion verified.
-  private static func publishWholeDiskClaim(_ journal: [String: Any]) throws {
+  private static func publishWholeDiskClaim(_ journal: [String: Any], bootMode: BootMode) throws {
     try saveJSON(
-      MacOSRemoval.linuxRecord(journal), to: try esp().appendingPathComponent(claimRecordPath))
+      MacOSRemoval.linuxRecord(journal, bootMode: bootMode),
+      to: try esp().appendingPathComponent(claimRecordPath))
     var done = journal
     done["phase"] = "complete"
     try saveJournal(done)
@@ -429,7 +430,7 @@ extension RecoveryActions {
         InstallerLog.shared.append("Removing macOS: the earlier attempt never started deleting.")
       },
       publishClaim: {
-        try publishWholeDiskClaim(journal)
+        try publishWholeDiskClaim(journal, bootMode: installation.bootMode)
       })
   }
 }

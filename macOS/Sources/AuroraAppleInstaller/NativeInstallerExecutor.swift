@@ -598,6 +598,7 @@
             try await preparedFinishing.prepare(
               journal: journal, authorization: authorization,
               sourceBootstrap: sourceBootstrap, recovery: recovery,
+              bootMode: installConf?.bootMode ?? .dualBoot,
               remotePrefetch: remoteFirmwarePrefetch)
           }
         } catch {

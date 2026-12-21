@@ -569,6 +569,25 @@
       return "\(name) (\(state))"
     }
 
+    /// The Choose page's line when the channel in use has nothing to install
+    /// for the selection on this Mac. `nil` when it does, or when that isn't
+    /// known: a failed check says nothing about the build.
+    public static func channelHasNoBuild(
+      _ channel: ReleaseChannel, of distribution: String, desktop: String?,
+      availability: ReleaseChannelAvailability?
+    ) -> String? {
+      let system = desktop.map { "\(distribution) with \($0)" } ?? distribution
+      switch availability {
+      case .none, .available, .checkFailed: return nil
+      case .noRelease, .notPublished:
+        return
+          "\(badge(for: channel)) has no build of \(system) yet. Choose another channel from the Release channel menu."
+      case .modelUnavailable:
+        return
+          "\(badge(for: channel)) has no build of \(system) for this Mac yet. Choose another channel from the Release channel menu."
+      }
+    }
+
     /// Whether the channel menu lets this item be chosen. Every channel shown
     /// in the menu stays selectable; if a channel has no payload for this Mac,
     /// selecting it explains why in plain words on screen.
@@ -601,7 +620,9 @@
         return "Finish or close Erase Linux to change channels"
       }
       if choosingSystem {
-        return "Choose a distribution first to pick a channel"
+        // No session yet, and none is needed: the choice only picks which
+        // catalog the next page reads.
+        return channelResolved ? nil : "Checking this Mac and available channels…"
       }
       if installationStarted {
         return "Channel can’t be changed after installation starts"

@@ -566,6 +566,19 @@
           atPath: fixture.system.appendingPathComponent("Aurora Installer.app").path))
     }
 
+    func testSingleBootIsPublishedInRecoveryConfiguration() async throws {
+      let fixture = try await Fixture()
+      _ = try await fixture.prepareVendor()
+      try await fixture.recovery.prepare(
+        journal: fixture.base.journal, authorization: fixture.base.authorization,
+        bootstrap: fixture.base.bootstrap, bootMode: .singleBoot)
+      let url = fixture.system.appendingPathComponent(
+        "Aurora/Recovery/InstallData/install-config.json")
+      let object = try XCTUnwrap(
+        JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+      XCTAssertEqual(object["installBootMode"] as? String, "single-boot")
+    }
+
     func testRecoveryReadsBackTheGeneratedInstallIDsInTheCompletedTree() async throws {
       let fixture = try await Fixture(installIDs: true)
       _ = try await fixture.prepareVendor()
