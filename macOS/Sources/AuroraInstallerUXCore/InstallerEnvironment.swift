@@ -433,6 +433,14 @@
       return date.timeIntervalSince(makingRoomStartedAt)
         > PlainLanguage.installResizeReassuranceThresholdSeconds
     }
+
+    /// The note under the steps while macOS makes room on the disk, from the
+    /// moment the step starts; nil during every other step.
+    public func resizeNote(at date: Date) -> String? {
+      guard isMakingRoomOnDisk else { return nil }
+      return showsResizeSlowReassurance(at: date)
+        ? PlainLanguage.installResizeSlowReassurance : PlainLanguage.installResizePauseNote
+    }
   }
 
   public struct RecoveryStep: Equatable, Sendable, Identifiable {

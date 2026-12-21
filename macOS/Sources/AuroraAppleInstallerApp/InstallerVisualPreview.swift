@@ -121,6 +121,13 @@
             phaseTitle: "Writing boot files…", stepIndex: 3, stepFractions: [1, 1, 1, 0, 0],
             stepLabels: PlainLanguage.installSteps,
             feed: [], degraded: false, startedAt: Date().addingTimeInterval(-83)))
+      case "install-resize":
+        InstallPanel(
+          progress: InstallProgressDisplay(
+            phaseTitle: "Preparing disk space…", stepIndex: 2, stepFractions: [1, 1, 0, 0, 0],
+            stepLabels: PlainLanguage.installSteps,
+            feed: [], degraded: false, startedAt: Date().addingTimeInterval(-41),
+            statusDetail: "Shrinking macOS container (12%)…", makingRoomStartedAt: Date()))
       default:
         ContentUnavailableView("Unknown visual preview", systemImage: "questionmark")
       }

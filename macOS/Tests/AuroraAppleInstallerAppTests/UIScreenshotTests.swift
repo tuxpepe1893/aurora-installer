@@ -44,7 +44,7 @@
     static let visualPreviewScreens = [
       "chooser", "recovery", "existing", "prefetch", "allocation", "allocation-free",
       "allocation-other", "allocation-checking", "allocation-editing", "allocation-ready",
-      "loading", "preparing", "download", "install",
+      "loading", "preparing", "download", "install", "install-resize",
     ]
 
     static var staticScreens: [Screen] {
@@ -196,7 +196,9 @@
           continue
         }
         var notes = [String]()
-        if ["loading", "install", "recovery"].contains(screen) { notes.append(nativeSpinner) }
+        if ["loading", "install", "install-resize", "recovery"].contains(screen) {
+          notes.append(nativeSpinner)
+        }
         screens.append(
           Screen(name: "preview-\(screen)", notes: notes) { _ in
             AnyView(Self.window(developerMode: false) { InstallerVisualPreview(screen: screen) })

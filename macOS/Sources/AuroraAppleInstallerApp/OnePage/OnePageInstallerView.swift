@@ -1537,8 +1537,8 @@ struct InstallPanel: View {
         }
 
         TimelineView(.periodic(from: progress.startedAt, by: 1)) { context in
-          if progress.showsResizeSlowReassurance(at: context.date) {
-            Text(PlainLanguage.installResizeSlowReassurance)
+          if let note = progress.resizeNote(at: context.date) {
+            Text(note)
               .auroraHelpText()
               .frame(maxWidth: .infinity, alignment: .leading)
           }
