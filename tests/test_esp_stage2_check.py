@@ -3,14 +3,18 @@
 
 import contextlib
 import gzip
+import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import runpy
 import struct
 import sys
 import tempfile
 import unittest
 import zipfile
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools/upgrade"))
@@ -119,6 +123,120 @@ class Stage2ParsingTests(unittest.TestCase):
         truncated = make_stage2()[:-12]
         with self.assertRaises(esp_check.VerificationError):
             esp_check.inspect_stage2_bytes(truncated, source="truncated-gz.bin")
+
+
+def seeded_uboot(variables: bytes = b"fixture owner variables") -> bytes:
+    seed = struct.pack("<QQII", 0, 0x0161566966456255, 24 + len(variables), zlib.crc32(variables))
+    region = (seed + variables).ljust(16384 - 32, b"\0")
+    return make_uboot("2b7cca5bb0c8") + region + b"AURORA-UEFI-SEED" + struct.pack("<IIQ", 16384, 1, 0)
+
+
+class OwnerVerificationTests(unittest.TestCase):
+    def test_enforcing_image_is_never_approved_by_version_or_banner_alone(self):
+        candidate = make_stage2(aura=make_aura() + esp_check.ENFORCED_STAGE2)
+        with self.assertRaisesRegex(esp_check.VerificationError, "owner-public-key"):
+            esp_check.inspect_stage2_bytes(candidate)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "boot.bin"
+            path.write_bytes(make_stage2())
+            for args in (["--owner-public-key", "owner.pub"], ["--min-secver", "2"]):
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(esp_check.main(["file", str(path)] + args), 1)
+
+    def test_unseeded_uboot_and_missing_verifier_refuse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            public, template, uboot = root / "owner.pub", root / "aura.bin", root / "u-boot.bin"
+            public.write_bytes(bytes(32))
+            template.write_bytes(make_aura() + esp_check.ENFORCED_STAGE2)
+            for data in (make_uboot("2b7cca5bb0c8"), seeded_uboot(b""), seeded_uboot() * 2):
+                uboot.write_bytes(data)
+                with self.assertRaisesRegex(esp_check.VerificationError, "seed"):
+                    esp_check.OwnerVerification.load(root, public, template, uboot, 1)
+            uboot.write_bytes(seeded_uboot())
+            with self.assertRaisesRegex(esp_check.VerificationError, "trusted Aura"):
+                esp_check.OwnerVerification.load(root, public, template, uboot, 1)
+            (root / "tools").mkdir()
+            (root / "tools/secboot_sign.py").write_text("# no payload API\n")
+            with self.assertRaisesRegex(esp_check.VerificationError, "lacks enforcing"):
+                esp_check.OwnerVerification.load(root, public, template, uboot, 1)
+
+    @unittest.skipUnless(os.environ.get("AURORA_TEST_AURA_DIR"), "needs a trusted Aura checkout")
+    def test_real_owner_signer_interoperability(self):
+        aura_dir = Path(os.environ["AURORA_TEST_AURA_DIR"])
+        tool = runpy.run_path(str(aura_dir / "tools/secboot_sign.py"))
+        # Ephemeral fixture seed. No installed signing credentials are read.
+        seed = os.urandom(32)
+        public = tool["pubkey"](seed)
+        template = bytearray(0x4000)
+        template[:len(make_aura())] = make_aura()
+        template[0x808:0x810] = b"AURALOAD"
+        struct.pack_into("<IIQ", template, 0x810, 1, 1, len(template))
+        policy = tool["ENFORCED_STAGE2"] + public + struct.pack("<I", 2)
+        template[0x1000:0x1000 + len(policy)] = policy
+        template[-8:] = b"STACKBOT"
+        head = bytes(template)
+        uboot = seeded_uboot()
+        plain = make_stage2(aura=head, uboot=uboot)
+
+        def outer(body, version=3):
+            rec, _ = tool["make_record"](seed, body, version, tool["FORM_IMAGE"])
+            return body + rec + struct.pack("<Q", len(body)) + tool["FOOTER"]
+
+        inner = tool["sign_enforced_payloads"](plain, seed, 3)
+        signed = outer(inner)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pub, aura, boot = root / "owner.pub", root / "aura.bin", root / "u-boot.bin"
+            pub.write_bytes(public)
+            aura.write_bytes(head)
+            boot.write_bytes(uboot)
+            owner = esp_check.OwnerVerification.load(aura_dir, pub, aura, boot, 2)
+            parsed = esp_check.inspect_stage2_bytes(signed, owner=owner)
+            self.assertEqual(parsed.owner_security_version, 3)
+            self.assertEqual(parsed.aura_sha256, hashlib.sha256(head).hexdigest())
+            self.assertEqual(parsed.loaded_sha256, hashlib.sha256(inner).hexdigest())
+            self.assertEqual(parsed.uboot_sha256, hashlib.sha256(uboot).hexdigest())
+
+            # Check both layers independently, including a valid outer record
+            # wrapped around missing, changed or differently versioned payloads.
+            damaged = bytearray(inner)
+            damaged[len(head) + 52] ^= 1
+            for data in (plain, inner, outer(plain), outer(bytes(damaged)), outer(inner, 4),
+                         signed[:-8], make_stage2(signed=True)):
+                with self.assertRaises(esp_check.VerificationError):
+                    esp_check.inspect_stage2_bytes(data, owner=owner)
+            for path, replacement in ((pub, bytes(32)), (aura, head.replace(b"STAGE2", b"STAGE3")),
+                                      (boot, seeded_uboot(b"other fixture variables"))):
+                original = path.read_bytes()
+                path.write_bytes(replacement)
+                other = esp_check.OwnerVerification.load(aura_dir, pub, aura, boot, 2)
+                with self.assertRaises(esp_check.VerificationError):
+                    esp_check.inspect_stage2_bytes(signed, owner=other)
+                path.write_bytes(original)
+            newer = esp_check.OwnerVerification.load(aura_dir, pub, aura, boot, 4)
+            with self.assertRaises(esp_check.VerificationError):
+                esp_check.inspect_stage2_bytes(signed, owner=newer)
+
+            (root / "m1n1").mkdir()
+            (root / "m1n1/boot.bin").write_bytes(signed)
+            trial = root / "m1n1/boot.bin.next"
+            args = ["esp", "--esp", str(root), "--board", "j713", "--json",
+                    "--owner-public-key", str(pub), "--installed-aura", str(aura),
+                    "--installed-uboot", str(boot), "--aura-dir", str(aura_dir),
+                    "--chosen-dir", str(root / "chosen"), "--min-secver", "2"]
+            older = outer(tool["sign_enforced_payloads"](plain, seed, 2), 2)
+            for data, want in ((signed, 0), (older, 1), (plain, 1)):
+                trial.write_bytes(data)
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(esp_check.main(args), want, out.getvalue())
+            archive = root / "payload.zip"
+            for data, expected in ((signed, True), (inner, False)):
+                with zipfile.ZipFile(archive, "w") as z:
+                    z.writestr("esp/m1n1/boot-j713.bin", signed)
+                    z.writestr("esp/m1n1/boot-ctxr-j713.bin", data)
+                report = esp_check.verify_payload_zip([archive], board="j713", owner=owner)
+                self.assertEqual(report["ok"], expected, report["errors"])
 
 
 class EspVerificationTests(unittest.TestCase):

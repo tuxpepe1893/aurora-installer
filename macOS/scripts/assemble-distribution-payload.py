@@ -158,6 +158,10 @@ def oled_stage2_images(combined, manifest):
         return {}
     if len(combined) > 64 << 20 or hashlib.sha256(combined).hexdigest() != manifest['sourceSha256']:
         raise ValueError('OLED Stage 2 common image identity mismatch')
+    # Splitting changes the payload bytes. An owner-signed image needs a
+    # separately composed and signed member for each missing board.
+    if b'AURORA-S2-ENF01\0' in combined or combined.endswith(b'AURSIGT1'):
+        raise ValueError('signed or enforcing Stage 2 needs prebuilt OLED board images')
     candidates = []
     start = combined.find(FDT_MAGIC)
     while start >= 0:

@@ -393,6 +393,14 @@ class DistributionPayloadTests(unittest.TestCase):
         self.assembled('oled-again')
         self.assertEqual((self.bundle / 'stage2.json').read_bytes(), manifest)
 
+    def test_oled_never_resplits_signed_or_enforcing_stage2(self):
+        manifest = self.common_with_missing_oled()
+        original = (self.bundle / 'esp/m1n1/boot.bin').read_bytes()
+        for data in (original + b'AURSIGT1', b'AURORA-S2-ENF01\0' + original):
+            manifest['sourceSha256'] = hashlib.sha256(data).hexdigest()
+            with self.assertRaisesRegex(ValueError, 'prebuilt OLED board images'):
+                payload.oled_stage2_images(data, manifest)
+
     def test_missing_oled_tree_fails_without_writing_partial_members(self):
         self.common_with_missing_oled(omit_tree='k116s')
         with self.assertRaisesRegex(ValueError, 'no device tree for k116s'):

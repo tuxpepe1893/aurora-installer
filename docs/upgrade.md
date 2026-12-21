@@ -42,6 +42,21 @@ aurora-esp-check esp --esp /boot/efi
 
 The check is read-only. It inspects `m1n1/boot.bin`, `m1n1/boot-ctxr.bin`, and any active Stage 2 path reported in the device tree, verifies the board device tree is present, and compares the embedded Aura Stage 2 and decompressed U-Boot payload against `/usr/lib/aurora-boot/aura.bin` and `/usr/lib/aurora-boot/u-boot-nodtb.bin`. If it reports a mismatch or a stale U-Boot commit, run `sudo update-aura` and run `aurora-esp-check esp` again before restarting. To inspect a fresh install payload archive before deploying it, run `aurora-esp-check zip --board <board> <payload.zip>`.
 
+### Offline verification of an owner-signed Stage 2
+
+Use `--owner-public-key` for an enforcing Aura build. This requires an independent trusted copy of the exact enforcing Aura executable, the exact decompressed U-Boot binary after its owner seed has been filled, and the owner's raw 32-byte **public** key. A distribution's empty U-Boot seed cannot be used for this comparison. Supply the minimum security version that the enrolled policy requires.
+
+```sh
+aurora-esp-check file ./boot.bin --board j713 \
+  --owner-public-key /trusted/stage2.pub --min-secver 3 \
+  --installed-aura /trusted/aura.bin --installed-uboot /trusted/u-boot-seeded.bin \
+  --aura-dir /trusted/aura
+```
+
+The example board and version are illustrative. The same options work on `esp` and `zip`. The verifier executes `tools/secboot_sign.py` from the trusted Aura installation or checkout, defaulting to `/usr/share/aura`. Never point it at code from the input archive or candidate ESP. Missing verification support, a mismatched template, an unsigned or stale trial, or either invalid signature causes failure. Each board image must be signed after composition. The packager refuses to derive missing OLED board files by splitting a signed or enforcing image.
+
+This checks the owner's signatures over the whole image and its appended payloads, the signed version, board DTBs and exact U-Boot bytes. It does not enroll Stage 1, validate the UKI against the seed's certificates or attest to what the machine booted. A signature trailer alone on a legacy image makes no authentication claim.
+
 ## Evidence boundary
 
 A 13.5 to 27.2 conversion on an M1 Pro preserved the original group and booted Linux after policy renewal and two owner-led Recovery visits. It used a test build, manual preparation of free space, owner records and a local launcher. The trial temporarily selected a fallback and restored the target default before the first Recovery visit. That exception required an owner present to recover the machine. It is unsafe for unattended use. This run does not establish compatibility for another firmware generation or qualify the shipping installer.

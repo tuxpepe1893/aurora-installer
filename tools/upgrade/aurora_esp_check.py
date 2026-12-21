@@ -17,6 +17,7 @@ import io
 import json
 from pathlib import Path
 import re
+import runpy
 import struct
 import sys
 import zipfile
@@ -28,6 +29,9 @@ FDT_END_NODE = 2
 FDT_PROP = 3
 FDT_NOP = 4
 FDT_END = 9
+
+ENFORCED_STAGE2 = b"AURORA-S2-ENF01\x00"
+RECORD_SIZE = 4096
 
 AURA_VERSION_MARKER = b"##aura_ver##"
 AURA_VERSION_TEXT = re.compile(rb"[A-Za-z0-9._+-]+")
@@ -52,12 +56,86 @@ class VerificationError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class OwnerVerification:
+    """Independent trust inputs. Never source keys or verifier code from a candidate."""
+
+    public: bytes
+    template: bytes
+    seeded_uboot_sha256: str
+    minimum: int
+    tools: dict
+
+    @classmethod
+    def load(cls, aura_dir: Path, public: Path, template: Path, seeded_uboot: Path, minimum: int):
+        if not 1 <= minimum <= 0xffffffff:
+            raise VerificationError("expected a positive 32-bit --min-secver")
+        key = _read_regular_file(public)
+        if len(key) != 32:
+            raise VerificationError("expected a raw 32-byte owner public key")
+        head = _read_regular_file(template)
+        if head.count(ENFORCED_STAGE2) != 1:
+            raise VerificationError("expected an independently trusted enforcing aura.bin")
+        uboot = _read_regular_file(seeded_uboot)
+        _require_seed_region(uboot)
+        # Same trusted Aura tool as aurora-secboot. No signing or private key
+        # access here. Loading the installed module is opt-in, even on an ESP.
+        verifier = aura_dir / "tools/secboot_sign.py"
+        if verifier.is_symlink() or not verifier.is_file():
+            raise VerificationError(f"{verifier}: expected a trusted Aura verification tool")
+        try:
+            tools = runpy.run_path(str(verifier))
+        except (ImportError, SyntaxError, SystemExit) as exc:
+            raise VerificationError(f"{verifier}: cannot load Aura verifier: {exc}") from exc
+        if (tools.get("ENFORCED_STAGE2") != ENFORCED_STAGE2
+                or tools.get("RECORD_SIZE") != RECORD_SIZE or tools.get("FORM_IMAGE") != 2
+                or not all(callable(tools.get(name)) for name in
+                           ("payload_region", "check_record", "verify_enforced_payloads"))):
+            raise VerificationError(f"{verifier}: Aura verifier lacks enforcing payload support")
+        return cls(key, head, hashlib.sha256(uboot).hexdigest(), minimum, tools)
+
+    def verify(self, data: bytes, body: bytes) -> int:
+        """Check both signatures and the exact build before inspecting any DTBs."""
+        trailer = data[len(body):-16]
+        if (len(trailer) != RECORD_SIZE or trailer[:12] != b"aura_sig" + struct.pack("<I", RECORD_SIZE)
+                or any(trailer[116:])):
+            raise VerificationError("missing or malformed Stage 2 image signature")
+        if (not body.startswith(self.template)
+                or self.tools["payload_region"](body) != body[len(self.template):]):
+            raise VerificationError("Stage 2 executable differs from the trusted Aura template")
+        try:
+            verdict, version, _ = self.tools["check_record"](
+                self.public, trailer, body, self.tools["FORM_IMAGE"])
+            if verdict != "verified" or type(version) is not int or version < self.minimum:
+                raise VerificationError("Stage 2 image signature or security version rejected")
+            if self.tools["verify_enforced_payloads"](body, self.public, version) is not True:
+                raise VerificationError("Stage 2 payload signature rejected")
+        except (ValueError, TypeError, struct.error, OverflowError) as exc:
+            raise VerificationError(f"cannot verify owner-signed Stage 2: {exc}") from exc
+        return version
+
+
+def _require_seed_region(uboot: bytes) -> None:
+    """Reject an empty package template, even if it matches the candidate."""
+    marker = b"AURORA-UEFI-SEED"
+    at = uboot.find(marker)
+    start = at + 32 - 16384
+    if (uboot.count(marker) != 1 or start < 0 or at + 32 > len(uboot)
+            or struct.unpack_from("<II", uboot, at + len(marker)) != (16384, 1)):
+        raise VerificationError("expected a unique U-Boot Secure Boot seed region")
+    reserved, magic, length, crc = struct.unpack_from("<QQII", uboot, start)
+    if (reserved or magic != 0x0161566966456255 or not 24 < length <= 16384 - 32
+            or zlib.crc32(uboot[start + 24:start + length]) != crc):
+        raise VerificationError("expected a trusted, already seeded U-Boot image")
+
+
+@dataclass(frozen=True)
 class Stage2Summary:
     source: str
     size_bytes: int
     file_sha256: str
     loaded_sha256: str
     has_signature_trailer: bool
+    owner_security_version: int | None
     aura_size_bytes: int
     aura_sha256: str
     aura_version: str | None
@@ -78,6 +156,7 @@ class Stage2Summary:
             "file_sha256": self.file_sha256,
             "loaded_sha256": self.loaded_sha256,
             "has_signature_trailer": self.has_signature_trailer,
+            "owner_security_version": self.owner_security_version,
             "aura_size_bytes": self.aura_size_bytes,
             "aura_sha256": self.aura_sha256,
             "aura_version": self.aura_version,
@@ -208,7 +287,8 @@ def parse_uboot_banner(uboot_bytes: bytes) -> tuple[str | None, str | None, str 
     return full_banner, version, build_date, source_ts, commit
 
 
-def inspect_stage2_bytes(data: bytes, *, source: str = "<memory>") -> Stage2Summary:
+def inspect_stage2_bytes(data: bytes, *, source: str = "<memory>",
+                         owner: OwnerVerification | None = None) -> Stage2Summary:
     """Parse a composed Stage 2 image (Aura + appended DTBs + gzipped U-Boot)."""
     if not data:
         raise VerificationError(f"{source}: empty Stage 2 image")
@@ -216,8 +296,20 @@ def inspect_stage2_bytes(data: bytes, *, source: str = "<memory>") -> Stage2Summ
     body, has_sig = strip_aura_sig_trailer(data)
     loaded_sha = hashlib.sha256(body).hexdigest()
 
-    # Locate the first FDT chain whose end meets a gzipped U-Boot payload.
-    start = body.find(FDT_MAGIC)
+    # The inner record belongs to the measured body but not to aura.bin.
+    # With an enforcing template the DTBs must begin at the exact payload
+    # boundary. A later embedded FDT must not stand in for the actual chain.
+    version = None
+    if owner is not None:
+        try:
+            version = owner.verify(data, body)
+        except VerificationError as exc:
+            raise VerificationError(f"{source}: {exc}") from exc
+        start = len(owner.template) + RECORD_SIZE
+    else:
+        if ENFORCED_STAGE2 in body:
+            raise VerificationError(f"{source}: enforcing Stage 2 needs --owner-public-key")
+        start = body.find(FDT_MAGIC)
     dtb_blobs: list[bytes] = []
     gzip_offset = -1
     aura_end = -1
@@ -234,8 +326,10 @@ def inspect_stage2_bytes(data: bytes, *, source: str = "<memory>") -> Stage2Summ
             offset += fdt_size
         if blobs and body[offset : offset + 2] == b"\x1f\x8b":
             dtb_blobs = blobs
-            aura_end = start
+            aura_end = len(owner.template) if owner else start
             gzip_offset = offset
+            break
+        if owner is not None:
             break
         start = body.find(FDT_MAGIC, start + 1)
 
@@ -264,7 +358,10 @@ def inspect_stage2_bytes(data: bytes, *, source: str = "<memory>") -> Stage2Summ
     if not decomp.eof or not uboot_bytes:
         raise VerificationError(f"{source}: truncated or empty gzipped U-Boot payload")
 
-    full_banner, version, build_date, source_ts, commit = parse_uboot_banner(uboot_bytes)
+    if owner and hashlib.sha256(uboot_bytes).hexdigest() != owner.seeded_uboot_sha256:
+        raise VerificationError(f"{source}: U-Boot differs from the trusted seeded image")
+
+    full_banner, uboot_version, build_date, source_ts, commit = parse_uboot_banner(uboot_bytes)
 
     return Stage2Summary(
         source=source,
@@ -272,6 +369,7 @@ def inspect_stage2_bytes(data: bytes, *, source: str = "<memory>") -> Stage2Summ
         file_sha256=file_sha,
         loaded_sha256=loaded_sha,
         has_signature_trailer=has_sig,
+        owner_security_version=version,
         aura_size_bytes=len(aura_bytes),
         aura_sha256=hashlib.sha256(aura_bytes).hexdigest(),
         aura_version=extract_aura_version(aura_bytes),
@@ -280,7 +378,7 @@ def inspect_stage2_bytes(data: bytes, *, source: str = "<memory>") -> Stage2Summ
         uboot_size_bytes=len(uboot_bytes),
         uboot_sha256=hashlib.sha256(uboot_bytes).hexdigest(),
         uboot_banner=full_banner,
-        uboot_version=version,
+        uboot_version=uboot_version,
         uboot_build_date=build_date,
         uboot_source_timestamp=source_ts,
         uboot_commit=commit,
@@ -417,6 +515,7 @@ def evaluate_summary(
 def verify_esp(
     esp_root: Path,
     *,
+    owner: OwnerVerification | None = None,
     installed_uboot: Path | None = None,
     installed_aura: Path | None = None,
     expected_board: str | None = None,
@@ -473,7 +572,7 @@ def verify_esp(
     for rel, full in present_paths:
         try:
             data = _read_regular_file(full)
-            summary = inspect_stage2_bytes(data, source=str(full))
+            summary = inspect_stage2_bytes(data, source=str(full), owner=owner)
         except (OSError, VerificationError) as exc:
             errors.append(str(exc))
             continue
@@ -493,15 +592,24 @@ def verify_esp(
         entry["errors"] = item_errors
         images.append(entry)
 
-    # Also report any armed .next trial images (informational + parsed).
+    # A strict check also authenticates every armed trial against the same trust inputs.
     pending_trials: list[dict] = []
     for rel in candidates:
         trial = esp_root / f"{rel}.next"
         if trial.exists() or trial.is_symlink():
             try:
-                summary = inspect_stage2_bytes(_read_regular_file(trial), source=str(trial))
+                summary = inspect_stage2_bytes(_read_regular_file(trial), source=str(trial), owner=owner)
                 entry = summary.to_dict()
                 entry["relative_path"] = f"{rel}.next"
+                if owner:
+                    errors.extend(evaluate_summary(
+                        summary, expected_board=board, expected_uboot_commit=expected_uboot_commit,
+                        expected_uboot_sha256=expected_uboot_sha256,
+                        forbid_uboot_commits=forbid_uboot_commits))
+                    current = next((img["owner_security_version"] for img in images
+                                    if img["relative_path"] == rel), None)
+                    if current is None or summary.owner_security_version < current:
+                        errors.append(f"{trial}: missing base image or security version downgrade")
                 pending_trials.append(entry)
             except (OSError, VerificationError) as exc:
                 errors.append(f"{trial}: unreadable armed trial image: {exc}")
@@ -589,6 +697,7 @@ def verify_payload_zip(
     *,
     board: str,
     require_ctxr: bool = True,
+    owner: OwnerVerification | None = None,
     installed_uboot: Path | None = None,
     installed_aura: Path | None = None,
     expected_uboot_commit: str | None = None,
@@ -607,15 +716,18 @@ def verify_payload_zip(
 
     with _ConcatReader(zip_paths) as stream:
         with zipfile.ZipFile(stream, "r") as archive:
-            names = set(archive.namelist())
+            names = archive.namelist()
             for member in wanted:
+                if names.count(member) > 1:
+                    errors.append(f"{member}: duplicate payload archive member")
+                    continue
                 if member not in names:
                     errors.append(f"{member}: missing from payload archive")
                     continue
                 info = archive.getinfo(member)
                 data = archive.read(info)
                 try:
-                    summary = inspect_stage2_bytes(data, source=member)
+                    summary = inspect_stage2_bytes(data, source=member, owner=owner)
                 except VerificationError as exc:
                     errors.append(str(exc))
                     continue
@@ -661,6 +773,8 @@ def _print_report(report: dict, as_json: bool) -> None:
             f"dtbs={item['dtb_count']} "
             f"uboot={item['uboot_commit'] or 'unknown'}({item['uboot_sha256'][:12]})"
         )
+        if item.get("owner_security_version") is not None:
+            print(f"    owner image and payload signatures verified, secver {item['owner_security_version']}")
         if item.get("uboot_banner"):
             print(f"    banner: {item['uboot_banner']}")
     for trial in report.get("pending_trials") or []:
@@ -693,6 +807,11 @@ def build_parser() -> argparse.ArgumentParser:
             default=[],
             help="Refuse a known-stale U-Boot git commit prefix (repeatable)",
         )
+        sp.add_argument("--owner-public-key", type=Path,
+                        help="Require both Stage 2 signatures with this trusted raw Ed25519 public key")
+        sp.add_argument("--aura-dir", type=Path,
+                        help="Trusted Aura code containing tools/secboot_sign.py (default /usr/share/aura)")
+        sp.add_argument("--min-secver", type=int, help="Minimum owner security version (default 1)")
         sp.add_argument("--json", action="store_true", help="Emit JSON output")
 
     sp_esp = sub.add_parser("esp", help="Verify Stage 2 binaries on a mounted EFI system partition")
@@ -728,10 +847,26 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     forbid = tuple(args.forbid_uboot_commit)
+    owner = None
+    try:
+        if args.owner_public_key is not None:
+            if args.installed_aura is None or args.installed_uboot is None:
+                raise VerificationError("--owner-public-key requires a trusted --installed-aura template "
+                                        "and an already seeded --installed-uboot")
+            owner = OwnerVerification.load(
+                args.aura_dir or Path("/usr/share/aura"), args.owner_public_key,
+                args.installed_aura, args.installed_uboot,
+                1 if args.min_secver is None else args.min_secver)
+        elif args.aura_dir is not None or args.min_secver is not None:
+            raise VerificationError("--aura-dir and --min-secver require --owner-public-key")
+    except (OSError, VerificationError) as exc:
+        _print_report({"ok": False, "errors": [str(exc)]}, args.json)
+        return 1
 
     if args.command == "esp":
         report = verify_esp(
             args.esp,
+            owner=owner,
             installed_uboot=args.installed_uboot,
             installed_aura=args.installed_aura,
             expected_board=args.board,
@@ -747,7 +882,7 @@ def main(argv: list[str] | None = None) -> int:
         errors = []
         for path in args.files:
             try:
-                summary = inspect_stage2_bytes(_read_regular_file(path), source=str(path))
+                summary = inspect_stage2_bytes(_read_regular_file(path), source=str(path), owner=owner)
             except (OSError, VerificationError) as exc:
                 errors.append(str(exc))
                 continue
@@ -768,6 +903,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         report = verify_payload_zip(
             args.archives,
+            owner=owner,
             board=args.board,
             require_ctxr=not args.no_require_ctxr,
             installed_uboot=args.installed_uboot,
