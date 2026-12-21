@@ -50,7 +50,10 @@ image-test:
 guest-test:
 	./guest-test.sh
 
+guest-restart:
+	./guest-test.sh --restart
+
 vm-test:
 	./vm-test.sh "$(DIR)"
 
-.PHONY: install check image-test guest-test vm-test
+.PHONY: install check image-test guest-test guest-restart vm-test

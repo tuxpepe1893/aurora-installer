@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 """Run the whole-disk migration on synthetic media inside guest-test.sh only."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -24,8 +25,9 @@ def attach(image):
 
 
 def migration(disk):
+    # Exercise the firmware-selected ESP and root lookup on the fixture disk.
     return wd.cmd_initramfs(SimpleNamespace(
-        chosen="/run/chosen", esp_part=disk + "p3", root_part=disk + "p5",
+        chosen="/run/chosen", esp_part=None, root_part=None,
         disk=disk, run_dir="/run/guest-disk", dry_run=False, yes=True))
 
 
@@ -39,11 +41,17 @@ def unlock(node):
 
 
 def main():
-    if (os.getppid() != 1 or not __debug__ or
-            "aurora_guest_test=1" not in Path("/proc/cmdline").read_text().split() or
-            any(not re.fullmatch("(loop|ram)[0-9]+", dev.name) for dev in Path("/sys/block").iterdir()) or
+    cmdline = Path("/proc/cmdline").read_text().split()
+    if (os.getppid() != 1 or not __debug__ or "aurora_guest_test=1" not in cmdline or
             wd.run(["findmnt", "-nro", "FSTYPE", "/tmp"]).strip() != "tmpfs"):
-        raise SystemExit("Run inside the diskless test guest only")
+        raise SystemExit("Run inside the isolated test guest only")
+    phase, = [arg.split("=", 1)[1] for arg in cmdline if arg.startswith("aurora_guest_phase=")]
+    disks = {dev.name for dev in Path("/sys/block").iterdir()
+             if not re.fullmatch("(loop|ram)[0-9]+", dev.name)}
+    if disks != (set() if phase == "loop" else {"vda"}):
+        raise SystemExit("Unexpected devices in the guest")
+    if any(link.name != "lo" for link in Path("/sys/class/net").iterdir()):
+        raise SystemExit("Unexpected network device in the guest")
     assert not wd.REMOVE_MACOS_ENABLED
     try:
         wd.require_enabled()
@@ -51,18 +59,26 @@ def main():
         pass
     else:
         raise AssertionError("Remove macOS must be disabled")
-    scenario(encrypted=False)
-    scenario(encrypted=True)
+    Path("/mnt").mkdir(exist_ok=True)
+    if phase == "loop":
+        scenario(encrypted=False)
+        scenario(encrypted=True)
+    else:
+        restart(phase, cmdline)
 
 
-def interrupt_at_esp(disk, image):
+def interrupt(disk, point):
     child = os.fork()
     if child == 0:
-        os.environ[wd.TEST_STOP] = "table-esp"
+        os.environ[wd.TEST_STOP] = point
         migration(disk)
         os._exit(1)
     _, status = os.waitpid(child, 0)
     assert os.waitstatus_to_exitcode(status) == -signal.SIGKILL
+
+
+def interrupt_at_esp(disk, image):
+    interrupt(disk, "table-esp")
     wd.run(["losetup", "-d", disk])
     wd.run(["udevadm", "settle"])
     disk = attach(image)
@@ -79,18 +95,15 @@ def btrfs_size(dev):
     return int(re.search(r"^total_bytes\s+(\d+)$", sb, re.MULTILINE)[1])
 
 
-def create_image(image, encrypted):
-    with open(image, "xb") as f:
-        f.truncate(1800 << 20)
-    disk = attach(image)
-    Path("/mnt").mkdir(exist_ok=True)
+def populate(disk, encrypted):
     wd.run(["sfdisk", "--quiet", disk], input=Path("whole_disk_guest.sfdisk").read_text())
     wd.run(["udevadm", "settle"])
     gpt = wd.read_gpt(disk)
     assert gpt["sector"] == 4096
     original = parts(disk)
     isc, stub, esp, boot, root, recovery = gpt["parts"]
-    wd.run(["mkfs.vfat", "-F", "16", esp["node"]])
+    # One 4 KiB sector per cluster leaves room for FAT16 on the small test ESP.
+    wd.run(["mkfs.vfat", "-F", "16", "-s", "1", esp["node"]])
     dev = root["node"]
     if encrypted:
         # Public test material for a throwaway synthetic root.
@@ -109,22 +122,29 @@ def create_image(image, encrypted):
     for part in (isc, boot, recovery):
         with open(part["node"], "wb") as f:
             f.write((part["name"] + "\n").encode())
-    chosen = Path("/run/chosen")
-    chosen.mkdir(exist_ok=True)
-    for name, value in (("aurora,efi-system-partition", esp["uuid"]),
-                        ("apfs-preboot-uuid", fx.STUB_GROUP)):
-        (chosen / name).write_bytes(value.encode() + b"\0")
+    set_chosen(esp["uuid"])
     lo = isc["start"] + isc["size"]
     record = dict(schema=1, phase="removed", removedPartitionUUID=str(uuid.uuid4()),
                   espUUID=esp["uuid"], installationStoreUUID=stub["uuid"],
                   removedContainerUUID=str(uuid.uuid4()), removedOffset=lo, removedSize=stub["start"] - lo,
                   freeOffset=lo, freeSize=stub["start"] - lo)
-    return disk, original, record
+    return original, record
+
+
+def set_chosen(esp_uuid):
+    chosen = Path("/run/chosen")
+    chosen.mkdir(exist_ok=True)
+    for name, value in (("aurora,efi-system-partition", esp_uuid),
+                        ("apfs-preboot-uuid", fx.STUB_GROUP)):
+        (chosen / name).write_bytes(value.encode() + b"\0")
 
 
 def scenario(encrypted):
     image = "/tmp/synthetic.img"
-    disk, original, record = create_image(image, encrypted)
+    with open(image, "xb") as f:
+        f.truncate(1800 << 20)
+    disk = attach(image)
+    original, record = populate(disk, encrypted)
     esp = disk + "p3"
     if not encrypted:
         with wd.esp_mounted(esp, "/run/test", write=True) as where:
@@ -152,6 +172,62 @@ def scenario(encrypted):
     wd.run(["losetup", "-d", disk])
     wd.run(["udevadm", "settle"])
     os.unlink(image)
+
+
+def restart(phase, cmdline):
+    """Three separate kernel boots. Only the synthetic virtio disk persists."""
+    disk = "/dev/vda"
+    assert phase in ("esp", "root", "finish")
+    assert Path("/sys/block/vda/serial").read_text().strip() == "aurora-fixture"
+    assert wd.run(["blockdev", "--getsize64", disk]).strip() == str(1800 << 20)
+    for option in ("--getss", "--getpbsz"):
+        assert wd.run(["blockdev", option, disk]).strip() == "4096"
+    if phase == "esp":
+        # Require a new marked image before partitioning, never a pre-existing GPT.
+        with open(disk, "rb") as source:
+            assert source.read(8192) == b"aurora-guest-fixture".ljust(8192, b"\0")
+        original, record = populate(disk, encrypted=False)
+        with open(disk + "2", "rb") as source:
+            stub = hashlib.sha256(source.read(original[1]["size"])).hexdigest()
+        baseline = json.dumps({"parts": original, "stub": stub}, sort_keys=True).encode()
+        with wd.esp_mounted(disk + "3", "/run/test", write=True) as where:
+            (Path(where) / "fixture.json").write_bytes(baseline)
+            wd.write_atomic(str(Path(where) / wd.RECORD), dict(
+                record, boot_mode="single_boot", one_shot_initramfs=True))
+        print("FIXTURE", hashlib.sha256(baseline).hexdigest())
+        interrupt(disk, "table-esp")
+        print("PASS guest: stopped after ESP switch")
+        return
+
+    current = wd.read_gpt(disk)["parts"]
+    with wd.esp_mounted(current[2]["node"], "/run/test") as where:
+        baseline = (Path(where) / "fixture.json").read_bytes()
+        assert "aurora_fixture=" + hashlib.sha256(baseline).hexdigest() in cmdline
+        reference = json.loads(baseline)
+        original = reference["parts"]
+        done = json.loads((Path(where) / wd.DONE).read_text())
+        assert (Path(where) / wd.RECORD).is_file() and done["phase"] == "moving"
+    set_chosen(original[2]["uuid"])
+    assert current[2]["uuid"] == original[2]["uuid"] and current[2]["start"] == 33 << 20
+    for part in current:
+        wd.require_geometry(disk, part)
+    with open(current[1]["node"], "rb") as source:
+        assert hashlib.sha256(source.read(current[1]["size"])).hexdigest() == reference["stub"]
+    if phase == "root":
+        assert done["pendingESP"]["uuid"] == original[2]["uuid"]
+        assert current[4]["start"] == original[4]["start"]
+        interrupt(disk, "table-root")
+        print("PASS guest: resumed ESP and stopped after root switch")
+        return
+
+    assert "pendingESP" not in done and done["pendingVerify"]["key"] == "root"
+    assert done["pendingVerify"]["uuid"] == original[4]["uuid"]
+    assert current[4]["start"] == 113 << 20
+    assert migration(disk) == 0
+    final = parts(disk)
+    assert migration(disk) == 0 and parts(disk) == final
+    check_result(disk, original, final, encrypted=False)
+    print("PASS guest: root resumed after second restart")
 
 
 def check_result(disk, original, final, encrypted):

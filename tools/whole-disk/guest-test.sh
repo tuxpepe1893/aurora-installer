@@ -1,11 +1,19 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# Build a diskless, networkless test guest as an ordinary user. Only the
-# guest creates loop devices, always from files on its own tmpfs.
+# Only the guest ever partitions or mounts a disk. It gets either no disk
+# or one new raw image created in the runner's private scratch directory.
 set -euo pipefail
 export PATH=/usr/bin:/usr/sbin:/bin:/sbin LC_ALL=C
-if (( EUID == 0 || $# != 0 )); then
-  echo "Run this as an ordinary user without arguments." >&2
+if (( EUID == 0 )); then
+  echo "Run this as an ordinary user." >&2
+  exit 1
+fi
+if (( $# == 0 )); then
+  restart=0
+elif (( $# == 1 )) && [[ $1 == --restart ]]; then
+  restart=1
+else
+  echo "Usage: guest-test.sh [--restart]" >&2
   exit 1
 fi
 case $(uname -m) in
@@ -23,7 +31,7 @@ if [[ ! -x $installer || ! -r $kernel ]]; then
   echo "Need dracut-install and a readable image of the running kernel." >&2
   exit 1
 fi
-for tool in "$qemu" cpio depmod python3 timeout; do
+for tool in "$qemu" cpio depmod python3 sed timeout; do
   command -v "$tool" >/dev/null || { echo "Missing dependency: $tool" >&2; exit 1; }
 done
 scratch=$(realpath "${TMPDIR:-/tmp}")
@@ -47,12 +55,17 @@ mkdir -p "$root/$stdlib"
   grep uname systemctl cryptsetup dmsetup /usr/lib/systemd/systemd-udevd \
   /usr/lib/udev/rules.d/{10-dm,13-dm-disk,60-persistent-storage,95-dm-notify}.rules \
   "$stdlib"/lib-dynload/*.so
-for name in mkfs.hfsplus fsck.hfsplus; do
-  path=${HFSPLUS_BIN:-/usr/bin}/$name
-  [[ -x $path ]] || { echo "Set HFSPLUS_BIN to the directory containing $name." >&2; exit 1; }
-  "$installer" -D "$root" -l "$(realpath "$path")" "/usr/bin/$name"
-done
-"$installer" -D "$root" -m loop hfsplus btrfs dm_crypt vfat nls_cp437 nls_ascii nls_iso8859-1 nls_utf8
+if (( restart )); then
+  "$installer" -D "$root" -m virtio_pci virtio_blk
+else
+  for name in mkfs.hfsplus fsck.hfsplus; do
+    path=${HFSPLUS_BIN:-/usr/bin}/$name
+    [[ -x $path ]] || { echo "Set HFSPLUS_BIN to the directory containing $name." >&2; exit 1; }
+    "$installer" -D "$root" -l "$(realpath "$path")" "/usr/bin/$name"
+  done
+  "$installer" -D "$root" -m loop hfsplus dm_crypt
+fi
+"$installer" -D "$root" -m btrfs vfat nls_cp437 nls_ascii nls_iso8859-1 nls_utf8
 cp "$modules"/modules.{order,builtin,builtin.modinfo} "$root/usr/lib/modules/$kver/"
 depmod -b "$root" "$kver"
 for f in tests/{test_installer_media,whole_disk_fixtures,whole_disk_guest}.py tests/whole_disk_guest.sfdisk \
@@ -74,10 +87,24 @@ mount -t tmpfs tmpfs /run
 exec </dev/console >/dev/console 2>&1
 uname -a
 /usr/lib/systemd/systemd-udevd --daemon --resolve-names=never
-for name in loop hfsplus btrfs dm_crypt vfat; do
+modprobe btrfs
+modprobe vfat
+cd /src/tests
+if ! grep -qw aurora_guest_phase=loop /proc/cmdline; then
+  modprobe virtio_pci
+  modprobe virtio_blk
+  udevadm settle
+  PYTHONPATH=/src/tools/whole-disk python3 whole_disk_guest.py
+  if grep -qw aurora_guest_phase=finish /proc/cmdline; then
+    systemctl --force --force poweroff
+    exit 1
+  fi
+  systemctl --force --force reboot
+  exit 1
+fi
+for name in loop hfsplus dm_crypt; do
   modprobe "$name"
 done
-cd /src/tests
 python3 - <<'PY'
 import unittest
 suite = unittest.defaultTestLoader.loadTestsFromName("test_installer_media.LoopWrite")
@@ -92,14 +119,60 @@ systemctl --force --force poweroff
 INIT
 chmod +x "$root/init"
 (cd "$root"; find . -print0 | cpio --quiet --null -o -H newc --owner=0:0) > "$work/initramfs.cpio"
-timeout 600 "$qemu" -machine "$machine" -cpu max -accel tcg -smp 2 -m 2304 \
-  -no-user-config -nodefaults -no-reboot -display none -nic none -serial stdio -monitor none \
-  -kernel "$kernel" -initrd "$work/initramfs.cpio" \
-  -append "console=$console panic=1 quiet aurora_guest_test=1" | tee "$work/serial.log"
-# QEMU also exits normally after a guest panic with -no-reboot.
-if grep -q 'Kernel panic' "$work/serial.log"; then
-  exit 1
+devices=()
+fixture=
+run_guest() {
+  local phase=$1 check log="$work/$1.log"
+  shift
+  if (( restart )) && [[ ! -f $work/fixture.raw || -L $work/fixture.raw ]]; then
+    echo "Missing private guest image." >&2
+    exit 1
+  fi
+  (
+    cd "$work"
+    timeout 600 "$qemu" -machine "$machine" -cpu max -accel tcg -smp 2 -m 2304 \
+      -no-user-config -nodefaults -no-reboot -display none -nic none -serial stdio -monitor none \
+      -kernel "$kernel" -initrd initramfs.cpio "${devices[@]}" \
+      -append "console=$console panic=1 quiet aurora_guest_test=1 aurora_guest_phase=$phase $fixture"
+  ) | tee "$log"
+  # QEMU can exit normally even if the guest panics.
+  if grep -q 'Kernel panic' "$log"; then
+    exit 1
+  fi
+  if [[ $phase == esp || $phase == root ]]; then
+    grep -Fq "test stop at table-$phase" "$log" || { echo "Missing migration stop." >&2; exit 1; }
+    grep -Fq 'reboot: Restarting system' "$log" || { echo "Missing guest restart." >&2; exit 1; }
+  elif [[ $phase == finish ]]; then
+    grep -Fq 'reboot: Power down' "$log" || { echo "Missing guest shutdown." >&2; exit 1; }
+  fi
+  for check in "$@"; do
+    grep -q "^PASS guest: $check" "$log" || { echo "Missing result for $check." >&2; exit 1; }
+  done
+}
+
+if (( ! restart )); then
+  run_guest loop loop-media dual-boot "interrupted ESP switch" "LUKS2 after unlock" "all scenarios"
+  exit 0
 fi
-for check in loop-media dual-boot "interrupted ESP switch" "LUKS2 after unlock" "all scenarios"; do
-  grep -q "^PASS guest: $check" "$work/serial.log" || { echo "Missing result for $check." >&2; exit 1; }
-done
+
+# No device paths or existing images are accepted from callers. QEMU opens
+# the same regular file on each launch, with no host filesystem sharing.
+python3 -I - "$work/fixture.raw" <<'PYDISK'
+import sys
+with open(sys.argv[1], "xb") as f:
+    f.write(b"aurora-guest-fixture")
+    f.truncate(1800 << 20)
+PYDISK
+devices=(
+  -blockdev "driver=file,filename=fixture.raw,node-name=backing"
+  -blockdev "driver=raw,file=backing,node-name=fixture"
+  -device "virtio-blk-pci,drive=fixture,serial=aurora-fixture,logical_block_size=4096,physical_block_size=4096"
+)
+# -no-reboot makes QEMU exit on the guest's reset. Recreate the machine
+# from scratch twice, including its kernel, RAM and initial filesystem.
+run_guest esp "stopped after ESP switch"
+baseline=$(sed -nE 's/^FIXTURE ([0-9a-f]{64})\r?$/\1/p' "$work/esp.log")
+[[ $baseline =~ ^[0-9a-f]{64}$ ]] || { echo "Missing original GPT digest." >&2; exit 1; }
+fixture="aurora_fixture=$baseline"
+run_guest root "resumed ESP and stopped after root switch"
+run_guest finish "root resumed after second restart"
