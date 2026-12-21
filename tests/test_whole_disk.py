@@ -2509,6 +2509,43 @@ class SmallChecks(unittest.TestCase):
             for k, v in saved.items():
                 setattr(wd, k, v)
 
+    def test_btrfs_rejects_unavailable_or_incomplete_geometry(self):
+        # Even 'show --raw' can succeed with an inaccessible device and
+        # advertise the mapped root as size 0, used 0 and MISSING.
+        good = "devid 1 size 1024 used 512 path /dev/null\n"
+        for report in (
+                "devid 1 size 0 used 0 path /dev/null MISSING\n",
+                "devid 1 size 0 used 0 path /dev/null\n",
+                "devid 1 size 1024 used 0 path /dev/null\n",
+                "devid 1 size 1024 used 1025 path /dev/null\n",
+                good.rstrip() + " MISSING\n",
+                good + "devid 2 size 1024 used 512 path missing\n",
+                good + "devid 2 size unknown used 512 path /dev/zero\n",
+                good + good,
+                "Total devices 2 FS bytes used 512\n" + good,
+                ""):
+            with self.subTest(report=report), mock.patch.object(wd, "run", return_value=report):
+                with self.assertRaisesRegex(wd.Refusal, "btrfs"):
+                    wd.btrfs_devs("/")
+
+    def test_root_devices_rejects_missing_second_device_before_claim(self):
+        show = ("Total devices 2 FS bytes used 512\n"
+                "devid 1 size 1024 used 512 path /dev/null\n"
+                "devid 2 size 0 used 0 path /dev/zero MISSING\n")
+        with mock.patch.object(wd, "run", side_effect=["btrfs\n", show]) as run:
+            with self.assertRaisesRegex(wd.Refusal, "btrfs"):
+                wd.root_devices("/")
+            self.assertEqual(run.call_count, 2)
+
+    def test_btrfs_allows_an_unallocated_new_device_beside_root(self):
+        show = ("Total devices 2 FS bytes used 512\n"
+                "devid 1 size 1024 used 512 path /dev/null\n"
+                "devid 2 size 2048 used 0 path /dev/zero\n")
+        with mock.patch.object(wd, "run", return_value=show):
+            self.assertEqual(wd.btrfs_devs("/"), [
+                {"devid": "1", "size": 1024, "used": 512, "path": "/dev/null"},
+                {"devid": "2", "size": 2048, "used": 0, "path": "/dev/zero"}])
+
     def test_root_devices_resolves_links(self):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d)

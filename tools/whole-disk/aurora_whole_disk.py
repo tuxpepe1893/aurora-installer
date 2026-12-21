@@ -581,14 +581,7 @@ def root_devices(root, disk=None, crypt=None):
     if fstype != "btrfs":
         raise Refusal(f"The root file system is {fstype or 'unknown'}, not btrfs: {PRODUCT} can only "
                       "add space to a btrfs root. The freed space stays free.")
-    devs = []
-    for line in run(["btrfs", "filesystem", "show", root]).splitlines():
-        line = line.strip()
-        if line.startswith("devid") and " path " in line:
-            # btrfs keeps the path it was given, e.g. /dev/disk/by-uuid/...
-            devs.append(os.path.realpath(line.split(" path ", 1)[1].strip()))
-    if not devs:
-        raise Refusal("Couldn't list the root file system's devices.")
+    devs = [d["path"] for d in btrfs_devs(root)]
     if crypt and devs == [crypt["node"]]:
         devs = [os.path.realpath(crypt["part"])]
     for d in devs:
@@ -1551,12 +1544,31 @@ def kick_mountinfo(run_dir):
 
 def btrfs_devs(root):
     """devid, size, used (allocated) and path of each device of the btrfs at `root`."""
-    out = []
+    # An inaccessible device can still appear in a successful listing as
+    # size 0 used 0 path /dev/... MISSING. Neither a shrink nor an encrypted
+    # copy may use that geometry. Never ignore an unrecognised second row.
+    out, expected = [], None
+    error = "Couldn't verify all btrfs root devices and their allocation."
     for line in run(["btrfs", "filesystem", "show", "--raw", root]).splitlines():
-        m = re.match(r"\s*devid\s+(\d+)\s+size\s+(\d+)\s+used\s+(\d+)\s+path\s+(\S+)", line)
-        if m:
-            out.append({"devid": m.group(1), "size": int(m.group(2)), "used": int(m.group(3)),
-                        "path": os.path.realpath(m.group(4))})
+        line = line.strip()
+        if line.startswith("Total devices"):
+            count = re.match(r"Total devices\s+(\d+)\b", line)
+            if not count or expected is not None:
+                raise Refusal(error)
+            expected = int(count[1])
+        if not line.startswith("devid"):
+            continue
+        m = re.fullmatch(r"devid\s+(\d+)\s+size\s+(\d+)\s+used\s+(\d+)\s+path\s+(/\S+)", line)
+        if not m:
+            raise Refusal(error)
+        devid, size, used, path = m[1], int(m[2]), int(m[3]), os.path.realpath(m[4])
+        if not path.startswith("/dev/") or not size or used > size:
+            raise Refusal(error)
+        if any(d["devid"] == devid or d["path"] == path for d in out):
+            raise Refusal(error)
+        out.append({"devid": devid, "size": size, "used": used, "path": path})
+    if (expected is not None and expected != len(out)) or not any(d["used"] for d in out):
+        raise Refusal(error)
     return out
 
 
