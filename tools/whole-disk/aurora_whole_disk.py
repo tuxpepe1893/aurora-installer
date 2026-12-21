@@ -702,17 +702,23 @@ def write_atomic(path, obj):
 def check_record(gpt, chosen, record, inspect=None):
     """Checks Recovery's record against the disk: this installation's, macOS's
     partition gone. Returns (layout, freeOffset, freeSize)."""
-    if not isinstance(record, dict) or record.get("schema") != 1 \
-            or record.get("phase") != "removed":
+    if (not isinstance(record, dict) or type(record.get("schema")) is not int
+            or record["schema"] != 1 or record.get("phase") != "removed"):
         raise Refusal("The removal record on the EFI partition is not one this tool knows.")
     try:
         esp, removed = norm(record["espUUID"]), norm(record["removedPartitionUUID"])
         store = norm(record["installationStoreUUID"])
-        lo, n = int(record["freeOffset"]), int(record["freeSize"])
+        norm(record["removedContainerUUID"])
+        lo, n = record["freeOffset"], record["freeSize"]
+        start, size = record["removedOffset"], record["removedSize"]
     except (KeyError, TypeError, ValueError, AttributeError):
         raise Refusal("The removal record on the EFI partition is incomplete; nothing was changed.")
-    if lo < 0 or n <= 0:
-        raise Refusal("The removal record on the EFI partition is incomplete; nothing was changed.")
+    # Do not coerce JSON booleans, strings or floats to byte counts. The gap
+    # includes the old partition plus any immediately adjacent free sectors.
+    if (any(type(v) is not int or v % gpt["sector"] for v in (lo, n, start, size))
+            or not gpt["first"] <= lo <= start < start + size <= lo + n <= gpt["last"]):
+        raise Refusal("The removal record on the EFI partition is incomplete or its extents "
+                      "don't match; nothing was changed.")
     if esp != chosen["esp"]:
         raise Refusal("The removal record belongs to another installation.")
     if removed in {p["uuid"] for p in gpt["parts"]}:
@@ -734,14 +740,16 @@ def claim_plan(gpt, chosen, record, inspect=None):
     end = (lo + n) // MIB * MIB
     if end - start < MIN_CLAIM:
         raise Refusal("Less than 1 GiB was freed; nothing to claim.")
-    if any(s <= lo and lo + n <= s + l for s, l in free_extents(gpt)):
+    if (lo, n) in free_extents(gpt):
         return layout, start, end - start, None
     # An earlier claim stopped after adding the partition: accept exactly one
     # partition of ours over exactly the planned range, nothing else in it.
     inside = [p for p in gpt["parts"] if p["start"] < lo + n and p["start"] + p["size"] > lo]
     if len(inside) == 1 and inside[0]["start"] == start and inside[0]["size"] == end - start \
             and inside[0]["type"] == LINUX and inside[0]["name"] == CLAIM_NAME:
-        return layout, start, end - start, inside[0]
+        before = dict(gpt, parts=[p for p in gpt["parts"] if p is not inside[0]])
+        if (lo, n) in free_extents(before):
+            return layout, start, end - start, inside[0]
     raise Refusal("The space Recovery freed is no longer free; nothing was changed.")
 
 
@@ -822,9 +830,9 @@ def v2_stage(gpt, chosen, record, v2, devs, inspect=None):
         raise Refusal("The startup container, EFI partition and /boot aren't where a claim "
                       "would have left them; nothing was changed.")
     order = [parts["stub"], parts["esp"], parts["boot"]] + parts["roots"]
+    isc_end = parts["isc"]["start"] + parts["isc"]["size"]
     if len(pending) == len(MOVED):
-        isc_end = parts["isc"]["start"] + parts["isc"]["size"]
-        if not (isc_end <= lo and lo + n <= parts["stub"]["start"]):
+        if isc_end != lo or lo + n != parts["stub"]["start"]:
             raise Refusal("The space Recovery freed isn't directly before the startup container.")
         for a, b in zip(order, order[1:]):
             if b["start"] - (a["start"] + a["size"]) >= MIB:
@@ -847,6 +855,9 @@ def v2_stage(gpt, chosen, record, v2, devs, inspect=None):
                       "has no claim record for it; nothing was changed.")
     try:
         moves, old, new = plan["moves"], plan["root"], plan["newRoot"]
+        if isc_end != lo or lo + n != moves["stub"]["from"]:
+            raise Refusal("The recorded free extent no longer matches the original startup "
+                          "container position; nothing was changed.")
         for k in MOVED:
             m, p = moves[k], parts[k]
             if (m["uuid"], m["size"], m["to"]) != (p["uuid"], p["size"], to[k]) or \

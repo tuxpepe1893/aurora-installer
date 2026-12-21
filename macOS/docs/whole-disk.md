@@ -2,9 +2,13 @@
 
 Some owners want Aurora to have the whole internal disk. This is a destructive, one-way opt-in: macOS, its apps and its files are deleted, and the only way back is a DFU erase and restore. This page is the design; the user page is [aurora-distributions docs/whole-disk.md](https://github.com/aurora-silicon/aurora-distributions/blob/main/docs/whole-disk.md).
 
+**Whole-disk removal remains disabled pending [#423](https://github.com/aurora-silicon/aurora-installer/issues/423).** The flow below describes the design. Portable tests cannot establish whether Apple Recovery Assistant will still let the owner authenticate and open Terminal after removal. Keep macOS installed until the hardware qualification succeeds.
+
 ## What stays and what goes
 
 Kept, always: Apple's iSC container (first partition: iSCPreboot with every OS's LocalPolicy, xART, Hardware), Apple's System Recovery container (last partition), this installation's startup container with its System, Data, Preboot and paired Recovery volumes, its EFI partition, the Linux partitions, other startup containers (firmware slots) and anything that isn't APFS. Deleted: exactly one APFS container holding a full macOS, recognized by a System volume plus an Update volume and no Aurora startup markers (startup containers can also acquire an Update volume during firmware updates, so containers with `/Aurora/Recovery/State/installation.json` or `/Finish Installation.app` are kept as startup containers). `diskutil apfs deleteContainer` deletes every volume in the container, so that container must hold exactly one macOS and nothing else: one System and one Data volume in the same volume group, and otherwise only macOS's own Preboot, Recovery, VM and Update volumes, each at most once. A second macOS in the same container (Apple's dual-macOS layout) or a volume someone added (no role, or any other role) refuses and names every volume in it (`WholeDiskContainer.macOSProblem`, `macos_problem` in the Linux tool). The plan lists every volume that goes.
+
+Recovery checks candidate System volumes on this internal disk only. It verifies their mount identities before and after looking for startup markers. Linux distinguishes a directory entry that is absent from a lookup that failed. An unreadable marker path stops the review on either platform.
 
 Each OS's LocalPolicy is a per-volume-group directory in iSCPreboot, so deleting the macOS container leaves Aurora's policy untouched. A LocalPolicy whose group no longer exists is left behind and is harmless: lab Macs already carry one from deleted installs and boot normally. Measurements and citations: `traces/installer/20261121-whole-disk/README.md` on the lab store.
 
@@ -42,6 +46,8 @@ Post-install ("reclaim macOS space"), from Aurora:
 
 Fresh install ("whole disk" mode) is the same engine after a normal installation: install Aurora at the largest size the installer offers, finish Recovery setup including the recovery account, its Startup Disk authorization and the post-restart `aura finish-recovery-account` finalization pass, then run steps 2 and 3. No separate executor exists for it, so there is one deletion path to qualify.
 
+After confirmation, Recovery checks the paired environment, installed state, pending startup update, owner, recovery metadata, Startup Disk and Activation Lock again before verifying the password and final disk layout. A changed owner or a new removal journal also stops deletion.
+
 ## From Recovery
 
 Everything that deletes or authorizes happens in recoveryOS: enrollment, the recovery account (the owner from then on), and the removal. Recovery builds tell recoveryOS from a booted macOS by `/System/Installation/CDIS`, which only recoveryOS has (`RecoveryActions.inRecovery`); the paired-Recovery check (`bputil -d -v <group>`) then proves it is this installation's Recovery. In a normal macOS the menu item isn't there and the command refuses.
@@ -61,6 +67,10 @@ Recovery's record is on the ESP, which no unit condition can see before the ESP 
 `move` refuses, and `claim` adds the freed extent as a second btrfs device as before, when the freed extent isn't directly before the startup container, other partitions sit among the startup container, ESP, /boot and root, a partition is in use, a swap file or partition is on the root, a copy is bigger than the freed extent, the root's data doesn't fit the freed extent with 1 GiB to spare, a copy doesn't match, or the root isn't on one partition. A root on dm-crypt is refused by both (adding a plain partition would store data unencrypted) and a non-btrfs root is refused; in both cases the space stays free and nothing changes. Once a partition has moved, there is no fallback: a failure stops with a message and the next start continues. If `btrfs device remove` fails twice, the claim ends with the root on two devices (it keeps working that way).
 
 ## Interruptions
+
+A dry run never requests a writable startup mount, removes a journal or publishes a claim on the ESP. Even a deletion already finished on disk needs a real run to publish its record.
+
+Recovery only resumes an interrupted deletion when the freed extent matches the complete gap between adjacent kept partitions and contains the original macOS partition. If it still exists, its location, size and APFS identity must also match. Linux checks that the record has integral sector-aligned byte counts and that the entire extent matches the gap on disk. Once the startup container has moved, Linux verifies the original gap against the saved move plan.
 
 - Before `deleteContainer` nothing is written except the Recovery journal `Aurora/Recovery/State/whole-disk-removal.json` (mode 0600, root; Recovery reads it back only in that state).
 - If `deleteContainer` fails and the disk still equals the plan, the journal is removed: nothing changed.

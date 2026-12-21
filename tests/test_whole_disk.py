@@ -76,6 +76,22 @@ class ProductName(unittest.TestCase):
         self.assertEqual(out.replace("Aurora (from macOS)", "").count("Aurora"), 0)
 
 
+class StartupMarkers(unittest.TestCase):
+    def test_synthetic_apfs_marker_absent_present_and_unreadable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image = os.path.join(directory, "container.img")
+            for marked in (False, True):
+                with open(image, "wb") as f:
+                    f.write(fx.container(fx.MAC_VOLUMES, startup_marker=marked))
+                self.assertEqual(wd.holds_macos(wd.container_info(image)), not marked)
+            # Damage the fs tree without touching the container or volume roles.
+            with open(image, "r+b") as f:
+                f.seek(-1, os.SEEK_END)
+                f.write(b"\x01")
+            with self.assertRaisesRegex(wd.apfs_ro.ApfsError, "bad checksum"):
+                wd.container_info(image)
+
+
 @unittest.skipUnless(shutil.which("sfdisk"), "needs sfdisk")
 class WholeDiskImage(unittest.TestCase):
     def setUp(self):
@@ -196,7 +212,9 @@ class WholeDiskImage(unittest.TestCase):
                               "still on the disk"),
                              ({"installationStoreUUID": self.byname["root"]["uuid"]},
                               "another startup container"),
-                             ({"freeOffset": self.byname["stub"]["start"]}, "no longer free")]:
+                             ({"freeOffset": self.byname["stub"]["start"]}, "extents"),
+                             ({"freeSize": record["freeSize"] - 4096,
+                               "removedSize": record["removedSize"] - 4096}, "no longer free")]:
             with self.subTest(change=change):
                 with self.assertRaisesRegex(wd.Refusal, text):
                     wd.claim_plan(gpt, chosen, dict(record, **change), self.inspect)
@@ -228,13 +246,18 @@ class WholeDiskImage(unittest.TestCase):
         record = self.remove_macos()
         gpt = wd.read_gpt(self.img)
         self.gpt = gpt
-        for key in ("espUUID", "freeOffset", "installationStoreUUID", "removedPartitionUUID"):
+        for key in ("espUUID", "freeOffset", "freeSize", "installationStoreUUID",
+                    "removedPartitionUUID", "removedContainerUUID", "removedOffset", "removedSize"):
             with self.subTest(missing=key):
                 broken = {k: v for k, v in record.items() if k != key}
                 with self.assertRaisesRegex(wd.Refusal, "incomplete"):
                     wd.claim_plan(gpt, chosen, broken, self.inspect)
-        with self.assertRaisesRegex(wd.Refusal, "incomplete"):
-            wd.claim_plan(gpt, chosen, dict(record, freeSize="lots"), self.inspect)
+        for change in ({"schema": True}, {"freeSize": "lots"}, {"freeSize": str(record["freeSize"])},
+                       {"freeSize": record["freeSize"] + 0.75}, {"freeSize": 1 << 80},
+                       {"removedOffset": True}, {"removedOffset": record["freeOffset"] - 512},
+                       {"removedSize": 0}, {"removedSize": record["freeSize"] - 1}):
+            with self.subTest(change=change), self.assertRaises(wd.Refusal):
+                wd.claim_plan(gpt, chosen, dict(record, **change), self.inspect)
         with self.assertRaisesRegex(wd.Refusal, "not one this tool knows"):
             wd.claim_plan(gpt, chosen, ["schema", 1], self.inspect)
         bad = os.path.join(self.dir, "removed.json")
@@ -538,6 +561,8 @@ class V2Planner(unittest.TestCase):
             at += mib
         self.chosen = {"esp": wd.norm(U["esp"]), "group": wd.norm(fx.STUB_GROUP)}
         self.record = {"schema": 1, "phase": "removed", "removedPartitionUUID": U["macos"],
+                       "removedContainerUUID": "22222222-2222-4222-8222-222222222222",
+                       "removedOffset": 513 * MIB, "removedSize": 6144 * MIB,
                        "freeOffset": 513 * MIB, "freeSize": 6144 * MIB,
                        "installationStoreUUID": U["stub"], "espUUID": U["esp"]}
 
@@ -548,7 +573,8 @@ class V2Planner(unittest.TestCase):
                           "type": TYPE[name].upper(), "uuid": wd.norm(U[name]),
                           "name": wd.CLAIM_NAME if name == "new" else name, "attrs": ""})
         parts.sort(key=lambda p: p["start"])
-        return {"disk": "/dev/d", "sector": 4096, "first": MIB, "last": 15 << 30, "parts": parts}
+        last = max(15 << 30, parts[-1]["start"] + parts[-1]["size"])
+        return {"disk": "/dev/d", "sector": 4096, "first": MIB, "last": last, "parts": parts}
 
     def inspect(self, node):
         vols = {"/dev/d1": fx.ISC_VOLUMES, "/dev/d3": fx.STUB_VOLUMES, "/dev/d7": fx.RECOVERY_VOLUMES}
@@ -630,6 +656,10 @@ class V2Planner(unittest.TestCase):
         with self.assertRaisesRegex(wd.Refusal, "no claim record"):
             self.stage(rows)
         bad = json.loads(json.dumps(v2))
+        bad["v2"]["moves"]["stub"]["from"] += MIB
+        with self.assertRaisesRegex(wd.Refusal, "recorded free extent"):
+            self.stage(rows, bad)
+        bad = json.loads(json.dumps(v2))
         bad["v2"]["moves"]["esp"]["from"] += MIB
         with self.assertRaisesRegex(wd.Refusal, "EFI partition isn't where claimed.json says"):
             self.stage(rows, bad)
@@ -643,10 +673,12 @@ class V2Planner(unittest.TestCase):
     def test_refusals_before_anything_moves(self):
         cases = [
             # The hole after the stub, not before it, with no claim that moved it.
-            (dict(self.rows, stub=(513, 1024)), {"freeOffset": 1537 * MIB, "freeSize": 6144 * MIB},
+            (dict(self.rows, stub=(513, 1024)), {"freeOffset": 1537 * MIB, "removedOffset": 1537 * MIB},
              ("/dev/d6",), "no claim record"),
             # Recovery's record names other space than the hole before the stub.
-            (self.rows, {"freeOffset": 9217 * MIB}, ("/dev/d6",),
+            (self.rows, {"freeOffset": 1025 * MIB, "removedOffset": 1025 * MIB}, ("/dev/d6",),
+             "directly before the startup container"),
+            (self.rows, {"freeSize": 6143 * MIB, "removedSize": 6143 * MIB}, ("/dev/d6",),
              "directly before the startup container"),
             # Another partition between /boot and root.
             (dict(self.rows, swap=(9217, 1024), root=(10241, 3072)), {}, ("/dev/d6",),
@@ -666,7 +698,7 @@ class V2Planner(unittest.TestCase):
     def test_stub_bigger_than_hole_refuses(self):
         rows = {"isc": (1, 512), "stub": (1537, 2048), "esp": (3585, 512), "boot": (4097, 1024),
                 "root": (5121, 4096), "recovery": (9217, 1024)}
-        record = dict(self.record, freeSize=1024 * MIB)
+        record = dict(self.record, freeSize=1024 * MIB, removedSize=1024 * MIB)
         with self.assertRaisesRegex(wd.Refusal, "overlap"):
             self.stage(rows, None, ("/dev/d6",), record)
 
@@ -677,7 +709,8 @@ class V2Planner(unittest.TestCase):
         rows = {"isc": (6, 128000), "stub": (44100394, 610304), "esp": (44710698, 128000),
                 "boot": (44838698, 262144), "root": (45100842, 14867712),
                 "recovery": (59968630, 1310709)}
-        record = dict(self.record, freeOffset=128006 * s, freeSize=(44100394 - 128006) * s)
+        record = dict(self.record, freeOffset=128006 * s, freeSize=(44100394 - 128006) * s,
+                      removedOffset=128006 * s, removedSize=(44100394 - 128006) * s)
         gpt = self.gpt(rows, unit=s)
         st = wd.v2_stage(gpt, self.chosen, record, None, ("/dev/d6",), self.inspect)
         moves = st["plan"]["moves"]
@@ -1338,7 +1371,8 @@ class Initramfs(unittest.TestCase):
         rows = {"isc": (1, 16), "stub": (80, 16), "esp": (96, 8),
                 "boot": (104, 16), "root": (120, 16), "recovery": (144, 16)}
         small = self.fixture.gpt(rows)
-        small_record = dict(self.record, freeOffset=17 * MIB, freeSize=63 * MIB)
+        small_record = dict(self.record, freeOffset=17 * MIB, freeSize=63 * MIB,
+                            removedOffset=17 * MIB, removedSize=63 * MIB)
 
         for name, gpt, record in (("extra partition", extra, self.record),
                                   ("gap before root", gapped, self.record),

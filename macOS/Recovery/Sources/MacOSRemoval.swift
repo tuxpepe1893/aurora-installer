@@ -17,6 +17,15 @@ import Foundation
 /// (startup containers may also acquire an Update volume during firmware
 /// updates). Anything else is refused, never guessed.
 
+/// JSON and property lists bridge booleans and floats through NSNumber.
+/// Neither is a valid disk offset, byte count or record version.
+private func diskInteger(_ value: Any?) -> UInt64? {
+  guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+    !["f", "d"].contains(String(cString: number.objCType))
+  else { return nil }
+  return UInt64(number.stringValue)
+}
+
 struct WholeDiskPartition: Equatable {
   let identifier: String
   let uuid: String
@@ -528,20 +537,14 @@ enum MacOSRemoval {
     let unsupported = "layout-not-supported"
     let mib = UInt64(1024 * 1024)
     let minClaim = UInt64(1 << 30)
-    func number(_ value: Any?) -> UInt64? {
-      if let n = value as? UInt64 { return n }
-      if let n = value as? Int, n >= 0 { return UInt64(n) }
-      if let n = value as? NSNumber, n.int64Value >= 0 { return n.uint64Value }
-      return nil
-    }
     func alignUp(_ value: UInt64) -> UInt64? {
       let (sum, overflow) = value.addingReportingOverflow(mib - 1)
       guard !overflow else { return nil }
       return sum / mib * mib
     }
     guard let kept = journal["kept"] as? [[String: Any]], kept.count == 6,
-      let freeOffset = number(journal["freeOffset"]),
-      let freeSize = number(journal["freeSize"]), freeSize > 0,
+      let freeOffset = diskInteger(journal["freeOffset"]),
+      let freeSize = diskInteger(journal["freeSize"]), freeSize > 0,
       let installationStore = journal["installationStoreUUID"] as? String,
       let espUUID = journal["espUUID"] as? String
     else { return unsupported }
@@ -550,7 +553,7 @@ enum MacOSRemoval {
     var parts = [WholeDiskPartition]()
     for part in kept {
       guard let type = part["type"] as? String, let uuid = part["uuid"] as? String,
-        let offset = number(part["offset"]), let size = number(part["size"]), size > 0,
+        let offset = diskInteger(part["offset"]), let size = diskInteger(part["size"]), size > 0,
         !offset.addingReportingOverflow(size).overflow
       else { return unsupported }
       parts.append(
@@ -570,7 +573,7 @@ enum MacOSRemoval {
     let esp = parts[2]
     let boot = parts[3]
     let root = parts[4]
-    guard isc.end <= freeOffset, freeEnd <= stub.offset else { return unsupported }
+    guard isc.end == freeOffset, freeEnd == stub.offset else { return unsupported }
     let chain = [stub, esp, boot, root]
     for (a, b) in zip(chain, chain.dropFirst()) {
       guard b.offset >= a.end, b.offset - a.end < mib else { return unsupported }
@@ -597,10 +600,13 @@ enum MacOSRemoval {
 
   /// Linux's record (`removed.json`) from the journal, once the deletion verified.
   static func linuxRecord(_ journal: [String: Any], bootMode: BootMode) -> [String: Any] {
-    var record = journal
+    // Never inherit an old one-shot boot request or fallback decision.
+    let fields: Set<String> = [
+      "schema", "removedPartitionUUID", "removedContainerUUID", "removedOffset", "removedSize",
+      "freeOffset", "freeSize", "installationStoreUUID", "espUUID", "removedAt",
+    ]
+    var record = journal.filter { fields.contains($0.key) }
     record["phase"] = "removed"
-    record.removeValue(forKey: "kept")
-    record.removeValue(forKey: "disk")
     record["boot_mode"] = bootMode == .singleBoot ? "single_boot" : "dual_boot"
     if bootMode == .singleBoot {
       if let fallback = initramfsFallbackReason(journal) {
@@ -622,6 +628,25 @@ enum MacOSRemoval {
     /// The container is gone and every kept partition is exactly as planned:
     /// write Linux's record and finish.
     case finish
+
+    /// A dry run may report the outcome, but never mutate the journal or ESP.
+    func apply(
+      dryRun: Bool, discardJournal: () throws -> Void, publishClaim: () throws -> Void
+    ) rethrows -> String? {
+      switch self {
+      case .complete:
+        return "macOS was already removed from this Mac."
+      case .notStarted:
+        if !dryRun { try discardJournal() }
+        return nil
+      case .finish:
+        if dryRun {
+          return "Dry run: macOS is gone. The removal record and EFI partition were left unchanged."
+        }
+        try publishClaim()
+        return "The interrupted removal of macOS is complete. Restart into Aurora."
+      }
+    }
   }
 
   /// What an existing journal means for this installation and this disk.
@@ -639,11 +664,7 @@ enum MacOSRemoval {
       guard let raw = journal[key] as? String, let id = UUID(uuidString: raw) else { return nil }
       return id.uuidString
     }
-    func number(_ value: Any?) -> UInt64? {
-      if let n = value as? NSNumber, n.int64Value >= 0 { return n.uint64Value }
-      return nil
-    }
-    guard journal["schema"] as? Int == 1, let phase = journal["phase"] as? String,
+    guard diskInteger(journal["schema"]) == 1, let phase = journal["phase"] as? String,
       ["deleting", "complete"].contains(phase)
     else { throw refuse("is unreadable or from another version") }
     guard uuid("espUUID") == installation.espUUID.uppercased() else {
@@ -658,28 +679,55 @@ enum MacOSRemoval {
     guard own.count == 1, uuid("installationStoreUUID") == own[0].storeUUID else {
       throw refuse("names another startup container")
     }
-    if phase == "complete" { return .complete }
-    guard journal["disk"] as? String == layout.disk, let removed = uuid("removedPartitionUUID"),
-      let container = uuid("removedContainerUUID"),
+    guard let removed = uuid("removedPartitionUUID"), let container = uuid("removedContainerUUID"),
+      let offset = diskInteger(journal["removedOffset"]),
+      let size = diskInteger(journal["removedSize"]), size > 0,
+      let freeOffset = diskInteger(journal["freeOffset"]),
+      let freeSize = diskInteger(journal["freeSize"]), freeSize > 0,
+      !offset.addingReportingOverflow(size).overflow,
+      !freeOffset.addingReportingOverflow(freeSize).overflow
+    else { throw refuse("is incomplete") }
+    let parts = layout.partitions.sorted { $0.offset < $1.offset }
+    let partition = parts.first { $0.uuid == removed }
+    let target = layout.containers.first { $0.uuid == container }
+    guard freeOffset <= offset, offset + size <= freeOffset + freeSize,
+      freeOffset + freeSize <= layout.diskSize,
+      parts.contains(where: { $0.type == "Apple_APFS" && $0.uuid == own[0].storeUUID }),
+      parts.contains(where: { $0.type == "EFI" && $0.uuid == installation.espUUID })
+    else { throw refuse("doesn’t match the disk") }
+    if phase == "complete" {
+      // Linux may already have moved the kept partitions and grown the root.
+      guard partition == nil, target == nil else { throw refuse("doesn’t match the disk") }
+      return .complete
+    }
+    guard journal["disk"] as? String == layout.disk,
       let keptRaw = journal["kept"] as? [[String: Any]], !keptRaw.isEmpty
     else { throw refuse("is incomplete") }
     var kept = [[String]]()
     for k in keptRaw {
       guard let id = k["uuid"] as? String, let type = k["type"] as? String,
-        let offset = number(k["offset"]), let size = number(k["size"])
+        let offset = diskInteger(k["offset"]), let size = diskInteger(k["size"])
       else { throw refuse("is incomplete") }
       kept.append([id.uppercased(), type, String(offset), String(size)])
     }
-    let parts = layout.partitions.sorted { $0.offset < $1.offset }
-    let others = parts.filter { $0.uuid != removed }.map {
+    let remaining = parts.filter { $0.uuid != removed }
+    let others = remaining.map {
       [$0.uuid, $0.type, String($0.offset), String($0.size)]
     }
-    guard others == kept else { throw refuse("doesn’t match the disk") }
-    let partitionThere = parts.contains { $0.uuid == removed }
-    let containerThere = layout.containers.contains { $0.uuid == container }
-    switch (partitionThere, containerThere) {
-    case (true, true): return .notStarted
-    case (false, false): return .finish
+    // Only the full gap between the two adjacent kept partitions can be
+    // handed to Linux. Never publish offsets copied blindly from a journal.
+    guard others == kept,
+      zip(remaining, remaining.dropFirst()).contains(where: {
+        $0.end == freeOffset && $1.offset == freeOffset + freeSize
+      })
+    else { throw refuse("doesn’t match the disk") }
+    switch (partition, target) {
+    case (let part?, let apfs?):
+      guard part.type == "Apple_APFS", part.offset == offset, part.size == size,
+        apfs.storeUUID == part.uuid, apfs.holdsMacOS
+      else { throw refuse("doesn’t match the disk") }
+      return .notStarted
+    case (nil, nil): return .finish
     default: throw refuse("doesn’t match the disk (the macOS container is half there)")
     }
   }
@@ -721,12 +769,6 @@ extension WholeDiskLayout {
       guard let raw = value as? String, let id = UUID(uuidString: raw) else { return nil }
       return id.uuidString
     }
-    func number(_ value: Any?) -> UInt64? {
-      if let n = value as? UInt64 { return n }
-      if let n = value as? Int, n >= 0 { return UInt64(n) }
-      if let n = value as? NSNumber, n.int64Value >= 0 { return n.uint64Value }
-      return nil
-    }
     guard let whole = list["AllDisksAndPartitions"] as? [[String: Any]],
       whole.filter({ $0["DeviceIdentifier"] as? String == disk }).count == 1,
       let entry = whole.first(where: { $0["DeviceIdentifier"] as? String == disk }),
@@ -738,7 +780,8 @@ extension WholeDiskLayout {
       guard let id = record["DeviceIdentifier"] as? String, let info = infos[id],
         info["ParentWholeDisk"] as? String == disk, info["DeviceIdentifier"] as? String == id,
         let partUUID = uuid(info["DiskUUID"]), let type = info["Content"] as? String,
-        let offset = number(info["PartitionMapPartitionOffset"]), let size = number(info["Size"]),
+        let offset = diskInteger(info["PartitionMapPartitionOffset"]),
+        let size = diskInteger(info["Size"]),
         size > 0, !offset.addingReportingOverflow(size).overflow
       else { throw bad(deviceName(record)) }
       parts.append(

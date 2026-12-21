@@ -93,6 +93,7 @@ for name, value in (("aurora,efi-system-partition", esp["uuid"]),
 lo = isc["start"] + isc["size"]
 record = dict(schema=1, phase="removed", removedPartitionUUID=str(uuid.uuid4()),
               espUUID=esp["uuid"], installationStoreUUID=stub["uuid"],
+              removedContainerUUID=str(uuid.uuid4()), removedOffset=lo, removedSize=stub["start"] - lo,
               freeOffset=lo, freeSize=stub["start"] - lo)
 wd.write_atomic(str(work / "mnt" / wd.RECORD),
                 dict(record, boot_mode="single_boot", one_shot_initramfs=True))

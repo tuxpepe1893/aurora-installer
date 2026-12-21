@@ -508,6 +508,55 @@ import Foundation
     complete["phase"] = "complete"
     let done = try MacOSRemoval.resume(journal: complete, installation: installation, now: after)
     precondition(done == .complete)
+    for outcome in [notStarted, finish, done] {
+      var writes = [String]()
+      let preview = outcome.apply(
+        dryRun: true, discardJournal: { writes.append("discard") },
+        publishClaim: { writes.append("publish") })
+      precondition(writes.isEmpty)
+      if outcome == .finish { precondition(preview?.contains("Dry run") == true) }
+      _ = outcome.apply(
+        dryRun: false, discardJournal: { writes.append("discard") },
+        publishClaim: { writes.append("publish") })
+      switch outcome {
+      case .notStarted: precondition(writes == ["discard"])
+      case .finish: precondition(writes == ["publish"])
+      case .complete: precondition(writes.isEmpty)
+      }
+    }
+    refused("doesn’t match the disk") {
+      _ = try MacOSRemoval.resume(journal: complete, installation: installation, now: before)
+    }
+    // An unrelated EFI claim flag in a journal must never schedule a migration.
+    var stale = roundTrip
+    stale["one_shot_initramfs"] = true
+    stale["initramfsFallback"] = "stale"
+    stale["unknown"] = true
+    let clean = MacOSRemoval.linuxRecord(stale, bootMode: .dualBoot)
+    precondition(
+      clean["one_shot_initramfs"] == nil && clean["initramfsFallback"] == nil
+        && clean["unknown"] == nil)
+    for (change, problem) in [
+      (["schema": true], "unreadable"),
+      (["freeSize": 123.75], "incomplete"),
+      (["freeOffset": false], "incomplete"),
+      (["removedSize": 0], "incomplete"),
+      (["removedOffset": UInt64.max], "incomplete"),
+      (["freeSize": UInt64.max], "incomplete"),
+      (["freeOffset": free.offset - 4096, "freeSize": free.size + 4096], "doesn’t match"),
+      (["freeSize": free.size + 4096], "doesn’t match"),
+      (["removedSize": free.size + 4096], "doesn’t match"),
+    ] as [([String: Any], String)] {
+      refused(problem) {
+        _ = try MacOSRemoval.resume(
+          journal: roundTrip.merging(change) { $1 }, installation: installation, now: after)
+      }
+    }
+    var shrunken = roundTrip
+    shrunken["removedSize"] = plan.partition.size - 4096
+    refused("doesn’t match") {
+      _ = try MacOSRemoval.resume(journal: shrunken, installation: installation, now: before)
+    }
     let linux = MacOSRemoval.linuxRecord(roundTrip, bootMode: .dualBoot)
     precondition(
       linux["phase"] as? String == "removed" && linux["kept"] == nil && linux["disk"] == nil)
@@ -593,7 +642,10 @@ import Foundation
           journal: roundTrip.merging(change) { $1 }, installation: installation, now: after)
       }
     }
-    for key in ["removedPartitionUUID", "removedContainerUUID", "kept"] {
+    for key in [
+      "removedPartitionUUID", "removedContainerUUID", "kept", "removedOffset", "removedSize",
+      "freeOffset", "freeSize",
+    ] {
       var missing = roundTrip
       missing.removeValue(forKey: key)
       refused("incomplete") {

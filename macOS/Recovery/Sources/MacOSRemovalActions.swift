@@ -354,7 +354,13 @@ extension RecoveryActions {
           "diskutil stopped part way (\(error.localizedDescription)). Don’t restart: run `aura remove-macos` again to check the disk, and save Window → Installer Log."
       )
     }
-    try finishWholeDiskRemoval(plan, journal: journal, bootMode: installation.bootMode)
+    let after = try readWholeDisk()
+    try MacOSRemoval.verifyRemoved(plan, after: after)
+    // Apply the same startup-volume and gap checks on the first run and resume.
+    try check(
+      try MacOSRemoval.resume(journal: journal, installation: installation, now: after) == .finish,
+      "The removal could not be verified. Don’t restart. Save Window → Installer Log.")
+    try publishWholeDiskClaim(journal, bootMode: installation.bootMode)
     InstallerLog.shared.append("macOS was removed; every kept partition verified.")
     return
       "macOS was removed. Restart into Aurora; it adds the freed space to Linux on its next start (or run `sudo aurora-whole-disk claim`)."
@@ -386,10 +392,7 @@ extension RecoveryActions {
   }
 
   /// The record Linux reads, written only after the deletion verified.
-  private static func finishWholeDiskRemoval(
-    _ plan: MacOSRemovalPlan, journal: [String: Any], bootMode: BootMode
-  ) throws {
-    try MacOSRemoval.verifyRemoved(plan, after: try readWholeDisk())
+  private static func publishWholeDiskClaim(_ journal: [String: Any], bootMode: BootMode) throws {
     try saveJSON(
       MacOSRemoval.linuxRecord(journal, bootMode: bootMode),
       to: try esp().appendingPathComponent(claimRecordPath))
@@ -418,27 +421,16 @@ extension RecoveryActions {
           "The macOS removal record is unreadable (\(error.localizedDescription)). Nothing was changed; save Window → Installer Log and ask for help."
       )
     }
-    switch try MacOSRemoval.resume(
+    let outcome = try MacOSRemoval.resume(
       journal: journal, installation: installation, now: try readWholeDisk())
-    {
-    case .complete:
-      return "macOS was already removed from this Mac."
-    case .notStarted:
-      if dryRun { return nil }
-      try FileManager.default.removeItem(at: wholeDiskJournal)
-      InstallerLog.shared.append("Removing macOS: the earlier attempt never started deleting.")
-      return nil
-    case .finish:
-      if dryRun {
-        return "Dry run: macOS is gone. The removal record and EFI partition were left unchanged."
-      }
-      try saveJSON(
-        MacOSRemoval.linuxRecord(journal, bootMode: installation.bootMode),
-        to: try esp().appendingPathComponent(claimRecordPath))
-      var done = journal
-      done["phase"] = "complete"
-      try saveJournal(done)
-      return "The interrupted removal of macOS is complete. Restart into Aurora."
-    }
+    return try outcome.apply(
+      dryRun: dryRun,
+      discardJournal: {
+        try FileManager.default.removeItem(at: wholeDiskJournal)
+        InstallerLog.shared.append("Removing macOS: the earlier attempt never started deleting.")
+      },
+      publishClaim: {
+        try publishWholeDiskClaim(journal, bootMode: installation.bootMode)
+      })
   }
 }

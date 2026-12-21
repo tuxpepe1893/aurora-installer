@@ -5,7 +5,8 @@
 Builds the smallest container apfs_ro reads: a container superblock, an
 object map with one leaf node, and one superblock per volume (name, role,
 volume group, encryption flag). Layout from Apple's public "Apple File
-System Reference"; no file-system trees, so only volume listings work.
+System Reference". A potential macOS container also has a minimal System
+tree for startup marker checks. The synthetic stub has no Recovery files.
 """
 import struct
 import uuid
@@ -39,11 +40,33 @@ def _seal(b):
     return bytes(b)
 
 
-def container(volumes, xid=1):
+def _system_tree(base, xid, marker):
+    """One virtual fs-tree root mapped by a physical object map."""
+    root_oid = 0x500
+    om = _obj(base, xid, OBJ_PHYSICAL | T_OMAP)
+    struct.pack_into("<Q", om, 48, base + 1)
+    node = _obj(base + 1, xid, OBJ_PHYSICAL | T_BTREE)
+    struct.pack_into("<HHIHH", node, 32, 1 | 2 | 4, 0, 1, 0, 4)
+    struct.pack_into("<HHQQ", node, 56, 0, 16, root_oid, xid)
+    struct.pack_into("<IIQ", node, BS - 40 - 16, 0, BS, base + 2)
+    root = _obj(root_oid, xid, OBJ_VIRTUAL | T_BTREE)
+    struct.pack_into("<HHIHH", root, 32, 1 | 2, 0, int(marker), 0, 8 if marker else 0)
+    if marker:
+        name = b"Finish Installation.app\0"
+        # One directory entry for the root inode (2), pointing at a directory.
+        struct.pack_into("<HHHH", root, 56, 0, 10 + len(name), 18, 18)
+        struct.pack_into("<QH", root, 64, (9 << 60) | 2, len(name))
+        root[74:74 + len(name)] = name
+        struct.pack_into("<QQH", root, BS - 40 - 18, 0x501, 0, 4)
+    return [_seal(b) for b in (om, node, root)]
+
+
+def container(volumes, xid=1, *, startup_marker=False):
     """volumes: [(name, role, group-uuid-or-None, encrypted)]. Returns the
     container's first blocks as bytes."""
     n = len(volumes)
     blocks = []
+    inspect_system = any(role == "Update" for _, role, _, _ in volumes)
     nx = _obj(1, xid, OBJ_PHYSICAL | T_NX)
     nx[32:36] = NX_MAGIC
     struct.pack_into("<I", nx, 36, BS)
@@ -69,6 +92,8 @@ def container(volumes, xid=1):
     for i, (name, role, group, encrypted) in enumerate(volumes):
         sb = _obj(0x400 + i, xid, OBJ_VIRTUAL | T_FS)
         sb[32:36] = APFS_MAGIC
+        if inspect_system and role == "System":
+            struct.pack_into("<QQ", sb, 128, 3 + n, 0x500)
         struct.pack_into("<Q", sb, 264, 0 if encrypted else 1)
         sb[240:256] = uuid.uuid4().bytes
         enc = name.encode()[:255]
@@ -77,6 +102,8 @@ def container(volumes, xid=1):
         if group:
             sb[1008:1024] = uuid.UUID(group).bytes
         blocks.append(_seal(sb))
+    if inspect_system:
+        blocks.extend(_system_tree(3 + n, xid, startup_marker))
     return b"".join(blocks)
 
 
