@@ -49,15 +49,7 @@ delete_loop() {
   loop=
   udevadm settle
 }
-sfdisk --quiet "$loop" <<'GPT'
-label: gpt
-start=256, size=4096, type=69646961-6700-11AA-AA11-00306543ECAC, name=isc
-start=285952, size=4096, type=7C3457EF-0000-11AA-AA11-00306543ECAC, name=stub
-start=290048, size=16384, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=esp
-start=306432, size=4096, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=boot
-start=310528, size=65536, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=root, attrs="RequiredPartition"
-start=376064, size=4096, type=52637672-7900-11AA-AA11-00306543ECAC, name=recovery
-GPT
+sfdisk --quiet "$loop" < "$repo/tests/whole_disk_guest.sfdisk"
 mkfs.vfat -F 16 "${loop}p3" >/dev/null
 make_root() {
   mkfs.btrfs -q "$1"

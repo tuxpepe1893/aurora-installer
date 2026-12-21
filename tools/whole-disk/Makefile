@@ -47,7 +47,10 @@ check:
 image-test:
 	./image-test.sh $(DIR) $(DIR)/logs $(or $(MODE),fresh)
 
+guest-test:
+	./guest-test.sh
+
 vm-test:
 	./vm-test.sh "$(DIR)"
 
-.PHONY: install check image-test vm-test
+.PHONY: install check image-test guest-test vm-test
