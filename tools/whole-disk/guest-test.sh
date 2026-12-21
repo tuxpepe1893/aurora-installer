@@ -10,6 +10,7 @@ if (( EUID == 0 )); then
 fi
 encrypted=0
 shrink=0
+cuts=0
 memory=2304
 if (( $# == 0 )); then
   restart=0
@@ -18,13 +19,16 @@ elif (( $# == 1 )) && [[ $1 == --restart ]]; then
 elif (( $# == 1 )) && [[ $1 == --restart-luks ]]; then
   restart=1
   encrypted=1
-elif (( $# == 1 )) && [[ $1 == --restart-shrink ]]; then
+elif (( $# == 1 )) && [[ $1 == --restart-shrink || $1 == --restart-shrink-cuts ]]; then
+  if [[ $1 == --restart-shrink-cuts ]]; then
+    cuts=1
+  fi
   restart=1
   encrypted=1
   shrink=1
   memory=1024
 else
-  echo "Usage: guest-test.sh [--restart|--restart-luks|--restart-shrink]" >&2
+  echo "Usage: guest-test.sh [--restart|--restart-luks|--restart-shrink|--restart-shrink-cuts]" >&2
   exit 1
 fi
 case $(uname -m) in
@@ -150,7 +154,7 @@ run_guest() {
     timeout 600 "$qemu" -machine "$machine" -cpu max -accel tcg -smp 2 -m "$memory" \
       -no-user-config -nodefaults -no-reboot -display none -nic none -serial stdio -monitor none \
       -kernel "$kernel" -initrd initramfs.cpio "${devices[@]}" \
-      -append "console=$console panic=1 quiet aurora_guest_test=1 aurora_guest_phase=$phase aurora_guest_luks=$encrypted aurora_guest_shrink=$shrink $fixture"
+      -append "console=$console panic=1 quiet aurora_guest_test=1 aurora_guest_phase=$phase aurora_guest_luks=$encrypted aurora_guest_shrink=$shrink aurora_guest_cuts=$cuts $fixture"
   ) | tee "$log"
   # QEMU can exit normally even if the guest panics.
   if grep -q 'Kernel panic' "$log"; then
@@ -189,7 +193,18 @@ devices=(
 )
 # -no-reboot makes QEMU exit on the guest's reset. Recreate the machine
 # from scratch on each boot, including its kernel, RAM and initial filesystem.
-if (( shrink )); then
+run_cut() {
+  local phase=$1 point=$2
+  run_guest "$phase" "interrupted at $point"
+  grep -Fq "aurora-whole-disk: test stop at $point" "$work/$phase.log" || {
+    echo "Missing migration stop at $point." >&2
+    exit 1
+  }
+}
+if (( cuts )); then
+  first=prepare
+  run_cut "$first" before-root-shrunk
+elif (( shrink )); then
   first=prepare
   run_guest "$first" "oversized root handed off and shrunk"
 else
@@ -200,8 +215,13 @@ baseline=$(sed -nE 's/^FIXTURE ([0-9a-f]{64})\r?$/\1/p' "$work/$first.log")
 [[ $baseline =~ ^[0-9a-f]{64}$ ]] || { echo "Missing original GPT digest." >&2; exit 1; }
 fixture="aurora_fixture=$baseline"
 if (( shrink )); then
-  run_guest copy "reopened shrunken LUKS2 root"
-  grep -q '^Moved the encrypted root to byte ' "$work/copy.log" || exit 1
+  if (( cuts )); then
+    run_cut copy copied-root
+    run_cut switch table-root
+  else
+    run_guest copy "reopened shrunken LUKS2 root"
+    grep -q '^Moved the encrypted root to byte ' "$work/copy.log" || exit 1
+  fi
   run_guest finish "frozen encrypted copy verified after restart"
   exit 0
 fi

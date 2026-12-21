@@ -235,8 +235,10 @@ def restart(phase, cmdline):
     disk = "/dev/vda"
     encrypted = "aurora_guest_luks=1" in cmdline
     shrink = "aurora_guest_shrink=1" in cmdline
+    cuts = "aurora_guest_cuts=1" in cmdline
+    assert not cuts or shrink
     if shrink:
-        assert encrypted and phase in ("prepare", "copy", "finish")
+        assert encrypted and (phase in ("prepare", "copy", "finish") or (cuts and phase == "switch"))
         assert len(Path("/proc/swaps").read_text().splitlines()) == 1
         assert wd.TEST_NO_RESTART not in os.environ and wd.TEST_STOP not in os.environ
     else:
@@ -270,7 +272,7 @@ def restart(phase, cmdline):
                 handoff = wd.read_record(str(Path(where) / wd.RECORD))
                 assert handoff["initramfsFallback"] == "root-too-large"
                 assert not handoff["one_shot_initramfs"] and not (Path(where) / wd.DONE).exists()
-            shrink_restart(disk, phase, reference)
+            shrink_restart(disk, phase, reference, cuts)
             return
         interrupt(disk, "table-esp")
         print("PASS guest: stopped after ESP switch")
@@ -281,7 +283,7 @@ def restart(phase, cmdline):
         with wd.esp_mounted(current[2]["node"], "/run/test") as where:
             baseline = (Path(where) / "fixture.json").read_bytes()
             assert "aurora_fixture=" + hashlib.sha256(baseline).hexdigest() in cmdline
-        shrink_restart(disk, phase, json.loads(baseline))
+        shrink_restart(disk, phase, json.loads(baseline), cuts)
         return
     with wd.esp_mounted(current[2]["node"], "/run/test") as where:
         baseline = (Path(where) / "fixture.json").read_bytes()
@@ -345,7 +347,32 @@ def restart(phase, cmdline):
         print("PASS guest: root resumed after second restart")
 
 
-def shrink_restart(disk, phase, reference):
+def interrupt_shrink(args, point):
+    """Kill only the guest migration process, then let guest init reboot."""
+    child = os.fork()
+    if child == 0:
+        os.environ[wd.TEST_STOP] = point
+        if point == "before-root-shrunk":
+            # The resize and size checks must succeed. Stop just before the
+            # completion record, leaving root-shrinking durable on the ESP.
+            write = wd.write_atomic
+
+            def stop_before_record(path, obj):
+                if Path(path) == Path(args.esp) / wd.DONE and obj.get("phase") == "root-shrunk":
+                    wd.test_stop("before-root-shrunk")
+                write(path, obj)
+
+            wd.write_atomic = stop_before_record
+            wd.cmd_claim(args)
+        else:
+            wd.cmd_move(args)
+        os._exit(1)
+    _, status = os.waitpid(child, 0)
+    assert os.waitstatus_to_exitcode(status) == -signal.SIGKILL
+    print(f"PASS guest: interrupted at {point}", flush=True)
+
+
+def shrink_restart(disk, phase, reference, cuts):
     """Start with a gap too small for the partition. Use the actual userland
     move, shrink, mandatory restart under freeze and final one-root claim."""
     original = reference["parts"]
@@ -376,7 +403,17 @@ def shrink_restart(disk, phase, reference):
             assert (Path(where) / wd.RECORD).exists()
             assert not (Path(where) / wd.LUKS_GROW).exists()
         if phase == "copy":
-            assert done["phase"] == "root-shrunk"
+            assert done["phase"] == ("root-shrinking" if cuts else "root-shrunk")
+        elif cuts:
+            # The GPT identifies the live copy even when both ciphertexts
+            # match and the mover died before recording its digest.
+            assert done["phase"] == "moving-root"
+            assert "rootCopied" not in done and "rootSha256" not in done
+            raw = wd.Direct(disk)
+            try:
+                assert raw.sha256(target, gap) == raw.sha256(original[4]["start"], gap)
+            finally:
+                raw.close()
         else:
             assert done["phase"] == "moved-root" and done["rootCopied"] == gap
             # Check the copied ciphertext before unlocking or writing to it.
@@ -400,12 +437,25 @@ def shrink_restart(disk, phase, reference):
     else:
         assert wd.btrfs_devs("/mnt")[0]["size"] == room == done["shrinkTo"]
         assert Path("/mnt/after-thaw").read_text() == "userland-copy\n"
+        if cuts:
+            marker = Path("/mnt/after-copy-cut")
+            if phase == "copy":
+                return interrupt_shrink(args, "copied-root")
+            if phase == "switch":
+                # Make the old live root differ from the uncommitted copy.
+                # The next move must copy it again before switching the GPT.
+                assert not marker.exists()
+                marker.write_text("recopy\n")
+                return interrupt_shrink(args, "table-root")
+            assert marker.read_text() == "recopy\n"
         if phase == "copy":
             print("PASS guest: reopened shrunken LUKS2 root", flush=True)
             wd.cmd_move(args)
             raise AssertionError("the frozen copy did not restart the guest")
     with wd.esp_mounted(esp["node"], args.run_dir, write=True) as where:
         args.esp = where
+        if cuts and phase == "prepare":
+            return interrupt_shrink(args, "before-root-shrunk")
         assert wd.cmd_claim(args) == 0
         done = wd.read_record(str(Path(where) / wd.DONE))
         if phase == "prepare":
