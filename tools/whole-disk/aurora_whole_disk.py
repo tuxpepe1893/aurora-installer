@@ -195,7 +195,8 @@ def _apfs_exists(vol, path):
     try:
         vol.resolve(path)
         return True
-    except (apfs_ro.ApfsError, OSError, KeyError):
+    # A failed lookup cannot prove this isn't another Aurora startup volume.
+    except apfs_ro.ApfsPathNotFound:
         return False
 
 
@@ -229,8 +230,10 @@ def container_info(node):
         src = type("_Fd", (), {"pread": staticmethod(lambda n, off: os.pread(fd, n, off))})
         c = apfs_ro.Container(src)
         out = []
-        for v in c.volumes():
-            stub = (v.role == apfs_ro.ROLE_SYSTEM
+        volumes = c.volumes()
+        has_update = any(v.role == ROLE_UPDATE for v in volumes)
+        for v in volumes:
+            stub = (has_update and v.role == apfs_ro.ROLE_SYSTEM
                     and any(_apfs_exists(v, marker) for marker in STUB_MARKERS))
             out.append({"name": v.name, "role": v.role, "group": v.group.upper(),
                         "encrypted": v.encrypted, "aurora_stub": stub})
@@ -295,7 +298,7 @@ def classify(gpt, chosen, inspect=None):
             continue
         try:
             vols = inspect(p["node"])
-        except (apfs_ro.ApfsError, OSError) as e:
+        except (apfs_ro.ApfsError, OSError, KeyError) as e:
             raise Refusal(f"{p['node']} couldn't be read as an APFS container ({e}); "
                           "its contents can't be reviewed.")
         p = dict(p, volumes=vols)
@@ -348,7 +351,7 @@ OWNER_PHASES = {
 
 def _missing_preboot_files(container, group, username, generated_uid):
     """Verify the four Preboot recovery metadata plists for this owner."""
-    if not group or not username or not generated_uid:
+    if not all(isinstance(s, str) and s for s in (group, username, generated_uid)):
         return list(REQUIRED_PREBOOT_FILES)
     try:
         preboot = container.volume(role=ROLE_PREBOOT)
@@ -391,16 +394,16 @@ def owner_state(node, group=None):
     try:
         c = apfs_ro.Container(node)
         vol = c.volume(role=apfs_ro.ROLE_SYSTEM)
-    except (apfs_ro.ApfsError, OSError) as e:
+        promoted = (
+            not _apfs_exists(vol, "/.IAPhysicalMedia")
+            and _apfs_exists(vol, "/System/Library/CoreServices/SystemVersion.plist")
+            and not _apfs_exists(vol, "/System/Library/CoreServices/SystemVersion-disabled.plist")
+        )
+    except (apfs_ro.ApfsError, OSError, KeyError) as e:
         return {"recovery": False, "account": None, "phase": None, "problem": f"unreadable ({e})"}
     receipt = _apfs_read(vol, "/Aurora/Recovery/State/installation.json")
     pointer = _apfs_read(vol, "/Aurora/Recovery/account-target.json")
     recovery = receipt is not None and _apfs_read(vol, "/aura") is not None
-    promoted = (
-        not _apfs_exists(vol, "/.IAPhysicalMedia")
-        and _apfs_exists(vol, "/System/Library/CoreServices/SystemVersion.plist")
-        and not _apfs_exists(vol, "/System/Library/CoreServices/SystemVersion-disabled.plist")
-    )
     rec = None
     if pointer:
         try:
@@ -411,7 +414,8 @@ def owner_state(node, group=None):
             pass
     preboot_missing = None
     if recovery and rec and rec.get("phase") == "finalized":
-        target_group = group or ((rec.get("target") or {}).get("groupUUID"))
+        target = rec.get("target")
+        target_group = group or (target.get("groupUUID") if isinstance(target, dict) else None)
         preboot_missing = _missing_preboot_files(
             c, target_group, rec.get("username"), rec.get("generatedUID"))
     return owner_problem(recovery, pointer, group, promoted=promoted,
@@ -425,6 +429,8 @@ def owner_problem(recovery, pointer, group=None, *, promoted=None, preboot_missi
         try:
             rec = json.loads(pointer)
             if not isinstance(rec, dict):
+                raise ValueError
+            if any(key in rec and not isinstance(rec[key], str) for key in ("username", "phase")):
                 raise ValueError
             state["account"], state["phase"] = rec.get("username"), rec.get("phase")
         except ValueError:
