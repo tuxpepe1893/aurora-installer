@@ -9,6 +9,8 @@ if (( EUID == 0 )); then
   exit 1
 fi
 encrypted=0
+shrink=0
+memory=2304
 if (( $# == 0 )); then
   restart=0
 elif (( $# == 1 )) && [[ $1 == --restart ]]; then
@@ -16,8 +18,13 @@ elif (( $# == 1 )) && [[ $1 == --restart ]]; then
 elif (( $# == 1 )) && [[ $1 == --restart-luks ]]; then
   restart=1
   encrypted=1
+elif (( $# == 1 )) && [[ $1 == --restart-shrink ]]; then
+  restart=1
+  encrypted=1
+  shrink=1
+  memory=1024
 else
-  echo "Usage: guest-test.sh [--restart|--restart-luks]" >&2
+  echo "Usage: guest-test.sh [--restart|--restart-luks|--restart-shrink]" >&2
   exit 1
 fi
 case $(uname -m) in
@@ -75,7 +82,7 @@ fi
 "$installer" -D "$root" -m btrfs vfat nls_cp437 nls_ascii nls_iso8859-1 nls_utf8
 cp "$modules"/modules.{order,builtin,builtin.modinfo} "$root/usr/lib/modules/$kver/"
 depmod -b "$root" "$kver"
-for f in tests/{test_installer_media,whole_disk_fixtures,whole_disk_guest}.py tests/whole_disk_guest.sfdisk \
+for f in tests/{test_installer_media,whole_disk_fixtures,whole_disk_guest}.py tests/whole_disk_guest{,_shrink}.sfdisk \
   tools/restore/{installer_media,apple_remote,aurora_restore}.py \
   tools/whole-disk/aurora_whole_disk.py asahi_firmware/apfs_ro.py; do
   cp "$repo/$f" "$root/src/$f"
@@ -140,10 +147,10 @@ run_guest() {
   fi
   (
     cd "$work"
-    timeout 600 "$qemu" -machine "$machine" -cpu max -accel tcg -smp 2 -m 2304 \
+    timeout 600 "$qemu" -machine "$machine" -cpu max -accel tcg -smp 2 -m "$memory" \
       -no-user-config -nodefaults -no-reboot -display none -nic none -serial stdio -monitor none \
       -kernel "$kernel" -initrd initramfs.cpio "${devices[@]}" \
-      -append "console=$console panic=1 quiet aurora_guest_test=1 aurora_guest_phase=$phase aurora_guest_luks=$encrypted $fixture"
+      -append "console=$console panic=1 quiet aurora_guest_test=1 aurora_guest_phase=$phase aurora_guest_luks=$encrypted aurora_guest_shrink=$shrink $fixture"
   ) | tee "$log"
   # QEMU can exit normally even if the guest panics.
   if grep -q 'Kernel panic' "$log"; then
@@ -169,11 +176,11 @@ fi
 
 # No device paths or existing images are accepted from callers. QEMU opens
 # the same regular file on each launch, with no host filesystem sharing.
-python3 -I - "$work/fixture.raw" <<'PYDISK'
+python3 -I - "$work/fixture.raw" "$shrink" <<'PYDISK'
 import sys
 with open(sys.argv[1], "xb") as f:
     f.write(b"aurora-guest-fixture")
-    f.truncate(1800 << 20)
+    f.truncate((4096 if sys.argv[2] == "1" else 1800) << 20)
 PYDISK
 devices=(
   -blockdev "driver=file,filename=fixture.raw,node-name=backing"
@@ -182,10 +189,22 @@ devices=(
 )
 # -no-reboot makes QEMU exit on the guest's reset. Recreate the machine
 # from scratch on each boot, including its kernel, RAM and initial filesystem.
-run_guest esp "stopped after ESP switch"
-baseline=$(sed -nE 's/^FIXTURE ([0-9a-f]{64})\r?$/\1/p' "$work/esp.log")
+if (( shrink )); then
+  first=prepare
+  run_guest "$first" "oversized root handed off and shrunk"
+else
+  first=esp
+  run_guest "$first" "stopped after ESP switch"
+fi
+baseline=$(sed -nE 's/^FIXTURE ([0-9a-f]{64})\r?$/\1/p' "$work/$first.log")
 [[ $baseline =~ ^[0-9a-f]{64}$ ]] || { echo "Missing original GPT digest." >&2; exit 1; }
 fixture="aurora_fixture=$baseline"
+if (( shrink )); then
+  run_guest copy "reopened shrunken LUKS2 root"
+  grep -q '^Moved the encrypted root to byte ' "$work/copy.log" || exit 1
+  run_guest finish "frozen encrypted copy verified after restart"
+  exit 0
+fi
 run_guest root "resumed ESP and stopped after root switch"
 if (( encrypted )); then
   run_guest defer "closed LUKS2 root has a pending grow request"

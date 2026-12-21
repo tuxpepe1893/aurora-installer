@@ -154,8 +154,9 @@ def encrypted_copy_space():
     print("PASS guest: encrypted copy space, shrink and reopen with unchanged GPT")
 
 
-def populate(disk, encrypted):
-    wd.run(["sfdisk", "--quiet", disk], input=Path("whole_disk_guest.sfdisk").read_text())
+def populate(disk, encrypted, shrink=False):
+    fixture = "whole_disk_guest_shrink.sfdisk" if shrink else "whole_disk_guest.sfdisk"
+    wd.run(["sfdisk", "--quiet", disk], input=Path(fixture).read_text())
     wd.run(["udevadm", "settle"])
     gpt = wd.read_gpt(disk)
     assert gpt["sector"] == 4096
@@ -233,17 +234,24 @@ def restart(phase, cmdline):
     """Only the synthetic virtio disk persists across guest resets."""
     disk = "/dev/vda"
     encrypted = "aurora_guest_luks=1" in cmdline
-    assert phase in ("esp", "root", "finish") or (encrypted and phase in ("defer", "grow"))
+    shrink = "aurora_guest_shrink=1" in cmdline
+    if shrink:
+        assert encrypted and phase in ("prepare", "copy", "finish")
+        assert len(Path("/proc/swaps").read_text().splitlines()) == 1
+        assert wd.TEST_NO_RESTART not in os.environ and wd.TEST_STOP not in os.environ
+    else:
+        assert phase in ("esp", "root", "finish") or (encrypted and phase in ("defer", "grow"))
     assert not Path(CRYPT).exists()
     assert Path("/sys/block/vda/serial").read_text().strip() == "aurora-fixture"
-    assert wd.run(["blockdev", "--getsize64", disk]).strip() == str(1800 << 20)
+    image_size = (4096 if shrink else 1800) << 20
+    assert wd.run(["blockdev", "--getsize64", disk]).strip() == str(image_size)
     for option in ("--getss", "--getpbsz"):
         assert wd.run(["blockdev", option, disk]).strip() == "4096"
-    if phase == "esp":
+    if phase in ("esp", "prepare"):
         # Require a new marked image before partitioning, never a pre-existing GPT.
         with open(disk, "rb") as source:
             assert source.read(8192) == b"aurora-guest-fixture".ljust(8192, b"\0")
-        original, record = populate(disk, encrypted)
+        original, record = populate(disk, encrypted, shrink)
         with open(disk + "2", "rb") as source:
             stub = hashlib.sha256(source.read(original[1]["size"])).hexdigest()
         reference = {"parts": original, "stub": stub}
@@ -256,11 +264,25 @@ def restart(phase, cmdline):
             wd.write_atomic(str(Path(where) / wd.RECORD), dict(
                 record, boot_mode="single_boot", one_shot_initramfs=True))
         print("FIXTURE", hashlib.sha256(baseline).hexdigest())
+        if shrink:
+            assert migration(disk) == 0 and parts(disk) == original
+            with wd.esp_mounted(disk + "3", "/run/test") as where:
+                handoff = wd.read_record(str(Path(where) / wd.RECORD))
+                assert handoff["initramfsFallback"] == "root-too-large"
+                assert not handoff["one_shot_initramfs"] and not (Path(where) / wd.DONE).exists()
+            shrink_restart(disk, phase, reference)
+            return
         interrupt(disk, "table-esp")
         print("PASS guest: stopped after ESP switch")
         return
 
     current = wd.read_gpt(disk)["parts"]
+    if shrink:
+        with wd.esp_mounted(current[2]["node"], "/run/test") as where:
+            baseline = (Path(where) / "fixture.json").read_bytes()
+            assert "aurora_fixture=" + hashlib.sha256(baseline).hexdigest() in cmdline
+        shrink_restart(disk, phase, json.loads(baseline))
+        return
     with wd.esp_mounted(current[2]["node"], "/run/test") as where:
         baseline = (Path(where) / "fixture.json").read_bytes()
         assert "aurora_fixture=" + hashlib.sha256(baseline).hexdigest() in cmdline
@@ -321,6 +343,86 @@ def restart(phase, cmdline):
     else:
         check_result(disk, original, final, encrypted=False)
         print("PASS guest: root resumed after second restart")
+
+
+def shrink_restart(disk, phase, reference):
+    """Start with a gap too small for the partition. Use the actual userland
+    move, shrink, mandatory restart under freeze and final one-root claim."""
+    original = reference["parts"]
+    expected = [dict(p) for p in original]
+    for part, start in zip(expected[1:4], (17, 33, 97)):
+        part["start"] = start << 20
+    target = 113 << 20
+    gap = original[4]["start"] - target
+    assert gap == 1280 << 20 and original[4]["size"] == 2 << 30
+    if phase == "finish":
+        expected[4].update(start=target, size=original[4]["size"] + gap)
+    assert parts(disk) == (original if phase == "prepare" else expected)
+    isc, stub, esp, boot, root, recovery = wd.read_gpt(disk)["parts"]
+    for part in (isc, stub, esp, boot, root, recovery):
+        wd.require_geometry(disk, part)
+    for part in (isc, boot, recovery):
+        with open(part["node"], "rb") as f:
+            assert f.readline() == (part["name"] + "\n").encode()
+    with open(stub["node"], "rb") as f:
+        assert hashlib.sha256(f.read(stub["size"])).hexdigest() == reference["stub"]
+    assert wd.run(["cryptsetup", "luksUUID", root["node"]]).strip() == reference["luks"]
+    set_chosen(esp["uuid"])
+    args = SimpleNamespace(chosen="/run/chosen", disk=disk, root="/mnt", run_dir="/run/test",
+                           dry_run=False, reboot_on_stale=True, grow_luks=False, yes=True)
+    if phase != "prepare":
+        with wd.esp_mounted(esp["node"], args.run_dir) as where:
+            done = wd.read_record(str(Path(where) / wd.DONE))
+            assert (Path(where) / wd.RECORD).exists()
+            assert not (Path(where) / wd.LUKS_GROW).exists()
+        if phase == "copy":
+            assert done["phase"] == "root-shrunk"
+        else:
+            assert done["phase"] == "moved-root" and done["rootCopied"] == gap
+            # Check the copied ciphertext before unlocking or writing to it.
+            raw = wd.Direct(disk)
+            try:
+                assert raw.sha256(target, gap) == done["rootSha256"]
+            finally:
+                raw.close()
+    fixture_key()
+    dev = unlock(root["node"])
+    wd.run(["mount", "-t", "btrfs", dev, "/mnt"])
+    crypt = wd.root_crypt("/mnt")
+    room = wd.crypt_fs_room(crypt, gap)
+    sentinel = Path("/mnt/sentinel")
+    assert sentinel.read_text() == "aurora-root-sentinel\n"
+    if phase == "prepare":
+        assert wd.btrfs_devs("/mnt")[0]["size"] > room
+        assert wd.cmd_move(args) == 0 and parts(disk) == expected
+        # The too-large copy must have thawed the original filesystem.
+        Path("/mnt/after-thaw").write_text("userland-copy\n")
+    else:
+        assert wd.btrfs_devs("/mnt")[0]["size"] == room == done["shrinkTo"]
+        assert Path("/mnt/after-thaw").read_text() == "userland-copy\n"
+        if phase == "copy":
+            print("PASS guest: reopened shrunken LUKS2 root", flush=True)
+            wd.cmd_move(args)
+            raise AssertionError("the frozen copy did not restart the guest")
+    with wd.esp_mounted(esp["node"], args.run_dir, write=True) as where:
+        args.esp = where
+        assert wd.cmd_claim(args) == 0
+        done = wd.read_record(str(Path(where) / wd.DONE))
+        if phase == "prepare":
+            assert done["phase"] == "root-shrunk" and done["shrinkTo"] == room
+        else:
+            assert done["phase"] == "claimed" and done["layout"] == "one-root"
+            assert done["claimedPartitionUUID"] == root["uuid"] and done["claimedSize"] == gap
+            assert not (Path(where) / wd.RECORD).exists()
+            assert wd.cmd_claim(args) == 0 and parts(disk) == expected
+    assert sentinel.read_text() == "aurora-root-sentinel\n"
+    wd.run(["umount", "/mnt"])
+    assert btrfs_size(dev) == (room if phase == "prepare" else root["size"] - crypt["offset"])
+    wd.run(["cryptsetup", "close", MAPPER])
+    if phase == "prepare":
+        print("PASS guest: oversized root handed off and shrunk")
+    else:
+        print("PASS guest: frozen encrypted copy verified after restart, grew one root")
 
 
 def check_result(disk, original, final, encrypted, grown=False):
