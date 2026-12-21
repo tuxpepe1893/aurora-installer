@@ -2,6 +2,8 @@
 
 **Remove macOS remains disabled under [issue #423](https://github.com/aurora-silicon/aurora-installer/issues/423).** Keep macOS installed. The commands and behavior below describe the gated implementation. Simulated Linux migration cannot establish that a Mac will retain an authorized owner or access to paired and fallback Recovery.
 
+When macOS is present and the owner check passes, the Linux `plan` command requires a Btrfs root on the same disk. For a non-Btrfs root it prints “Keep macOS”, returns status 3 and omits the Recovery removal instructions. This check changes nothing on disk.
+
 For encrypted Btrfs, the gated Linux `plan` checks space before printing any Recovery instructions. It computes aligned destinations in memory and compares the complete root partition with the gap. If a full copy would overlap the original root, the userland move subtracts the encrypted data offset and rounds the remaining space down to a whole MiB. The allocated chunks plus the existing 1 GiB reserve must fit within that limit. The planner reports how many allocated bytes exceed the limit. Use Btrfs device allocation for this comparison. Deleting files can leave chunks allocated.
 
 When the current filesystem needs to shrink, the planner also queries `btrfs inspect-internal min-dev-size` for the mounted device. A timeout, an unreadable result or a minimum above the target stops the plan. The mover checks the shrink bound before starting and the claim service checks it before a resize. The code rechecks allocation before resizing and again under freeze before copying. Passing these checks cannot guarantee a successful resize, authorize deletion or establish Recovery access.
