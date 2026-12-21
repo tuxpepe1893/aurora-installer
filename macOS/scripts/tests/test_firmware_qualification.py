@@ -97,7 +97,6 @@ class FirmwareQualificationTests(unittest.TestCase):
             'j314c': '0x08',
             'j314s': '0x08',
             'j316c': '0x0a',
-            'j316s': '0x0a',
             'j375c': '0x04',
             'j375d': '0x0c',
             'j414c': '0x04',
@@ -145,7 +144,7 @@ class FirmwareQualificationTests(unittest.TestCase):
         record = self.record['pins']['26B123']
         self.assertEqual(
             set(record['boards']),
-            {'j274', 'j313', 'j413', 'j473', 'j514s', 'j615', 'j616s', 'j700', 'j713', 'j813'},
+            {'j274', 'j313', 'j316s', 'j413', 'j473', 'j514s', 'j615', 'j616s', 'j700', 'j713', 'j813'},
         )
         self.assertEqual({board: proof['manifest_identity']['board_id']
                           for board, proof in record['experimental_boards'].items()}, expected)

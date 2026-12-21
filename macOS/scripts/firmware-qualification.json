@@ -37,6 +37,16 @@
           ],
           "evidence": "https://github.com/aurora-silicon/linux/commit/9177b2d474f8796f237c7429a0770ff55ca6e1cd"
         },
+        "j316s": {
+          "kernel": "7.3.0-78 (9e644d8c8d06)",
+          "distributions": [
+            "arch",
+            "debian",
+            "fedora",
+            "nixos"
+          ],
+          "evidence": "https://github.com/aurora-silicon/aurora-distributions/blob/3d7159786ddfd8c7726b09b856e16ad9d06cdf3e/qa/beta/beta1-refresh1.json"
+        },
         "j413": {
           "kernel": "7.3.0 (9177b2d474f8)",
           "distributions": [
@@ -141,16 +151,6 @@
           "manifest_identity": {
             "device_class": "j316cap",
             "chip_id": "0x6001",
-            "board_id": "0x0a"
-          },
-          "qualification": "not_hardware_qualified"
-        },
-        "j316s": {
-          "device_tree": "arch/arm64/boot/dts/apple/t6000-j316s.dts",
-          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t6000-j316s.dts",
-          "manifest_identity": {
-            "device_class": "j316sap",
-            "chip_id": "0x6000",
             "board_id": "0x0a"
           },
           "qualification": "not_hardware_qualified"

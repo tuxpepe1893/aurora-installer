@@ -15,7 +15,6 @@
       "apple,j314c",
       "apple,j314s",
       "apple,j316c",
-      "apple,j316s",
       "apple,j375c",
       "apple,j375d",
       "apple,j414c",
@@ -63,7 +62,6 @@
       "apple,j873g",
       "apple,j873s",
       "apple,k114c",
-      "apple,k114s",
       "apple,k116c",
       "apple,k116s",
     ]

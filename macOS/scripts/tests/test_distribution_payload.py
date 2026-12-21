@@ -614,7 +614,8 @@ class DistributionPayloadTests(unittest.TestCase):
         t6050 = {'apple,' + board for board in payload.T6050_STAGE2_REQUIRED}
         firmware = json.loads((SCRIPT.parent / 'firmware-qualification.json').read_text())
         experimental = firmware['pins']['26B123']['experimental_boards']
-        self.assertEqual(set(caution), t6050 | {'apple,' + b for b in experimental}
+        # K114s is a lab Mac: Fedora, NixOS, Arch, Debian and Omarchy have started on it.
+        self.assertEqual(set(caution), (t6050 - {'apple,k114s'}) | {'apple,' + b for b in experimental}
                          | {'apple,j804', 'apple,j833ct', 'apple,j813'})
         for board, versions in qualified.items():
             self.assertIn('27.2', versions, board)
