@@ -140,6 +140,8 @@ struct MacOSRemovalNeedsOwner: Error, LocalizedError, Equatable {
   /// True when no recovery account was started: Create Recovery Account… fixes it.
   /// False when one waits for Startup Disk authorization.
   let canCreate: Bool
+  /// True when the existing account form can resume this record.
+  let canResume: Bool
   let message: String
   var errorDescription: String? { message }
 }
@@ -196,29 +198,46 @@ enum MacOSRemoval {
     typed.trimmingCharacters(in: .whitespaces) == phrase
   }
 
+  /// Shell-quote one path for a command the owner can copy into Terminal.
+  static func shellQuoted(_ value: String) -> String {
+    "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+  }
+
+  /// The explicit finalization command for this installation's `aura` script.
+  static func finishAccountCommand(volumeName: String) -> String {
+    shellQuoted("/Volumes/" + volumeName + "/aura") + " finish-recovery-account"
+  }
+
   /// The owner step before removal, from the recovery account's recorded
   /// phase (nil: never started). Only a finalized account, which Recovery has
   /// also read back as an APFS volume owner, may stand alone after macOS.
-  static func ownerGate(phase: String?) -> MacOSRemovalNeedsOwner? {
+  static func ownerGate(phase: String?, volumeName: String = "Aurora") -> MacOSRemovalNeedsOwner? {
+    let finish = finishAccountCommand(volumeName: volumeName)
     switch phase {
     case "finalized": return nil
     case nil:
       return MacOSRemovalNeedsOwner(
-        canCreate: true,
+        canCreate: true, canResume: false,
         message:
-          "This installation has no recovery account of its own yet. Create it first (Aurora Installer → Utilities → Create Recovery Account…), authorize it in Startup Disk, and come back. macOS was not removed, because without that account nobody could change this Mac’s startup security afterwards."
+          "This installation has no recovery account of its own yet. Create it first (Aurora Installer → Utilities → Create Recovery Account…), authorize it in Startup Disk, and finish it after that restart with `\(finish)`. macOS was not removed, because without that account nobody could change this Mac’s startup security afterwards."
       )
     case "allocating", "creating":
       return MacOSRemovalNeedsOwner(
-        canCreate: false,
+        canCreate: false, canResume: true,
         message:
-          "This installation’s recovery account wasn’t finished. Quit and open Aurora Installer again in this Recovery to finish it, authorize it in Startup Disk, then come back. macOS was not removed."
+          "This installation’s recovery account wasn’t finished. Finish it in Aurora Installer (or with `\(finish)` in this Recovery’s Terminal), authorize it in Startup Disk, then run `\(finish)` once more after that restart. macOS was not removed."
+      )
+    case "prepared", "awaiting-ownership":
+      return MacOSRemovalNeedsOwner(
+        canCreate: false, canResume: true,
+        message:
+          "This installation’s recovery account still needs the finalization pass that follows Startup Disk authorization. If you have not authorized it yet, restart, choose this installation in Startup Disk and authorize the account there. Startup Disk restarts the Mac immediately: open this installation’s Recovery again and finish the account in Aurora Installer (or with `\(finish)` in Terminal) before trying removal again. macOS was not removed."
       )
     default:
       return MacOSRemovalNeedsOwner(
-        canCreate: false,
+        canCreate: false, canResume: false,
         message:
-          "This installation’s recovery account isn’t authorized yet. Restart, choose this installation in Startup Disk and authorize the account there, then open Recovery again. macOS was not removed."
+          "This installation’s recovery account is in an unknown state. Save Window → Installer Log and ask for help before changing anything. macOS was not removed."
       )
     }
   }
@@ -466,22 +485,24 @@ enum MacOSRemoval {
   }
 
   /// Activation Lock / Find My status from both NVRAM and `system_profiler
-  /// SPHardwareDataType -xml` when available. Fails closed whenever NVRAM shows
-  /// a Find My token or hardware data reports an Activation Lock status other
-  /// than explicitly disabled (`activation_lock_disabled`).
+  /// SPHardwareDataType -xml`. Fails closed whenever NVRAM shows a Find My
+  /// token or the hardware data does not explicitly report
+  /// `activation_lock_disabled`: a missing or unreadable status is not evidence
+  /// that Activation Lock is off.
   static func activationLockBlocked(
     nvram: [String: Any], hardwareProfile: [[String: Any]]?
   ) -> Bool {
     if findMyOn(nvram: nvram) { return true }
-    guard let hardwareProfile else { return false }
+    guard let hardwareProfile else { return true }
+    var explicitlyDisabled = false
     for section in hardwareProfile {
       for item in section["_items"] as? [[String: Any]] ?? [] {
-        if let raw = item["activation_lock_status"] as? String {
-          if raw.lowercased() != "activation_lock_disabled" { return true }
-        }
+        guard let raw = item["activation_lock_status"] as? String else { return true }
+        if raw.lowercased() != "activation_lock_disabled" { return true }
+        explicitlyDisabled = true
       }
     }
-    return false
+    return !explicitlyDisabled
   }
 
   /// The journal written just before `diskutil apfs deleteContainer`.

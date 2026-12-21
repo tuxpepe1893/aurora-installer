@@ -99,8 +99,8 @@ extension RecoveryActions {
 
   /// Find My / Activation Lock keeps Activation Lock on this Mac after macOS
   /// is gone, and then only the Apple Account's password can restore it. Turn
-  /// it off first. Fails closed when NVRAM cannot be read, or when either
-  /// NVRAM or `system_profiler` reports Activation Lock enabled.
+  /// it off first. Fails closed when NVRAM cannot be read, when Activation
+  /// Lock status cannot be read, or when either source reports it enabled.
   static func findMyEnabled() throws -> Bool {
     let unknown = RecoveryFailure(
       message:
@@ -110,15 +110,17 @@ extension RecoveryActions {
       let values = try? PropertyListSerialization.propertyList(from: data, format: nil)
         as? [String: Any], !values.isEmpty
     else { throw unknown }
-    var hardwareProfile: [[String: Any]]?
-    if FileManager.default.isExecutableFile(atPath: "/usr/sbin/system_profiler"),
+    guard FileManager.default.isExecutableFile(atPath: "/usr/sbin/system_profiler"),
       let result = try? AccountNativeCommand.run(
         "/usr/sbin/system_profiler", ["SPHardwareDataType", "-xml"], timeout: 30),
       result.status == 0,
-      let parsed = try? PropertyListSerialization.propertyList(
+      let hardwareProfile = try? PropertyListSerialization.propertyList(
         from: result.output, format: nil) as? [[String: Any]]
-    {
-      hardwareProfile = parsed
+    else {
+      throw RecoveryFailure(
+        message:
+          "This Mac’s Activation Lock status couldn’t be read. Confirm Find My Mac is off in macOS or at icloud.com/find, then try again in this Recovery. macOS was not removed."
+      )
     }
     return MacOSRemoval.activationLockBlocked(nvram: values, hardwareProfile: hardwareProfile)
   }
@@ -217,7 +219,9 @@ extension RecoveryActions {
           "This installation’s recovery account isn’t a working owner yet: \(error.localizedDescription) macOS was not removed."
       )
     }
-    if let gate = MacOSRemoval.ownerGate(phase: record?.phase) { throw gate }
+    if let gate = MacOSRemoval.ownerGate(phase: record?.phase, volumeName: volumeName) {
+      throw gate
+    }
     guard let record else {
       throw RecoveryFailure(
         message: "This installation has no recovery account. macOS was not removed.")
@@ -243,15 +247,6 @@ extension RecoveryActions {
   private static func readLineTrimmed() -> String {
     (readLine(strippingNewline: true) ?? "").trimmingCharacters(in: .whitespaces)
   }
-  private static func readSecret(_ prompt: String) -> Data {
-    let size = 1024
-    var buffer = [CChar](repeating: 0, count: size)
-    defer { buffer.withUnsafeMutableBytes { aurora_account_wipe($0.baseAddress, $0.count) } }
-    guard readpassphrase(prompt, &buffer, size, RPP_ECHO_OFF) != nil else { return Data() }
-    let length = buffer.firstIndex(of: 0) ?? 0
-    return Data(buffer[..<length].map { UInt8(bitPattern: $0) })
-  }
-
   /// What the owner reviews before removal: one reading of the disk, planned,
   /// and the owner who stays. Nothing is written to get it.
   struct MacOSRemovalReview {

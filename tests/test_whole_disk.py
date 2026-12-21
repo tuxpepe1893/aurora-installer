@@ -281,7 +281,10 @@ class WholeDiskImage(unittest.TestCase):
                             ("prepared", "Startup Disk"), ("awaiting-ownership", "Startup Disk"),
                             ("odd", "unknown state")]:
             with self.subTest(phase=phase):
-                self.assertIn(text, wd.owner_problem(True, pointer(phase), group)["problem"])
+                problem = wd.owner_problem(True, pointer(phase), group)["problem"]
+                self.assertIn(text, problem)
+                if phase in ("allocating", "creating", "prepared", "awaiting-ownership"):
+                    self.assertIn("finish-recovery-account", problem)
         other = pointer("finalized", "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA")
         self.assertIn("another installation", wd.owner_problem(True, other, group)["problem"])
         self.assertIn("unreadable", wd.owner_problem(True, b"{oops", group)["problem"])

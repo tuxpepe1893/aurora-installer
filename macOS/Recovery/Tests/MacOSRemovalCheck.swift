@@ -353,7 +353,13 @@ import Foundation
         nvram: ["boot-args": ""],
         hardwareProfile: [["_items": [["activation_lock_status": "activation_lock_disabled"]]]]))
     precondition(
-      !MacOSRemoval.activationLockBlocked(nvram: ["boot-args": ""], hardwareProfile: nil))
+      MacOSRemoval.activationLockBlocked(nvram: ["boot-args": ""], hardwareProfile: nil))
+    precondition(
+      MacOSRemoval.activationLockBlocked(
+        nvram: ["boot-args": ""], hardwareProfile: [["_items": [["hw_model": "Mac17,3"]]]]))
+    precondition(
+      MacOSRemoval.activationLockBlocked(
+        nvram: ["boot-args": ""], hardwareProfile: [["_items": []]]))
     precondition(
       MacOSRemoval.activationLockBlocked(
         nvram: ["fmm-mobileme-token-FMM": Data([1])],
@@ -597,19 +603,34 @@ import Foundation
       precondition(!MacOSRemoval.confirms(wrong), wrong)
     }
     // Owner step: only a finalized account lets removal go ahead; none at all
-    // offers account creation, a started one waits for Startup Disk.
-    precondition(MacOSRemoval.ownerGate(phase: "finalized") == nil)
-    precondition(MacOSRemoval.ownerGate(phase: nil)?.canCreate == true)
-    for phase in ["creating", "allocating"] {
-      let gate = MacOSRemoval.ownerGate(phase: phase)
-      precondition(gate?.canCreate == false && gate?.message.contains("wasn’t finished") == true)
-    }
-    for phase in ["prepared", "awaiting-ownership", "unknown"] {
-      let gate = MacOSRemoval.ownerGate(phase: phase)
-      precondition(gate?.canCreate == false && gate?.message.contains("Startup Disk") == true)
-    }
+    // offers account creation, and a started one offers its resumption form.
     precondition(
-      MacOSRemoval.ownerGate(phase: nil)?.message.contains("macOS was not removed") == true)
+      MacOSRemoval.finishAccountCommand(volumeName: "Aurora Test")
+        == "'/Volumes/Aurora Test/aura' finish-recovery-account")
+    precondition(
+      MacOSRemoval.finishAccountCommand(volumeName: " owner's ")
+        == "'/Volumes/ owner'\\''s /aura' finish-recovery-account")
+    precondition(MacOSRemoval.ownerGate(phase: "finalized", volumeName: "Aurora") == nil)
+    precondition(MacOSRemoval.ownerGate(phase: nil, volumeName: "Aurora")?.canCreate == true)
+    for phase in ["creating", "allocating"] {
+      let gate = MacOSRemoval.ownerGate(phase: phase, volumeName: "Aurora")
+      precondition(gate?.canCreate == false && gate?.canResume == true)
+      precondition(gate?.message.contains("wasn’t finished") == true)
+      precondition(gate?.message.contains("finish-recovery-account") == true)
+    }
+    for phase in ["prepared", "awaiting-ownership"] {
+      let gate = MacOSRemoval.ownerGate(phase: phase, volumeName: "Aurora")
+      precondition(gate?.canCreate == false && gate?.canResume == true)
+      precondition(gate?.message.contains("Startup Disk") == true)
+      precondition(
+        gate?.message.contains("'/Volumes/Aurora/aura' finish-recovery-account") == true)
+    }
+    let unknownGate = MacOSRemoval.ownerGate(phase: "unknown", volumeName: "Aurora")
+    precondition(unknownGate?.canCreate == false && unknownGate?.canResume == false)
+    precondition(unknownGate?.message.contains("unknown state") == true)
+    precondition(
+      MacOSRemoval.ownerGate(phase: nil, volumeName: "Aurora")?.message.contains(
+        "macOS was not removed") == true)
     precondition(MacOSRemoval.consequences(owner: "user").contains("need user's password"))
     print(
       "PASS macOS removal: plan keeps iSC/stub/ESP/Linux/System Recovery; freed extent; dry-run text; claim record; unchanged/changed review; post-delete verification; phrase; owner step; recovery readiness (promoted, Preboot plists, VolumeOwner, FileVault recovery key); Aurora stub with Update volume kept; extra volume, dual macOS, duplicate role refusals; Find My + Activation Lock; resume (not started, finish, complete, identity/incomplete/mismatch/half refusals); no-macOS, two-macOS, slot kept, unlisted container, overlap, bad first/last, foreign identity, missing field refusals"

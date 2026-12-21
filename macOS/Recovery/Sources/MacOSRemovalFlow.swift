@@ -41,11 +41,12 @@ final class MacOSRemovalFlow {
       alert.alertStyle = .warning
       alert.messageText = "This installation needs its own owner first"
       alert.informativeText = gate.message
-      guard gate.canCreate, canOpenAccountSetup() else {
+      guard gate.canCreate || gate.canResume, canOpenAccountSetup() else {
         alert.runModal()
         return
       }
-      alert.addButton(withTitle: "Create Recovery Account…")
+      alert.addButton(
+        withTitle: gate.canCreate ? "Create Recovery Account…" : "Finish Recovery Account…")
       alert.addButton(withTitle: "Cancel")
       if alert.runModal() == .alertFirstButtonReturn { openAccountSetup() }
     case .failure(let error):

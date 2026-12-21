@@ -177,7 +177,8 @@ public enum RecoveryAccountInstaller {
   }
 
   public static func validatePassword(_ password: Data) throws {
-    guard !password.isEmpty, password.count <= 4096, String(data: password, encoding: .utf8) != nil,
+    guard !password.isEmpty, password.count <= RecoveryAccountFinish.maximumPasswordBytes,
+      String(data: password, encoding: .utf8) != nil,
       !password.contains(0), !password.contains(10), !password.contains(13)
     else { throw AccountSetupFailure("Use a nonempty password without line breaks.") }
   }
@@ -949,7 +950,7 @@ public enum RecoveryAccountInstaller {
       })
     else {
       throw AccountSetupFailure(
-        "Authorize \(record.username) in Startup Disk first. Select \(record.target.volumeName), click Restart, and choose Authorize Users."
+        "Authorize \(record.username) in Startup Disk first. Select \(record.target.volumeName), click Restart, and choose Authorize Users. Startup Disk restarts the Mac immediately; afterwards open this installation’s Recovery again and finish the account (or run this installation’s `aura` script with `finish-recovery-account` in Terminal)."
       )
     }
   }

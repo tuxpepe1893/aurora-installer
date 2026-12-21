@@ -349,15 +349,28 @@ def classify(gpt, chosen, inspect=None):
     return {"own": own, "macos": macos[0] if macos else None, "others": others}
 
 
+FINISH_ACCOUNT = "'/Volumes/<startup-volume>/aura' finish-recovery-account"
+
 OWNER_PHASES = {
-    "allocating": f"this installation's recovery account wasn't finished. Open {PRODUCT} Installer "
-                  "in its Recovery again to finish it, then authorize it in Startup Disk",
-    "creating": f"this installation's recovery account wasn't finished. Open {PRODUCT} Installer "
-                "in its Recovery again to finish it, then authorize it in Startup Disk",
-    "prepared": "this installation's recovery account isn't authorized yet. Choose this "
-                "installation in Startup Disk and authorize the account there",
-    "awaiting-ownership": "this installation's recovery account isn't authorized yet. Choose "
-                          "this installation in Startup Disk and authorize the account there",
+    "allocating": f"this installation's recovery account wasn't finished. Open {PRODUCT} "
+                  "Installer in its Recovery and finish it (or run "
+                  f"{FINISH_ACCOUNT} in Terminal), authorize it in Startup Disk, then run "
+                  "that finish command once more after that restart",
+    "creating": f"this installation's recovery account wasn't finished. Open {PRODUCT} "
+                "Installer in its Recovery and finish it (or run "
+                f"{FINISH_ACCOUNT} in Terminal), authorize it in Startup Disk, then run "
+                "that finish command once more after that restart",
+    "prepared": "this installation's recovery account still needs the finalization pass after "
+                "Startup Disk authorization. If it is not authorized yet, choose this "
+                "installation in Startup Disk and authorize the account there. Startup Disk "
+                "restarts the Mac immediately; open this installation's Recovery again and run "
+                f"{FINISH_ACCOUNT} before removing macOS",
+    "awaiting-ownership": "this installation's recovery account still needs the finalization "
+                          "pass after Startup Disk authorization. If it is not authorized yet, "
+                          "choose this installation in Startup Disk and authorize the account "
+                          "there. Startup Disk restarts the Mac immediately; open this "
+                          "installation's Recovery again and run "
+                          f"{FINISH_ACCOUNT} before removing macOS",
 }
 
 
@@ -455,8 +468,8 @@ def owner_problem(recovery, pointer, group=None, *, promoted=None, preboot_missi
     elif not state["account"]:
         state["problem"] = ("this installation has no recovery account of its own yet. Create it "
                             f"in its Recovery ({PRODUCT} Installer → Utilities → Create Recovery "
-                            "Account…) "
-                            "and authorize it in Startup Disk")
+                            "Account…), authorize it in Startup Disk, then finish it after "
+                            f"that restart with {FINISH_ACCOUNT}")
     elif group and not _same_group(rec, group):
         state["problem"] = "the recovery account record names another installation"
     elif state["phase"] != "finalized":

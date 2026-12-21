@@ -100,11 +100,17 @@ final class InstallerModel {
     stage = accountNeedsAuthorization ? .account : .complete
   }
 
-  /// Opens the optional recovery account setup from the completion screen.
+  /// Account setup can be opened from the completion screen: either nothing
+  /// exists yet, or a started account still needs its finalization pass.
+  var canOpenRecoveryAccountSetup: Bool {
+    (accountOptional || accountNeedsAuthorization) && stage == .complete
+      && !restartingWithoutAccount && !restartingCompletedSetup && !creatingAccount
+      && !checkingAccount
+  }
+
+  /// Opens recovery account setup from the completion screen.
   func showRecoveryAccountSetup() {
-    guard accountOptional, stage == .complete, !restartingWithoutAccount,
-      !restartingCompletedSetup
-    else { return }
+    guard canOpenRecoveryAccountSetup else { return }
     stage = .account
   }
 
@@ -160,7 +166,8 @@ final class InstallerModel {
         InstallerLog.shared.append(
           record.phase == "finalized"
             ? "Recovery account ownership and metadata verified."
-            : "Recovery account prepared. Startup Disk authorization is still required.")
+            : "Recovery account prepared. Startup Disk authorization and the post-restart finalization pass are still required."
+        )
         DispatchQueue.main.async {
           self.creatingAccount = false
           self.accountAlreadyStarted = true
@@ -717,7 +724,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let flow = MacOSRemovalFlow()
     flow.canOpenAccountSetup = { [weak self] in
       guard let model = self?.model else { return false }
-      return model.accountOptional && model.stage == .complete && !model.checkingAccount
+      return model.canOpenRecoveryAccountSetup
     }
     flow.openAccountSetup = { [weak self] in self?.model.showRecoveryAccountSetup() }
     return flow
@@ -923,7 +930,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         && !model.restartingWithoutAccount && !model.preparingTools && !model.checkingAccount
     }
     guard item.action == #selector(createRecoveryAccount(_:)) else { return true }
-    return model.accountOptional && model.stage == .complete
+    item.title =
+      model.accountNeedsAuthorization ? "Finish Recovery Account…" : "Create Recovery Account…"
+    return model.canOpenRecoveryAccountSetup
   }
 
   @objc private func openTerminal(_ sender: Any?) {
@@ -956,7 +965,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     alert.informativeText =
       RecoveryActions.inRecovery
       ? "Install or restore Aurora startup software. The aura command is available in Recovery Terminal after opening this app."
-      : "This preview demonstrates the Recovery installation flow. Enter any text in the preview password field. No startup software, boot policy, or disk content is changed. Restart previews the Startup Disk handoff. Utilities → Terminal opens the real Terminal app."
+      : "This preview demonstrates the Recovery installation flow. Enter any text in the preview password field. No startup software, boot policy, or disk content is changed. Restart previews the Startup Disk handoff and post-restart account finalization. Utilities → Terminal opens the real Terminal app."
     alert.runModal()
   }
 
