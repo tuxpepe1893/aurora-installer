@@ -17,6 +17,21 @@
       XCTAssertThrowsError(try InstallConf.parse(legacy + "boot_mode=\n"))
     }
 
+    func testSingleBootKeepsStatisticsChoiceLast() throws {
+      let header = "format=1\nencrypt=1\nlane=stable\nkeyboard=us\n"
+      let mode = "boot_mode=single-boot\n"
+      for (choice, stats) in [(true, "stats=1\n"), (false, "stats=0\n")] {
+        let conf = try InstallConf(
+          encrypt: true, lane: "stable", keyboard: "us", bootMode: .singleBoot, sharesStats: choice)
+        XCTAssertEqual(conf.serialized, header + mode + stats)
+        XCTAssertEqual(try InstallConf.parse(conf.serializedData), conf)
+        XCTAssertThrowsError(try InstallConf.parse(header + stats + mode))
+        XCTAssertThrowsError(try InstallConf.parse(header + mode + mode + stats))
+      }
+      XCTAssertNil(try InstallConf.parse(header + mode).sharesStats)
+      XCTAssertThrowsError(try InstallConf.parse(header + mode + "stats=yes\n"))
+    }
+
     func testSerializesFormatEncryptAndLane() throws {
       let conf = try InstallConf(encrypt: true, lane: "rc")
       XCTAssertEqual(conf.serialized, "format=1\nencrypt=1\nlane=rc\n")
@@ -136,6 +151,23 @@
         encrypt: true, lane: "testing", keyboard: String(repeating: "a", count: 128),
         keymap: full)
       XCTAssertLessThanOrEqual(largest.serializedData.count, InstallConf.maximumBytes)
+    }
+
+    func testCarriesTheStatisticsChoiceLast() throws {
+      for (choice, line) in [(true, "stats=1\n"), (false, "stats=0\n")] {
+        let conf = try InstallConf(
+          encrypt: true, lane: "rc", keyboard: "com.apple.keylayout.US", sharesStats: choice)
+        XCTAssertEqual(
+          conf.serialized,
+          "format=1\nencrypt=1\nlane=rc\nkeyboard=com.apple.keylayout.US\n" + line)
+        XCTAssertEqual(try InstallConf.parse(conf.serialized), conf)
+      }
+      XCTAssertNil(try InstallConf.parse("format=1\nencrypt=1\nlane=rc\n").sharesStats)
+      for tail in ["stats=\n", "stats=yes\n", "stats=1\nstats=1\n", "stats=1\nkeyboard=us\n"] {
+        XCTAssertThrowsError(try InstallConf.parse("format=1\nencrypt=1\nlane=rc\n" + tail)) {
+          XCTAssertEqual($0 as? InstallConfError, .invalidDocument)
+        }
+      }
     }
 
     func testRejectsKeymapsAFirstBootCouldMisread() {

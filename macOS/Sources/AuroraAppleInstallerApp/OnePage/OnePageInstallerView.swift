@@ -921,7 +921,14 @@ struct OnePageInstallerView: View {
           encryptionEnabled: !locked && !session.isBusy && !session.isEditingSize,
           developerMode: developerModeTurnOff != nil || plan.permitsHostProxy,
           onChangeSystem: locked || !flavour.allowsDistributionPicker ? nil : onChooseSystem,
-          onChangeSpace: locked ? nil : { showsReview = false }
+          onChangeSpace: locked ? nil : { showsReview = false },
+          installStats: session.installStatsPreview(for: plan).map { preview in
+            InstallStatsChoice(
+              isOn: Binding(
+                get: { session.sharesInstallStats }, set: { session.setSharesInstallStats($0) }),
+              enabled: !locked && !session.isBusy, preview: preview,
+              system: plan.preservesStage1 ? nil : descriptor.shortTitle)
+          }
         ) {
           EmptyView()
         }

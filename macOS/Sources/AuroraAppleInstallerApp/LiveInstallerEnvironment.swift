@@ -303,6 +303,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   private var releaseConfiguration: InstallerReleaseConfiguration?
   private let buildProfile = InstallerBuildProfile.current
   private var encryptLinuxDisk = true
+  private var installStatsChoice: Bool?
   private var selectedLane = ReleaseChannel.stable.rawValue
   private let prefetch: PayloadPrefetchOrchestrator
   private var plannedPayload: StagedInstallerArtifact?
@@ -327,6 +328,31 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     try lock.withLock {
       guard preparationGeneration == generation else { throw CancellationError() }
     }
+  }
+
+  func installStatsFacts() -> InstallStatsFacts? {
+    let (host, release, channel) = lock.withLock {
+      (hostInspection, reusableAssets?.catalogIdentity.sequence, selectedLane)
+    }
+    guard let host, let release, let installer = InstallerVersion.current() else { return nil }
+    let system = ProcessInfo.processInfo.operatingSystemVersion
+    let macOS =
+      "\(system.majorVersion).\(system.minorVersion)"
+      + (system.patchVersion > 0 ? ".\(system.patchVersion)" : "")
+    return InstallStatsFacts(
+      installer: installer.description, channel: channel, release: release,
+      profile: selection.profileID, model: host.identity.model, chip: host.identity.chip,
+      macOS: macOS)
+  }
+
+  func handOverInstallStatsChoice(_ shares: Bool?) {
+    lock.withLock { installStatsChoice = shares }
+  }
+
+  func sendInstallStats(_ body: Data) async {
+    InstallerLog.progress("Sharing install statistics: \(String(decoding: body, as: UTF8.self))")
+    let sent = await InstallStatsSender.send(body)
+    InstallerLog.progress(sent ? "Install statistics sent" : "Install statistics weren’t sent")
   }
 
   func cancelPlanPreparation() {
@@ -1385,7 +1411,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
 
     let workspace = try installerWorkspace()
-    let lane = lock.withLock { selectedLane }
+    let (lane, sharesStats) = lock.withLock { (selectedLane, installStatsChoice) }
     let (keyboard, keymap) = await MainActor.run {
       (currentKeyboardLayout(), currentKeyboardKeymap())
     }
@@ -1393,10 +1419,11 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     do {
       conf = try InstallConf(
         encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard, keymap: keymap,
-        bootMode: bootMode)
+        bootMode: bootMode, sharesStats: sharesStats)
     } catch InstallConfError.documentTooLarge {
       conf = try InstallConf(
-        encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard, bootMode: bootMode)
+        encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard, bootMode: bootMode,
+        sharesStats: sharesStats)
     }
     let pendingStore = try Self.pendingJobStore()
     let jobContext = InstallerJobExecutionContext(

@@ -35,6 +35,13 @@ public enum InstallConfError: Error, Equatable, Sendable {
 /// keycode, then the four levels' Unicode code points in hex, empty for none.
 /// It follows `keyboard` when both are present.
 ///
+/// `boot_mode` records a Single Boot request after any keyboard fields.
+/// An omitted mode keeps the existing dual-boot default.
+///
+/// `stats`, when present, is whether the owner chose to share anonymous
+/// statistics (`1` or `0`), so the first boot doesn't ask again. Without it
+/// the first boot asks before it sends anything. It comes last.
+///
 /// The lines' own limits add up to more than `maximumBytes`, which bounds the
 /// whole document: a bigger one is refused (`documentTooLarge`), and the app
 /// then hands over without the keymap, which `keyboard` still names.
@@ -63,10 +70,11 @@ public struct InstallConf: Equatable, Sendable {
   public let keyboard: String?
   public let keymap: String?
   public let bootMode: BootMode
+  public let sharesStats: Bool?
 
   public init(
     encrypt: Bool, lane: String, authorizedKey: String? = nil, keyboard: String? = nil,
-    keymap: String? = nil, bootMode: BootMode = .dualBoot
+    keymap: String? = nil, bootMode: BootMode = .dualBoot, sharesStats: Bool? = nil
   ) throws {
     guard Self.allowedLanes.contains(lane) else {
       throw InstallConfError.invalidLane
@@ -86,6 +94,7 @@ public struct InstallConf: Equatable, Sendable {
     self.keyboard = keyboard
     self.keymap = keymap
     self.bootMode = bootMode
+    self.sharesStats = sharesStats
     guard serialized.utf8.count <= Self.maximumBytes else {
       throw InstallConfError.documentTooLarge
     }
@@ -158,6 +167,9 @@ public struct InstallConf: Equatable, Sendable {
     if bootMode != .dualBoot {
       lines.append("boot_mode=\(bootMode.rawValue)")
     }
+    if let sharesStats {
+      lines.append("stats=\(sharesStats ? "1" : "0")")
+    }
     return lines.map { $0 + "\n" }.joined()
   }
 
@@ -196,13 +208,16 @@ public struct InstallConf: Equatable, Sendable {
     let keyboard = optional("keyboard")
     let keymap = optional("keymap")
     let recordedMode = optional("boot_mode") ?? BootMode.dualBoot.rawValue
-    guard rest.isEmpty, let bootMode = BootMode(rawValue: recordedMode) else {
+    let stats = optional("stats")
+    guard rest.isEmpty, let bootMode = BootMode(rawValue: recordedMode),
+      [nil, "0", "1"].contains(stats)
+    else {
       throw InstallConfError.invalidDocument
     }
     do {
       return try InstallConf(
         encrypt: encrypt, lane: lane, authorizedKey: authorizedKey, keyboard: keyboard,
-        keymap: keymap, bootMode: bootMode)
+        keymap: keymap, bootMode: bootMode, sharesStats: stats.map { $0 == "1" })
     } catch let error as InstallConfError where error != .invalidLane {
       throw InstallConfError.invalidDocument
     }

@@ -137,6 +137,38 @@
       }
     }
 
+    func testInstallStatsSheetFitsTheSmallestWindowWithLargerText() throws {
+      let smallest = Self.sizes[0]
+      let preview = (1...24).map { "  \"field_\($0)\" : \"value\"" }.joined(separator: "\n")
+      for textSize: CGFloat in [13, 17, 20, 28] {
+        var frames: [String: CGRect] = [:]
+        var sheet = InstallStatsSheet(preview: preview, system: "Fedora", onDone: {})
+        sheet.textFont = .system(size: textSize)
+        sheet.onFrame = { frames[$0] = $1 }
+        let host = NSHostingView(rootView: sheet)
+        let window = NSWindow(
+          contentRect: CGRect(origin: .zero, size: host.fittingSize), styleMask: [.borderless],
+          backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        for _ in 0..<8 {
+          host.layoutSubtreeIfNeeded()
+          RunLoop.main.run(until: Date().addingTimeInterval(0.015))
+        }
+        XCTAssertLessThanOrEqual(host.fittingSize.width, smallest.width, "text \(textSize)")
+        XCTAssertLessThanOrEqual(host.fittingSize.height, smallest.height - 24, "text \(textSize)")
+        let content = try XCTUnwrap(frames["content"])
+        let footer = try XCTUnwrap(frames["footer"])
+        XCTAssertGreaterThanOrEqual(content.minY, -0.5, "text \(textSize)")
+        XCTAssertGreaterThan(content.height, 200, "text \(textSize)")
+        XCTAssertGreaterThanOrEqual(footer.minY, content.maxY, "text \(textSize)")
+        XCTAssertLessThanOrEqual(
+          footer.maxY, InstallStatsSheet.size.height - Space.l, "text \(textSize)")
+        window.contentView = nil
+        window.close()
+      }
+    }
+
     func testCoreScreensFitWithoutOverlapAcrossSizesAndFlavours() {
       let flavours: [InstallerFlavour] = [.omarchy, .aurora]
       for flavour in flavours {
@@ -228,7 +260,12 @@
                     encryption: .constant(target.encryptsByDefault),
                     encryptionEnabled: true, developerMode: dev,
                     onChangeSystem: flavour.allowsDistributionPicker ? {} : nil,
-                    onChangeSpace: {}
+                    onChangeSpace: {},
+                    // A developer installation has no report to offer.
+                    installStats: dev
+                      ? nil
+                      : InstallStatsChoice(
+                        isOn: .constant(false), enabled: true, preview: "{}", system: nil)
                   ) {
                     EmptyView()
                   }

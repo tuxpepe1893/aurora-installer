@@ -25,6 +25,8 @@ struct ReadyToInstallView<Acknowledgement: View>: View {
   var developerMode = false
   var onChangeSystem: (() -> Void)?
   var onChangeSpace: (() -> Void)?
+  /// Nil hides the statistics row (a plan or build with no report to share).
+  var installStats: InstallStatsChoice?
   var strings: OmarchyStrings = .current
   @ViewBuilder var acknowledgement: () -> Acknowledgement
   @Environment(\.installerFlavour) private var flavour
@@ -37,15 +39,27 @@ struct ReadyToInstallView<Acknowledgement: View>: View {
   var body: some View {
     VStack(alignment: .leading, spacing: Space.m) {
       summaryTable
-      if flavour.showsVisibleEncryptionOption, let encryption {
+      if visibleEncryption != nil || installStats != nil {
         InstallerCard(padding: 0) {
-          OptionToggleRow(
-            title: "Encrypt \(target.shortTitle)",
-            isOn: encryption
-          )
-          .disabled(!encryptionEnabled)
-          .padding(.horizontal, Space.l)
-          .padding(.vertical, Space.m)
+          VStack(alignment: .leading, spacing: 0) {
+            if let visibleEncryption {
+              OptionToggleRow(
+                title: "Encrypt \(target.shortTitle)",
+                isOn: visibleEncryption
+              )
+              .disabled(!encryptionEnabled)
+              .padding(.horizontal, Space.l)
+              .padding(.vertical, Space.s)
+            }
+            if visibleEncryption != nil, installStats != nil {
+              Divider().padding(.leading, Space.l)
+            }
+            if let installStats {
+              InstallStatsRow(choice: installStats)
+                .padding(.horizontal, Space.l)
+                .padding(.vertical, Space.s)
+            }
+          }
         }
       }
       approvalNotice
@@ -106,6 +120,10 @@ struct ReadyToInstallView<Acknowledgement: View>: View {
       }
     }
     .foregroundStyle(flavour.palette.text.color)
+  }
+
+  private var visibleEncryption: Binding<Bool>? {
+    flavour.showsVisibleEncryptionOption ? encryption : nil
   }
 
   private var systemValue: String {
