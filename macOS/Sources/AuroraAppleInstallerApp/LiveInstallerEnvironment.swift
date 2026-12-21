@@ -1334,6 +1334,20 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     preparation: @escaping @Sendable (String) -> Void,
     statusDetail: @escaping @Sendable (String?) -> Void
   ) async throws -> CompletionDisplay {
+    try await execute(
+      operation: operation, authorization: authorization, encryptLinuxDisk: encryptLinuxDisk,
+      bootMode: .dualBoot, journal: journal, preparation: preparation, statusDetail: statusDetail)
+  }
+
+  func execute(
+    operation: InstallOperationKind,
+    authorization: MachineOwnerAuthorization,
+    encryptLinuxDisk: Bool,
+    bootMode: BootMode,
+    journal: @escaping @Sendable (Data) -> Void,
+    preparation: @escaping @Sendable (String) -> Void,
+    statusDetail: @escaping @Sendable (String?) -> Void
+  ) async throws -> CompletionDisplay {
     let activity = InstallerActivityToken(reason: "Installing Aurora")
     defer { activity.end() }
     if operation == .retryRecoveryAuthorization {
@@ -1378,9 +1392,11 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     let conf: InstallConf
     do {
       conf = try InstallConf(
-        encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard, keymap: keymap)
+        encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard, keymap: keymap,
+        bootMode: bootMode)
     } catch InstallConfError.documentTooLarge {
-      conf = try InstallConf(encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard)
+      conf = try InstallConf(
+        encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard, bootMode: bootMode)
     }
     let pendingStore = try Self.pendingJobStore()
     let jobContext = InstallerJobExecutionContext(

@@ -1045,7 +1045,7 @@
         else {
           throw InstallerJobError.invalidRequest
         }
-        let conf = try InstallConf.parse(request.installConf)
+        let conf = try request.configuration()
         let server = server
         let jobs = server.jobs
         let isNew = try jobs.begin(request, initiatingUID: initiatingUID)

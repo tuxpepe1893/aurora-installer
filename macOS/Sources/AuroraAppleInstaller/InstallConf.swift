@@ -1,5 +1,10 @@
 import Foundation
 
+public enum BootMode: String, Codable, Sendable {
+  case dualBoot = "dual-boot"
+  case singleBoot = "single-boot"
+}
+
 public enum InstallConfError: Error, Equatable, Sendable {
   case invalidLane
   case invalidAuthorizedKey
@@ -57,10 +62,11 @@ public struct InstallConf: Equatable, Sendable {
   public let authorizedKey: String?
   public let keyboard: String?
   public let keymap: String?
+  public let bootMode: BootMode
 
   public init(
     encrypt: Bool, lane: String, authorizedKey: String? = nil, keyboard: String? = nil,
-    keymap: String? = nil
+    keymap: String? = nil, bootMode: BootMode = .dualBoot
   ) throws {
     guard Self.allowedLanes.contains(lane) else {
       throw InstallConfError.invalidLane
@@ -79,6 +85,7 @@ public struct InstallConf: Equatable, Sendable {
     self.authorizedKey = authorizedKey
     self.keyboard = keyboard
     self.keymap = keymap
+    self.bootMode = bootMode
     guard serialized.utf8.count <= Self.maximumBytes else {
       throw InstallConfError.documentTooLarge
     }
@@ -148,6 +155,9 @@ public struct InstallConf: Equatable, Sendable {
     if let keymap {
       lines.append("keymap=\(keymap)")
     }
+    if bootMode != .dualBoot {
+      lines.append("boot_mode=\(bootMode.rawValue)")
+    }
     return lines.map { $0 + "\n" }.joined()
   }
 
@@ -185,13 +195,14 @@ public struct InstallConf: Equatable, Sendable {
     let authorizedKey = optional("authorized_key")
     let keyboard = optional("keyboard")
     let keymap = optional("keymap")
-    guard rest.isEmpty else {
+    let recordedMode = optional("boot_mode") ?? BootMode.dualBoot.rawValue
+    guard rest.isEmpty, let bootMode = BootMode(rawValue: recordedMode) else {
       throw InstallConfError.invalidDocument
     }
     do {
       return try InstallConf(
         encrypt: encrypt, lane: lane, authorizedKey: authorizedKey, keyboard: keyboard,
-        keymap: keymap)
+        keymap: keymap, bootMode: bootMode)
     } catch let error as InstallConfError where error != .invalidLane {
       throw InstallConfError.invalidDocument
     }

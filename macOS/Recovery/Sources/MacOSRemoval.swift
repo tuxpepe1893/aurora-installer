@@ -112,6 +112,7 @@ struct WholeDiskInstallation: Equatable {
   let systemUUID: String
   let groupUUID: String
   let espUUID: String
+  var bootMode: BootMode = .dualBoot
 }
 
 struct MacOSRemovalPlan: Equatable {
@@ -160,8 +161,8 @@ struct WholeDiskRecoveryReadiness: Equatable {
 
 enum MacOSRemoval {
   /// Feature gate: Remove macOS is off by default until #423 is fixed and
-  /// verified on hardware.
-  static let isEnabled = false
+  /// verified on hardware. Shared with the installer's Single Boot presentation.
+  static let isEnabled = MacOSRemovalFeature.isEnabled
   static let disabledIssueURL = "https://github.com/aurora-silicon/aurora-installer/issues/423"
   static let disabledMessage =
     "Remove macOS is temporarily disabled: see issue #423 (\(disabledIssueURL)). macOS was not removed."
@@ -494,12 +495,96 @@ enum MacOSRemoval {
     return journal
   }
 
+  /// Why the exact one-boot/root layout in a removal journal cannot use the
+  /// initramfs path, or nil when it can. This mirrors the Linux
+  /// `v2_stage()`/`cmd_initramfs()` preconditions so Recovery never selects a
+  /// one-shot marker that the initramfs would have to refuse.
+  static func initramfsFallbackReason(_ journal: [String: Any]) -> String? {
+    let unsupported = "layout-not-supported"
+    let mib = UInt64(1024 * 1024)
+    let minClaim = UInt64(1 << 30)
+    func number(_ value: Any?) -> UInt64? {
+      if let n = value as? UInt64 { return n }
+      if let n = value as? Int, n >= 0 { return UInt64(n) }
+      if let n = value as? NSNumber, n.int64Value >= 0 { return n.uint64Value }
+      return nil
+    }
+    func alignUp(_ value: UInt64) -> UInt64? {
+      let (sum, overflow) = value.addingReportingOverflow(mib - 1)
+      guard !overflow else { return nil }
+      return sum / mib * mib
+    }
+    guard let kept = journal["kept"] as? [[String: Any]], kept.count == 6,
+      let freeOffset = number(journal["freeOffset"]),
+      let freeSize = number(journal["freeSize"]), freeSize > 0,
+      let installationStore = journal["installationStoreUUID"] as? String,
+      let espUUID = journal["espUUID"] as? String
+    else { return unsupported }
+    let (freeEnd, freeOverflow) = freeOffset.addingReportingOverflow(freeSize)
+    guard !freeOverflow else { return unsupported }
+    var parts = [WholeDiskPartition]()
+    for part in kept {
+      guard let type = part["type"] as? String, let uuid = part["uuid"] as? String,
+        let offset = number(part["offset"]), let size = number(part["size"]), size > 0,
+        !offset.addingReportingOverflow(size).overflow
+      else { return unsupported }
+      parts.append(
+        WholeDiskPartition(
+          identifier: "", uuid: uuid, type: type, offset: offset, size: size))
+    }
+    parts.sort { $0.offset < $1.offset }
+    let types = [
+      "Apple_APFS_ISC", "Apple_APFS", "EFI", "Linux Filesystem", "Linux Filesystem",
+      "Apple_APFS_Recovery",
+    ]
+    guard parts.map(\.type) == types, parts[1].uuid == installationStore,
+      parts[2].uuid == espUUID
+    else { return unsupported }
+    let isc = parts[0]
+    let stub = parts[1]
+    let esp = parts[2]
+    let boot = parts[3]
+    let root = parts[4]
+    guard isc.end <= freeOffset, freeEnd <= stub.offset else { return unsupported }
+    let chain = [stub, esp, boot, root]
+    for (a, b) in zip(chain, chain.dropFirst()) {
+      guard b.offset >= a.end, b.offset - a.end < mib else { return unsupported }
+    }
+    var at = isc.end
+    for part in [stub, esp, boot] {
+      guard let target = alignUp(at), target >= freeOffset else { return unsupported }
+      let (end, overflow) = target.addingReportingOverflow(part.size)
+      guard !overflow, end <= freeEnd, end <= part.offset else { return unsupported }
+      at = end
+    }
+    guard let rootStart = alignUp(at), rootStart >= freeOffset, rootStart < root.offset else {
+      return unsupported
+    }
+    let capacity = root.offset - rootStart
+    guard capacity >= minClaim else { return unsupported }
+    return root.size <= capacity ? nil : "root-too-large"
+  }
+
+  /// Whether the journal's layout can use the one-shot initramfs migration.
+  static func initramfsRootFits(_ journal: [String: Any]) -> Bool {
+    initramfsFallbackReason(journal) == nil
+  }
+
   /// Linux's record (`removed.json`) from the journal, once the deletion verified.
-  static func linuxRecord(_ journal: [String: Any]) -> [String: Any] {
+  static func linuxRecord(_ journal: [String: Any], bootMode: BootMode) -> [String: Any] {
     var record = journal
     record["phase"] = "removed"
     record.removeValue(forKey: "kept")
     record.removeValue(forKey: "disk")
+    record["boot_mode"] = bootMode == .singleBoot ? "single_boot" : "dual_boot"
+    if bootMode == .singleBoot {
+      if let fallback = initramfsFallbackReason(journal) {
+        record["one_shot_initramfs"] = nil
+        record["initramfsFallback"] = fallback
+      } else {
+        record["one_shot_initramfs"] = true
+      }
+    }
     return record
   }
 

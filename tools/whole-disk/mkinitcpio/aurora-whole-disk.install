@@ -1,0 +1,71 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+
+build() {
+  local python=@PYTHON@ libdir=@LIBDIR@ stdlib platstdlib path dep tree binary
+  local -a trees=() extensions=()
+
+  for binary in bash mkdir rm sfdisk blockdev partx lsblk blkid mount umount \
+    udevadm modprobe tr btrfs e2fsck resize2fs; do
+    add_binary "$binary" || return 1
+  done
+  add_binary "$python" || return 1
+
+  add_module 'nvme-apple?'
+  add_module 'vfat?'
+  add_module 'nls_cp437?'
+  add_module 'nls_iso8859-1?'
+  add_module 'btrfs?'
+  add_module 'ext4?'
+
+  stdlib=$("$python" -I -c 'import sysconfig; print(sysconfig.get_path("stdlib"))') || return 1
+  platstdlib=$("$python" -I -c 'import sysconfig; print(sysconfig.get_path("platstdlib"))') || return 1
+  trees=("$stdlib")
+  [[ $platstdlib == "$stdlib" ]] || trees+=("$platstdlib")
+
+  for tree in "${trees[@]}"; do
+    [[ -d $tree ]] || continue
+    # tkinter is unused here, and its native libraries are optional on the host.
+    while IFS= read -r -d '' path; do
+      if [[ $path == *.so ]]; then
+        extensions+=("$path")
+      fi
+      add_file "$path" || return 1
+      if [[ $path == *.py && -f $path && ! -L $path && -x $path ]]; then
+        chmod a-x "$BUILDROOT$path" || return 1
+      fi
+    done < <(find "$tree" \( -name __pycache__ -o -name site-packages -o -name dist-packages \
+      -o -name test -o -name tests -o -name tkinter -o -name '_tkinter*' \) -prune \
+      -o \( -type f -o -type l \) -print0)
+  done
+  if (( ${#extensions[@]} )); then
+    while IFS= read -r dep; do
+      add_file "$dep" || return 1
+    done < <(LC_ALL=C ldd "${extensions[@]}" 2>/dev/null |
+      awk '$2 == "=>" && $3 ~ /^\// { print $3 }' | sort -u)
+  fi
+
+  add_symlink /usr/bin/sh bash || return 1
+  add_binary @PREFIX@/bin/aurora-whole-disk /usr/bin/aurora-whole-disk || return 1
+  add_file "$libdir/initramfs-runner" /usr/lib/aurora-whole-disk/initramfs-runner 755 || return 1
+  add_file "$libdir/aurora_whole_disk.py" || return 1
+  add_file "$libdir/apfs_ro.py" || return 1
+  if [[ -f $libdir/product ]]; then
+    add_file "$libdir/product" || return 1
+  fi
+
+  add_file "$libdir/initcpio/aurora-whole-disk-initramfs.service" \
+    /usr/lib/systemd/system/aurora-whole-disk-initramfs.service || return 1
+  add_file "$libdir/initcpio/aurora-whole-disk-sysroot.conf" \
+    /usr/lib/systemd/system/sysroot.mount.d/aurora-whole-disk.conf || return 1
+  add_file "$libdir/initcpio/aurora-whole-disk-sysroot.conf" \
+    /usr/lib/systemd/system/systemd-cryptsetup@.service.d/aurora-whole-disk.conf || return 1
+  add_symlink /usr/lib/systemd/system/initrd.target.wants/aurora-whole-disk-initramfs.service \
+    ../aurora-whole-disk-initramfs.service || return 1
+
+  add_runscript
+}
+
+help() {
+  echo 'Move a Single Boot Aurora installation into freed macOS space before root mount.'
+}

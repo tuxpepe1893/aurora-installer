@@ -12,6 +12,13 @@ import Foundation
     ]
     let config = try InstallConfiguration.decode(JSONSerialization.data(withJSONObject: value))
     precondition(config.volumeName == "Aurora Test" && config.bootMode == "raw")
+    precondition(config.installationBootMode == .dualBoot)
+    for mode: BootMode in [.dualBoot, .singleBoot] {
+      var choice = value
+      choice["installBootMode"] = mode.rawValue
+      let decoded = try InstallConfiguration.decode(JSONSerialization.data(withJSONObject: choice))
+      precondition(decoded.installationBootMode == mode && decoded.bootMode == config.bootMode)
+    }
     // Both Mach-O modes are accepted with their own Stage 2.
     for (mode, path) in [("macho-standard", "m1n1/boot.bin"), ("macho", "m1n1/boot-ctxr.bin")] {
       var current = value
@@ -34,6 +41,7 @@ import Foundation
       ("secureBootKeys", true), ("secureBootKeys", "Aurora"), ("secureBootLabKey", "true"),
       ("secureBootLabKey", 1), ("measuredBoot", "on"), ("measuredBoot", 1),
       ("secureBootEnforce", "false"), ("secureBootEnforce", 0),
+      ("installBootMode", ""), ("installBootMode", "single_boot"), ("installBootMode", NSNull()),
     ] as [(String, Any)] {
       var changed = value
       changed[key] = bad

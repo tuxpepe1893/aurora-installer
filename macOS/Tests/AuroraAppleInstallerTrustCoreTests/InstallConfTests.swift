@@ -4,6 +4,19 @@
   @testable import AuroraAppleInstallerTrustCore
 
   final class InstallConfTests: XCTestCase {
+    func testBootModeDefaultsToDualAndRoundTripsSingleBoot() throws {
+      let legacy = "format=1\nencrypt=1\nlane=stable\n"
+      let defaultConf = try InstallConf(encrypt: true, lane: "stable")
+      XCTAssertEqual(defaultConf.bootMode, .dualBoot)
+      XCTAssertEqual(defaultConf.serialized, legacy)
+      XCTAssertEqual(try InstallConf.parse(legacy).bootMode, .dualBoot)
+      let single = try InstallConf(encrypt: true, lane: "stable", bootMode: .singleBoot)
+      XCTAssertEqual(single.serialized, legacy + "boot_mode=single-boot\n")
+      XCTAssertEqual(try InstallConf.parse(single.serializedData), single)
+      XCTAssertThrowsError(try InstallConf.parse(legacy + "boot_mode=single_boot\n"))
+      XCTAssertThrowsError(try InstallConf.parse(legacy + "boot_mode=\n"))
+    }
+
     func testSerializesFormatEncryptAndLane() throws {
       let conf = try InstallConf(encrypt: true, lane: "rc")
       XCTAssertEqual(conf.serialized, "format=1\nencrypt=1\nlane=rc\n")

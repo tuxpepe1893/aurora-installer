@@ -1,0 +1,19 @@
+[Unit]
+Description=Move Aurora Single Boot partitions before root mount
+DefaultDependencies=no
+Wants=systemd-udevd.service systemd-udev-trigger.service
+After=systemd-udevd.service systemd-udev-trigger.service
+After=aurora-vendor-firmware.service aurora-vendorfw-initrd.service omarchy-vendorfw-initrd.service
+Before=cryptsetup-pre.target sysroot.mount initrd-root-device.target
+Before=aurora-initrd-root.service
+Before=shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=infinity
+Environment=AURORA_WHOLE_DISK_WAIT_FOR_ESP=1
+ExecStart=/usr/lib/aurora-whole-disk/initramfs-runner
+StandardOutput=journal
+StandardError=journal

@@ -755,6 +755,16 @@
       statusDetail: @escaping @Sendable (String?) -> Void
     ) async throws -> CompletionDisplay
 
+    func execute(
+      operation: InstallOperationKind,
+      authorization: MachineOwnerAuthorization,
+      encryptLinuxDisk: Bool,
+      bootMode: BootMode,
+      journal: @escaping @Sendable (Data) -> Void,
+      preparation: @escaping @Sendable (String) -> Void,
+      statusDetail: @escaping @Sendable (String?) -> Void
+    ) async throws -> CompletionDisplay
+
     /// Fail-closed gates preserved verbatim from the previous view model.
     var installationBlocked: Bool { get }
     var engineSupported: Bool { get }
@@ -818,6 +828,20 @@
         operation: operation, authorization: authorization, encryptLinuxDisk: encryptLinuxDisk,
         journal: journal, preparation: preparation)
     }
+    public func execute(
+      operation: InstallOperationKind,
+      authorization: MachineOwnerAuthorization,
+      encryptLinuxDisk: Bool,
+      bootMode _: BootMode,
+      journal: @escaping @Sendable (Data) -> Void,
+      preparation: @escaping @Sendable (String) -> Void,
+      statusDetail: @escaping @Sendable (String?) -> Void
+    ) async throws -> CompletionDisplay {
+      try await execute(
+        operation: operation, authorization: authorization, encryptLinuxDisk: encryptLinuxDisk,
+        journal: journal, preparation: preparation, statusDetail: statusDetail)
+    }
+
     /// Environments without live status detail report none.
     public func resumeInstallation(
       journal: @escaping @Sendable (Data) -> Void,

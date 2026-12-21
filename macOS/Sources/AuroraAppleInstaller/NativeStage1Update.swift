@@ -174,7 +174,9 @@
         "bootMode", "stage2Path", "bootstrap",
       ]
       guard let config = try? JSONSerialization.jsonObject(with: configuration) as? [String: Any],
-        Set(config.keys).subtracting(["allowCustomBootArguments"]) == required,
+        Set(config.keys).subtracting(["allowCustomBootArguments", "installBootMode"]) == required,
+        config["installBootMode"].map({ ($0 as? String).flatMap(BootMode.init(rawValue:)) != nil })
+          ?? true,
         config["schema"] as? Int == 2,
         config["systemUUID"] as? String == binding.systemUUID,
         config["groupUUID"] as? String == binding.groupUUID,

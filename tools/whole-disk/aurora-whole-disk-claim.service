@@ -10,6 +10,7 @@ ConditionPathExists=|/boot/efi/aurora/whole-disk/removed.json
 ConditionPathExists=|/boot/aurora/whole-disk/removed.json
 ConditionPathExists=|/efi/aurora/whole-disk/removed.json
 After=local-fs.target aurora-whole-disk-move.service
+Wants=aurora-whole-disk-grow-luks.service
 
 [Service]
 # Type=exec: the boot doesn't wait for it. Moving the root takes as long as

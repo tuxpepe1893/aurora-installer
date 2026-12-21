@@ -30,12 +30,12 @@ compile_run sheet-presenter Sources/SheetPresenter.swift Tests/SheetPresenterChe
 compile_run primary-action Sources/RecoveryPrimaryAction.swift Sources/RecoveryAccountForm.swift Tests/RecoveryPrimaryActionCheck.swift
 compile_run busy-action Sources/Design/AuroraDesign.swift Sources/Design/AuroraStyle.swift Sources/InstallerTheme.swift Sources/RecoveryTheme.swift Sources/RecoveryPrimaryAction.swift Sources/RecoveryBusyAction.swift Sources/RecoverySheet.swift Tests/RecoveryBusyActionCheck.swift
 compile_run log-menu Sources/RecoveryLogMenu.swift Tests/RecoveryLogMenuCheck.swift
-compile_run configuration Sources/RecoveryOwner.swift Sources/Account/AuraStage1.swift Sources/Account/Ed25519.swift Sources/Account/StartupKeys.swift Sources/BootSelection.swift Sources/InstallConfiguration.swift Tests/InstallConfigurationCheck.swift
+compile_run configuration Sources/RecoveryOwner.swift Sources/Account/AuraStage1.swift Sources/Account/Ed25519.swift Sources/Account/StartupKeys.swift Sources/BootSelection.swift Sources/InstallBootMode.swift Sources/InstallConfiguration.swift Tests/InstallConfigurationCheck.swift
 compile_run file-transaction Sources/Account/RecoveryDigest.swift Sources/Account/RecoveryFileTransaction.swift Tests/RecoveryFileTransactionCheck.swift
 compile_run installation-journal Sources/RecoveryInstallationJournal.swift Tests/RecoveryInstallationJournalCheck.swift
 compile_run account-restart Sources/RecoveryAccountRestart.swift Tests/RecoveryAccountRestartCheck.swift
 compile_run stage2-check Sources/RecoveryStage2Check.swift Tests/RecoveryStage2CheckRun.swift
 compile_run directory-swap Sources/Account/RecoveryDigest.swift Sources/Account/RecoveryFileTransaction.swift Sources/RecoveryDirectorySwap.swift Tests/RecoveryDirectorySwapCheck.swift
 compile_run baseline Sources/Account/RecoveryDigest.swift Sources/RecoveryBaseline.swift Tests/RecoveryBaselineCheck.swift
-compile_run macos-removal Sources/MacOSRemoval.swift Tests/MacOSRemovalCheck.swift
+compile_run macos-removal Sources/InstallBootMode.swift Sources/MacOSRemovalFeature.swift Sources/MacOSRemoval.swift Tests/MacOSRemovalCheck.swift
 compile_run timing Sources/RecoveryTiming.swift Tests/RecoveryTimingCheck.swift

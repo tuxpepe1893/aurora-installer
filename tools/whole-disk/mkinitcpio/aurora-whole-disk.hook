@@ -1,0 +1,23 @@
+#!/usr/bin/ash
+# SPDX-License-Identifier: MIT
+
+aurora_whole_disk_run() {
+  local rc
+  /usr/lib/aurora-whole-disk/initramfs-runner
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    err 'Aurora partition geometry is stale or post-switch verification failed; refusing to mount root.'
+    if command -v launch_interactive_shell >/dev/null 2>&1; then
+      launch_interactive_shell --exec
+    fi
+    exit "$rc"
+  fi
+}
+
+run_earlyhook() {
+  aurora_whole_disk_run
+}
+
+run_hook() {
+  aurora_whole_disk_run
+}

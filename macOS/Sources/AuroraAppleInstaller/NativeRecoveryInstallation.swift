@@ -33,7 +33,8 @@
     var admitESPFilesystem: @Sendable (Int32) throws -> Void = NativeESPFileStore.requireFAT
 
     func prepare(
-      journal: URL, authorization: MachineOwnerAuthorization, bootstrap: NativeSourceBootstrap
+      journal: URL, authorization: MachineOwnerAuthorization, bootstrap: NativeSourceBootstrap,
+      bootMode installBootMode: BootMode = .dualBoot
     ) async throws {
       let file = try NativeInstallJournalFile(url: journal, package: package, owner: owner)
       let target = try NativeInstallationTarget(
@@ -91,7 +92,7 @@
         (info["APFSVolumeGroupID"] as? String)?.uppercased() == target.group.uppercased(),
         info["MountPoint"] as? String == systemRoot.path
       else { throw NativeHandoffValidationError.invalidTarget }
-      let config: [String: Any] = [
+      var config: [String: Any] = [
         "schema": 2, "volumeName": name,
         "systemUUID": try NativeSourceBootstrap.uuid(target.system.uuid),
         "groupUUID": try NativeSourceBootstrap.uuid(target.group),
@@ -102,6 +103,7 @@
         "allowCustomBootArguments": RecoveryBootPolicyArguments.allowsCustomBootArguments(
           deviceIdentifier: package.deviceIdentifier),
       ]
+      if installBootMode != .dualBoot { config["installBootMode"] = installBootMode.rawValue }
       var files = vendor.files
       files["raw/aura-raw.bin"] = espReceipt.stage1
       files["raw/boot.bin"] = stage2

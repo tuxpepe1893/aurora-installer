@@ -15,6 +15,8 @@ struct InstallConfiguration: Decodable {
   let prebootUUID: String
   let espUUID: String
   let bootMode: String
+  private let installBootMode: BootMode?
+  var installationBootMode: BootMode { installBootMode ?? .dualBoot }
   let stage2Path: String
   let bootstrap: BootstrapAuthorization?
   let allowCustomBootArguments: Bool?
@@ -51,13 +53,14 @@ struct InstallConfiguration: Decodable {
     guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
       Set(object.keys).subtracting([
         "allowCustomBootArguments", "secureBootKeys", "secureBootLabKey", "measuredBoot",
-        "secureBootEnforce",
+        "secureBootEnforce", "installBootMode",
       ]).subtracting(presentationKeys) == keys
         && (object["allowCustomBootArguments"] == nil || object["allowCustomBootArguments"] is Bool)
         && (object["secureBootKeys"] == nil || object["secureBootKeys"] is String)
         && (object["secureBootLabKey"] == nil || object["secureBootLabKey"] is Bool)
         && (object["measuredBoot"] == nil || object["measuredBoot"] is Bool)
         && (object["secureBootEnforce"] == nil || object["secureBootEnforce"] is Bool)
+        && (object["installBootMode"] == nil || object["installBootMode"] is String)
         && presentationKeys.allSatisfy({ object[$0] == nil || object[$0] is String })
     else { throw InstallConfigurationError.invalid }
     let config = try JSONDecoder().decode(Self.self, from: data)

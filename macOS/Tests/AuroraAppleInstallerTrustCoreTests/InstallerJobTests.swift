@@ -427,13 +427,14 @@
       return url
     }
 
-    private func request() throws -> InstallerJobStartRequest {
+    private func request(bootMode: BootMode = .dualBoot) throws -> InstallerJobStartRequest {
       InstallerJobStartRequest(
         ticket: try InstallerJobTicket(
           bindingDigest: "sha256:" + String(repeating: "a", count: 64),
           selection: AuroraInstallationSelection(distribution: .fedora, desktop: .gnome)),
         operation: "install",
-        installConf: try InstallConf(encrypt: true, lane: "stable").serializedData)
+        installConf: try InstallConf(encrypt: true, lane: "stable", bootMode: bootMode)
+          .serializedData)
     }
 
     func testOnlyAnInitialTerminalFailureWithNoDiskChangesCanReleaseItsHint() throws {
@@ -920,8 +921,18 @@
       let root = try workspace()
       let jobs = InstallerJobRegistry(
         workingDirectory: root, work: HelperWorkState(), retryEligibility: { _ in true })
-      let request = try request()
+      let request = try request(bootMode: .singleBoot)
+      let decoded = try JSONDecoder().decode(
+        InstallerJobStartRequest.self, from: JSONEncoder().encode(request))
+      XCTAssertEqual(try decoded.configuration().bootMode, .singleBoot)
       XCTAssertTrue(try jobs.begin(request, initiatingUID: 501))
+      let recordURL = root.appendingPathComponent("installation-jobs")
+        .appendingPathComponent(request.ticket.identifier.uuidString.lowercased() + ".json")
+      let record = try XCTUnwrap(
+        JSONSerialization.jsonObject(with: Data(contentsOf: recordURL)) as? [String: Any])
+      let document = try XCTUnwrap(record["installConfDocument"] as? String)
+      let persisted = try XCTUnwrap(Data(base64Encoded: document))
+      XCTAssertEqual(try InstallConf.parse(persisted).bootMode, .singleBoot)
       let packageURL = root.appendingPathComponent(
         "imported-handoff-" + UUID().uuidString.lowercased())
       let package = ImportedEngineHandoffPackage(
@@ -949,6 +960,8 @@
       XCTAssertTrue(try jobs.beginRecoveryRetry(second, initiatingUID: 501))
       XCTAssertEqual(
         try jobs.recoveryContext(request.ticket.identifier).installConf, request.installConf)
+      let recovered = try jobs.recoveryContext(request.ticket.identifier)
+      XCTAssertEqual(try InstallConf.parse(recovered.installConf).bootMode, .singleBoot)
       jobs.finish(
         request.ticket.identifier,
         result: .failure(NativeInstallerExecutionError.recoveryAuthorizationFailed))

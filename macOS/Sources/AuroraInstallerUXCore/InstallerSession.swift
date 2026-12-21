@@ -91,6 +91,7 @@
     public private(set) var shutdownMessage: String?
     public private(set) var restartMessage: String?
     public private(set) var encryptLinuxDisk = true
+    public private(set) var bootMode: BootMode = .dualBoot
     public let allowsEncryption: Bool
     public private(set) var prefetchState: PayloadPrefetchState = .verified
 
@@ -847,6 +848,13 @@
       }
     }
 
+    public func setBootMode(_ value: BootMode) {
+      guard !isBusy, !isExecuting, case .planReview(let plan, _) = phase,
+        !plan.preservesStage1, !plan.updatesBootLoader
+      else { return }
+      bootMode = value
+    }
+
     public func approve() {
       guard !isBusy && !isExecuting && !isEditingSize && !planNeedsCheck,
         case .planReview(let plan, let acknowledged) = phase,
@@ -1045,6 +1053,8 @@
           operation: context.kind,
           authorization: authorization,
           encryptLinuxDisk: encryptLinuxDisk,
+          bootMode: plan.map { $0.preservesStage1 || $0.updatesBootLoader ? .dualBoot : bootMode }
+            ?? .dualBoot,
           journal: { [weak self] chunk in
             receivedJournal.append(chunk)
             Task { @MainActor in
@@ -1534,6 +1544,7 @@
       refusedPlan = nil
       encryptLinuxDisk = allowsEncryption
       environment.setEncryptLinuxDisk(allowsEncryption)
+      bootMode = .dualBoot
       stopPrefetch()
     }
 

@@ -7,11 +7,8 @@
     func startRemotePrefetch(journal: URL) -> NativeVendorFirmware.RemotePrefetch?
     func prepare(
       journal: URL, authorization: MachineOwnerAuthorization,
-      sourceBootstrap: NativeSourceBootstrap, recovery: PreparedNativeRecoveryTemplate
-    ) async throws
-    func prepare(
-      journal: URL, authorization: MachineOwnerAuthorization,
       sourceBootstrap: NativeSourceBootstrap, recovery: PreparedNativeRecoveryTemplate,
+      bootMode: BootMode,
       remotePrefetch: NativeVendorFirmware.RemotePrefetch?
     ) async throws
   }
@@ -19,16 +16,6 @@
   extension NativeInstallationFinishing {
     func startRemotePrefetch(journal _: URL) -> NativeVendorFirmware.RemotePrefetch? {
       nil
-    }
-
-    func prepare(
-      journal: URL, authorization: MachineOwnerAuthorization,
-      sourceBootstrap: NativeSourceBootstrap, recovery: PreparedNativeRecoveryTemplate,
-      remotePrefetch _: NativeVendorFirmware.RemotePrefetch?
-    ) async throws {
-      try await prepare(
-        journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap,
-        recovery: recovery)
     }
   }
 
@@ -97,16 +84,8 @@
 
     func prepare(
       journal: URL, authorization: MachineOwnerAuthorization,
-      sourceBootstrap: NativeSourceBootstrap, recovery: PreparedNativeRecoveryTemplate
-    ) async throws {
-      try await prepare(
-        journal: journal, authorization: authorization, sourceBootstrap: sourceBootstrap,
-        recovery: recovery, remotePrefetch: nil)
-    }
-
-    func prepare(
-      journal: URL, authorization: MachineOwnerAuthorization,
       sourceBootstrap: NativeSourceBootstrap, recovery: PreparedNativeRecoveryTemplate,
+      bootMode: BootMode,
       remotePrefetch: NativeVendorFirmware.RemotePrefetch?
     ) async throws {
       _ = try await InstallerPerformance.measuring("vendor_firmware") {
@@ -118,7 +97,9 @@
         try await NativeRecoveryInstallation(
           package: package, approved: approved, template: recovery,
           owner: owner, environment: environment, disks: disks
-        ).prepare(journal: journal, authorization: authorization, bootstrap: sourceBootstrap)
+        ).prepare(
+          journal: journal, authorization: authorization, bootstrap: sourceBootstrap,
+          bootMode: bootMode)
       }
       try await InstallerPerformance.measuring("installation_completion") {
         try await NativeInstallationCompletion(

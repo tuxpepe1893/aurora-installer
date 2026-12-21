@@ -15,7 +15,7 @@ extension RecoveryActions {
     let config = try configuration.get()
     return WholeDiskInstallation(
       systemUUID: config.systemUUID.uppercased(), groupUUID: config.groupUUID.uppercased(),
-      espUUID: config.espUUID.uppercased())
+      espUUID: config.espUUID.uppercased(), bootMode: config.installationBootMode)
   }
 
   private static func plist(_ arguments: [String]) throws -> [String: Any] {
@@ -341,7 +341,7 @@ extension RecoveryActions {
           "diskutil stopped part way (\(error.localizedDescription)). Don’t restart: run `aura remove-macos` again to check the disk, and save Window → Installer Log."
       )
     }
-    try finishWholeDiskRemoval(plan, journal: journal)
+    try finishWholeDiskRemoval(plan, journal: journal, bootMode: installation.bootMode)
     InstallerLog.shared.append("macOS was removed; every kept partition verified.")
     return
       "macOS was removed. Restart into Aurora; it adds the freed space to Linux on its next start (or run `sudo aurora-whole-disk claim`)."
@@ -373,12 +373,13 @@ extension RecoveryActions {
   }
 
   /// The record Linux reads, written only after the deletion verified.
-  private static func finishWholeDiskRemoval(_ plan: MacOSRemovalPlan, journal: [String: Any])
-    throws
-  {
+  private static func finishWholeDiskRemoval(
+    _ plan: MacOSRemovalPlan, journal: [String: Any], bootMode: BootMode
+  ) throws {
     try MacOSRemoval.verifyRemoved(plan, after: try readWholeDisk())
     try saveJSON(
-      MacOSRemoval.linuxRecord(journal), to: try esp().appendingPathComponent(claimRecordPath))
+      MacOSRemoval.linuxRecord(journal, bootMode: bootMode),
+      to: try esp().appendingPathComponent(claimRecordPath))
     var done = journal
     done["phase"] = "complete"
     try saveJournal(done)
@@ -414,7 +415,8 @@ extension RecoveryActions {
       return nil
     case .finish:
       try saveJSON(
-        MacOSRemoval.linuxRecord(journal), to: try esp().appendingPathComponent(claimRecordPath))
+        MacOSRemoval.linuxRecord(journal, bootMode: installation.bootMode),
+        to: try esp().appendingPathComponent(claimRecordPath))
       var done = journal
       done["phase"] = "complete"
       try saveJournal(done)
