@@ -329,6 +329,34 @@ class WholeDiskImage(unittest.TestCase):
         self.assertEqual(layout["macos"]["uuid"], self.byname["macos"]["uuid"])
         self.assertEqual([o["node"] for o in layout["others"]], [boot_node])
 
+    def test_only_an_absent_startup_marker_allows_macos_classification(self):
+        chosen = wd.read_chosen(self.chosen)
+        volumes = [types.SimpleNamespace(**v) for v in self.inspect(self.byname["macos"]["node"])]
+        system = next(v for v in volumes if v.role == wd.apfs_ro.ROLE_SYSTEM)
+        system.incompat = 0
+        system.resolve = wd.apfs_ro.Volume.resolve.__get__(system)
+        system.children = mock.Mock(return_value={})
+
+        def inspect(node):
+            if node != self.byname["macos"]["node"]:
+                return self.inspect(node)
+            with mock.patch.object(wd.apfs_ro, "Container") as reader:
+                reader.return_value.volumes.return_value = volumes
+                return wd.container_info(self.img)
+
+        layout = wd.classify(self.gpt, chosen, inspect)
+        self.assertEqual(layout["macos"]["uuid"], self.byname["macos"]["uuid"])
+        system.children.return_value = {"Finish Installation.app": (44, 4)}
+        self.assertIsNone(wd.classify(self.gpt, chosen, inspect)["macos"])
+        system.children.return_value = {"Aurora": (42, 10)}  # link in a marker path
+        with self.assertRaisesRegex(wd.Refusal, "not a directory"):
+            wd.classify(self.gpt, chosen, inspect)
+        for error in (OSError("I/O error"), wd.apfs_ro.ApfsError("bad tree"), KeyError("entry")):
+            with self.subTest(error=error):
+                system.children.side_effect = error
+                with self.assertRaisesRegex(wd.Refusal, "couldn't be read"):
+                    wd.classify(self.gpt, chosen, inspect)
+
     def test_owner_state_checks_promotion_and_preboot_plists(self):
         import plistlib
         from unittest import mock
@@ -361,7 +389,7 @@ class WholeDiskImage(unittest.TestCase):
 
             def resolve(self, path):
                 if path not in self._files:
-                    raise KeyError(path)
+                    raise wd.apfs_ro.ApfsPathNotFound(path)
                 return (path, 0)
 
             def read_file(self, ino):
@@ -381,6 +409,30 @@ class WholeDiskImage(unittest.TestCase):
         with mock.patch.object(wd.apfs_ro, "Container",
                                return_value=FakeContainer(sys_files, preboot_files)):
             self.assertIsNone(wd.owner_state("/dev/null", group)["problem"])
+
+        for marker in ("/.IAPhysicalMedia", "/System/Library/CoreServices/SystemVersion-disabled.plist"):
+            with self.subTest(marker=marker):
+                container = FakeContainer(sys_files, preboot_files)
+                resolve = container._s.resolve
+
+                def unreliable_lookup(path):
+                    if path == marker:
+                        raise OSError("I/O error")
+                    return resolve(path)
+
+                with mock.patch.object(wd.apfs_ro, "Container", return_value=container):
+                    container._s.resolve = unreliable_lookup
+                    self.assertIn("unreadable", wd.owner_state("/dev/null", group)["problem"])
+
+        for key in ("generatedUID", "phase", "username", "target"):
+            with self.subTest(key=key):
+                invalid = json.loads(pointer)
+                invalid[key] = ["unexpected"]
+                files = dict(sys_files)
+                files["/Aurora/Recovery/account-target.json"] = json.dumps(invalid).encode()
+                with mock.patch.object(wd.apfs_ro, "Container",
+                                       return_value=FakeContainer(files, preboot_files)):
+                    self.assertIsNotNone(wd.owner_state("/dev/null", group)["problem"])
 
         installing = dict(sys_files)
         installing["/.IAPhysicalMedia"] = b"<plist/>"

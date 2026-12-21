@@ -92,6 +92,10 @@ class ApfsError(Exception):
     pass
 
 
+class ApfsPathNotFound(ApfsError):
+    """A directory was read successfully and did not contain this entry."""
+
+
 # What parsing a damaged structure raises: a field that points outside its
 # block (struct.error, IndexError), a broken deflate stream, an address too
 # large for an offset, a structure nested deeper than the interpreter allows.
@@ -661,13 +665,15 @@ class Volume:
     def resolve(self, path):
         ino, kind = ROOT_DIR_INO, 4
         for part in [p for p in path.split("/") if p]:
+            if kind != 4:
+                raise ApfsError(f"{path}: parent of {part} is not a directory")
             kids = self.children(ino)
             hit = kids.get(part)
             if hit is None and self.incompat & 0x1:
                 low = {k.casefold(): v for k, v in kids.items()}
                 hit = low.get(part.casefold())
             if hit is None:
-                raise ApfsError(f"{path}: {part} not found")
+                raise ApfsPathNotFound(f"{path}: {part} not found")
             ino, kind = hit
         return ino, kind
 
