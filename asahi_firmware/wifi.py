@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 import sys, os, os.path, pprint, statistics, logging
-from .core import FWFile
+from .core import FWFile, is_macos_sidecar
 
 log = logging.getLogger("asahi_firmware.wifi")
 
@@ -48,11 +48,11 @@ class WiFiFWCollection(object):
         for dirpath, dirnames, filenames in os.walk(source_path):
             dirnames[:] = [
                 d for d in dirnames
-                if d not in ("perf", "assert", ".DS_Store") and not d.startswith("._")
+                if d not in ("perf", "assert") and not is_macos_sidecar(d)
             ]
             subpath = os.path.relpath(dirpath, source_path)
             for name in sorted(filenames):
-                if name.startswith("._") or name == ".DS_Store":
+                if is_macos_sidecar(name):
                     continue
                 if not any(name.endswith("." + i) for i in self.EXTMAP):
                     continue

@@ -55,7 +55,7 @@ profiles without it.
 import hashlib, json, logging, os, plistlib, re, shutil, stat, subprocess, sys
 
 from . import buzzkill_matrix, lsm2_fill, lsm2_lattice
-from .core import FWFile
+from .core import FWFile, is_macos_sidecar
 
 log = logging.getLogger("asahi_firmware.audio_tuning")
 
@@ -202,7 +202,7 @@ def admitted(relative):
         return False
     if any(p in ("", ".", "..") for p in parts):
         return False
-    return not any(p.startswith("._") or p == ".DS_Store" for p in parts)
+    return not any(is_macos_sidecar(p) for p in parts)
 
 
 def probe(run=subprocess.run):

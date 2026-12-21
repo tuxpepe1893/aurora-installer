@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 import struct, os, re, stat, logging
 from collections import namedtuple
-from .core import FWFile
+from .core import FWFile, is_macos_sidecar
 
 SetFile = namedtuple('SetFile', ['sensor', 'magic', 'name', 'size', 'file_size'], defaults=[None])
 
@@ -172,7 +172,7 @@ class ISPFWCollection(object):
             return
 
         for board in sorted(os.listdir(afpp_dir)):
-            if board.startswith("._") or board == ".DS_Store":
+            if is_macos_sidecar(board):
                 continue
             if not ISP_ANE_BOARD_RE.match(board):
                 log.warning("isp-ane: Skipping an invalid board directory.")

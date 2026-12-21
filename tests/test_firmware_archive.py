@@ -268,6 +268,19 @@ class ExtractArchive(Workdir):
         self.assertEqual(extract_archive(self.archive, self.dest), [])
         self.assertEqual(self.tree(), {"firmware/ok.bin": b"ok"})
 
+    def test_sidecars_match_whole_components_after_path_validation(self):
+        kept = ["firmware/.DS_Store.bin", "firmware/a._b", "firmware/.ds_store"]
+
+        def fill(tar):
+            for name in kept:
+                member(tar, name, b"ok")
+            member(tar, "firmware/.DS_Store/ignored.bin", b"finder")
+            member(tar, "../._outside.bin", b"invalid")
+
+        self.assertEqual(self.extract(fill), ["../._outside.bin"])
+        self.assertEqual(self.tree(), {name: b"ok" for name in kept})
+        self.assert_nothing_escaped()
+
     def test_appledouble_and_ds_store_are_ignored_silently(self):
         def fill(tar):
             member(tar, "._firmware", b"\x00\x05\x16\x07sidecar")
@@ -324,6 +337,17 @@ class Limits(ExtractArchive):
             for i in range(6):
                 member(tar, f"firmware/l{i}", link="absent")
         with self.assertRaises(ValueError):
+            self.extract(fill)
+
+    def test_sidecars_count_toward_member_limit(self):
+        self.limit("MAX_MEMBERS", 2)
+
+        def fill(tar):
+            member(tar, "._firmware", b"sidecar")
+            member(tar, ".DS_Store", b"finder")
+            member(tar, "firmware/ok.bin", b"ok")
+
+        with self.assertRaisesRegex(ValueError, "more than 2 members"):
             self.extract(fill)
 
     def test_member_too_large(self):

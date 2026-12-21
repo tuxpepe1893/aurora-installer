@@ -7,6 +7,10 @@ UBOOT_FILES = set([
     "asmedia/asm2214a-apple.bin"
 ])
 
+def is_macos_sidecar(name):
+    """Return whether one path component is AppleDouble or Finder metadata."""
+    return name.startswith("._") or name == ".DS_Store"
+
 class FWFile(object):
     def __init__(self, name, data, sha=None):
         # sha: data's known SHA-256 (an alias of a file already read).
