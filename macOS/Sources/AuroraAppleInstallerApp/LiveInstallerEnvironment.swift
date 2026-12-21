@@ -563,7 +563,27 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     guard let host = lock.withLock({ hostInspection }) else {
       return ReleaseChannelReport(availability: [:])
     }
-    let deviceIdentifier = host.identity.deviceIdentifier
+    return await Self.channelReport(
+      for: selection, deviceIdentifier: host.identity.deviceIdentifier, buildProfile: buildProfile)
+  }
+
+  /// The same report before any session exists, for the Release channel menu
+  /// while the person is still choosing a distribution.
+  static func channelReport(for selection: AuroraInstallationSelection) async
+    -> ReleaseChannelReport
+  {
+    guard let identity = try? AppleSiliconHostInspector().inspectIdentity() else {
+      return ReleaseChannelReport(availability: [:])
+    }
+    return await channelReport(
+      for: selection, deviceIdentifier: identity.deviceIdentifier,
+      buildProfile: InstallerBuildProfile.current)
+  }
+
+  private static func channelReport(
+    for selection: AuroraInstallationSelection, deviceIdentifier: String,
+    buildProfile: InstallerBuildProfile
+  ) async -> ReleaseChannelReport {
     let everyChannelFailed = { (error: any Error) in
       ReleaseChannelReport(
         availability: Dictionary(
@@ -573,13 +593,15 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
     let configuration: InstallerReleaseConfiguration
     do {
-      configuration = try loadConfiguration()
+      configuration = try releaseConfiguration(for: selection)
     } catch {
       return everyChannelFailed(error)
     }
     let stateDirectory: URL
     do {
-      stateDirectory = try installerWorkspace().state
+      stateDirectory = try installerWorkspace(
+        buildProfile: buildProfile, selection: selection
+      ).state
     } catch {
       return everyChannelFailed(error)
     }
@@ -1422,8 +1444,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         bootMode: bootMode, sharesStats: sharesStats)
     } catch InstallConfError.documentTooLarge {
       conf = try InstallConf(
-        encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard, bootMode: bootMode,
-        sharesStats: sharesStats)
+        encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard,
+        bootMode: bootMode, sharesStats: sharesStats)
     }
     let pendingStore = try Self.pendingJobStore()
     let jobContext = InstallerJobExecutionContext(

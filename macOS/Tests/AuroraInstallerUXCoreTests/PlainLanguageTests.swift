@@ -378,11 +378,16 @@
     }
 
     func testChannelMenuLockReasonExplainsEveryLockedStateAndClearsWhenReady() {
+      // The Choose page has no session yet and needs none.
+      XCTAssertNil(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: true, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: nil))
       XCTAssertEqual(
         PlainLanguage.channelMenuLockReason(
           choosingSystem: true, removalNeedsReview: false, showsRemoval: false,
-          isSimulation: false, channelResolved: true, sessionCanChangeChannel: nil),
-        "Choose a distribution first to pick a channel")
+          isSimulation: false, channelResolved: false, sessionCanChangeChannel: nil),
+        "Checking this Mac and available channels…")
       XCTAssertEqual(
         PlainLanguage.channelMenuLockReason(
           choosingSystem: false, removalNeedsReview: false, showsRemoval: true,
@@ -430,6 +435,27 @@
         PlainLanguage.channelMenuLockReason(
           choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
           isSimulation: false, channelResolved: true, sessionCanChangeChannel: true))
+    }
+
+    func testTheChoosePageSaysWhenAChannelHasNoBuild() {
+      func line(_ availability: ReleaseChannelAvailability?) -> String? {
+        PlainLanguage.channelHasNoBuild(
+          .edge, of: "Debian Testing", desktop: "GNOME", availability: availability)
+      }
+      XCTAssertEqual(
+        line(.notPublished),
+        "Edge has no build of Debian Testing with GNOME yet. Choose another channel from the Release channel menu."
+      )
+      XCTAssertEqual(line(.noRelease), line(.notPublished))
+      XCTAssertEqual(
+        line(.modelUnavailable(supportedDeviceIdentifiers: ["apple,j274"])),
+        "Edge has no build of Debian Testing with GNOME for this Mac yet. Choose another channel from the Release channel menu."
+      )
+      // Unknown is not "no build".
+      XCTAssertNil(line(nil))
+      XCTAssertNil(line(.available))
+      XCTAssertNil(line(.checkFailed(.network)))
+      XCTAssertNil(line(.checkFailed(.verification)))
     }
 
     func testAllFourPublicChannelsAppearInOrderAndStaySelectable() {

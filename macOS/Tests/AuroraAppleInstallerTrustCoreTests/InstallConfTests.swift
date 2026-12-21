@@ -15,6 +15,15 @@
       XCTAssertEqual(try InstallConf.parse(single.serializedData), single)
       XCTAssertThrowsError(try InstallConf.parse(legacy + "boot_mode=single_boot\n"))
       XCTAssertThrowsError(try InstallConf.parse(legacy + "boot_mode=\n"))
+      let both = try InstallConf(
+        encrypt: true, lane: "stable", bootMode: .singleBoot, sharesStats: true)
+      XCTAssertEqual(both.serialized, legacy + "boot_mode=single-boot\nstats=1\n")
+      XCTAssertEqual(try InstallConf.parse(both.serialized), both)
+      XCTAssertThrowsError(
+        try InstallConf.parse(legacy + "stats=1\nboot_mode=single-boot\n")
+      ) {
+        XCTAssertEqual($0 as? InstallConfError, .invalidDocument)
+      }
     }
 
     func testSingleBootKeepsStatisticsChoiceLast() throws {

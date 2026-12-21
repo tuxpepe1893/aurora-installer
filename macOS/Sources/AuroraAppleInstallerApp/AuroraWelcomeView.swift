@@ -48,6 +48,8 @@ struct AuroraWelcomeView: View {
   @Binding var selection: AuroraInstallationSelection
   var device: MacHeaderDisplay
   var channel: ReleaseChannel?
+  /// What that channel offers the selection on this Mac, once it is known.
+  var availability: ReleaseChannelAvailability?
   /// Developer mode may add distributions that aren't ready for everyone.
   var distributions: [DistributionDescriptor]
   var onContinue: () -> Void
@@ -58,13 +60,14 @@ struct AuroraWelcomeView: View {
 
   init(
     selection: Binding<AuroraInstallationSelection>, device: MacHeaderDisplay = .unknown,
-    channel: ReleaseChannel? = nil,
+    channel: ReleaseChannel? = nil, availability: ReleaseChannelAvailability? = nil,
     distributions: [DistributionDescriptor] = DistributionRegistry.installable,
     onContinue: @escaping () -> Void, onLayoutFrame: ((String, CGRect) -> Void)? = nil
   ) {
     self._selection = selection
     self.device = device
     self.channel = channel
+    self.availability = availability
     self.distributions = distributions
     self.onContinue = onContinue
     self.onLayoutFrame = onLayoutFrame
@@ -198,8 +201,14 @@ struct AuroraWelcomeView: View {
       )
       .frame(maxHeight: .infinity, alignment: showsHero ? .center : .top)
     } note: {
-      Text(selectedDistribution.map { Self.notice(for: $0) } ?? AttributedString())
-        .chooserFrame("notice", to: onLayoutFrame)
+      VStack(alignment: .leading, spacing: Space.xs) {
+        if let channelNotice {
+          Text(channelNotice)
+            .foregroundStyle(flavour.palette.text.color)
+        }
+        Text(selectedDistribution.map { Self.notice(for: $0) } ?? AttributedString())
+      }
+      .chooserFrame("notice", to: onLayoutFrame)
     } actions: {
       Button("Continue", action: onContinue)
         .auroraPrimaryButton()
@@ -219,6 +228,14 @@ struct AuroraWelcomeView: View {
         showsAll = true
       }
     }
+  }
+
+  /// Says when the channel in use has no build of the selection for this Mac.
+  private var channelNotice: String? {
+    guard let channel, let selectedDistribution else { return nil }
+    let desktop = selectedDistribution.desktop(selection.desktop)?.title
+    return PlainLanguage.channelHasNoBuild(
+      channel, of: selectedDistribution.shortTitle, desktop: desktop, availability: availability)
   }
 
   /// Every pick goes through here.

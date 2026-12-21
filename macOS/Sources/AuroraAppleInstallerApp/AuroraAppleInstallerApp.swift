@@ -492,6 +492,7 @@ struct AuroraAppleInstallerApp: App {
       AuroraWelcomeView(
         selection: $selection, device: .inspect(isSimulation: isSimulation),
         channel: selectedChannel,
+        availability: isSimulation ? nil : selectedChannel.flatMap { menuAvailability[$0] },
         distributions: InstallerFlavour.current.offered(
           from: Self.installable(DeveloperMode.distributions(isOn: developerMode)))
       ) {
@@ -555,6 +556,9 @@ struct AuroraAppleInstallerApp: App {
   /// catalog. `nil` while that catalog is read, or when the bundle has no
   /// release descriptor for the profile.
   @State private var channel: ReleaseChannel?
+  /// What each channel offers the selected profile on this Mac while the
+  /// person is still choosing; a session reads its own. `nil` while it is read.
+  @State private var chooserReport: ReleaseChannelReport?
 
   var body: some Scene {
     WindowGroup(PlainLanguage.windowTitle) {
@@ -581,10 +585,15 @@ struct AuroraAppleInstallerApp: App {
         guard !isSimulation else { return }
         // Another profile's channel says nothing about this one.
         channel = nil
+        chooserReport = nil
         let decided = await LiveInstallerEnvironment.releaseChannel(for: selection)
         // A newer selection's check replaces this one.
         guard !Task.isCancelled else { return }
         channel = decided
+        // Read even if the person has gone on, so Back finds it.
+        let report = await LiveInstallerEnvironment.channelReport(for: selection)
+        guard !Task.isCancelled else { return }
+        chooserReport = report
       }
       .task {
         guard !isSimulation, !checkedPendingInstallation else { return }
@@ -724,7 +733,7 @@ struct AuroraAppleInstallerApp: App {
           ForEach(
             DeveloperMode.menuChannels(isOn: developerMode, inUse: shownChannel), id: \.self
           ) { option in
-            let availability = liveSession?.channelAvailability[option]
+            let availability = menuAvailability[option]
             Toggle(
               PlainLanguage.channelMenuItem(option, availability: availability),
               isOn: channelBinding(option)
@@ -736,6 +745,10 @@ struct AuroraAppleInstallerApp: App {
           .disabled(channelMenuLockReason != nil)
           Divider()
           Button(PlainLanguage.channelMenuCheckAgain) {
+            if choosingSystem {
+              checkChooserChannelsAgain()
+              return
+            }
             guard let session = liveSession else { return }
             let profileID = selection.profileID
             Task {
@@ -807,6 +820,31 @@ struct AuroraAppleInstallerApp: App {
   /// for Reset and Update Boot Loader, otherwise the selected profile's.
   private var shownChannel: ReleaseChannel? {
     liveSession?.existingInstallationChannel ?? channel
+  }
+
+  /// What the menu says each channel offers: the chooser's own read before a
+  /// session exists, then the session's.
+  private var menuAvailability: [ReleaseChannel: ReleaseChannelAvailability] {
+    choosingSystem
+      ? chooserReport?.availability ?? [:] : liveSession?.channelAvailability ?? [:]
+  }
+
+  /// Check Channels Again on the Choose page, where there is no session yet.
+  private func checkChooserChannelsAgain() {
+    let choice = selection
+    Task {
+      let decided = await ReleaseChannelPreference().checkAgain(
+        profileID: choice.profileID,
+        read: {
+          let report = await LiveInstallerEnvironment.channelReport(for: choice)
+          guard selection.profileID == choice.profileID else { return nil }
+          chooserReport = report
+          return report.edge
+        },
+        beta: { chooserReport?.availability[.rc] },
+        isCurrent: { selection.profileID == choice.profileID && choosingSystem })
+      if let decided { channel = decided }
+    }
   }
 
   /// Plain-English explanation whenever the Release channel menu is locked,
@@ -889,10 +927,9 @@ struct AuroraAppleInstallerApp: App {
       get: { shownChannel == option },
       set: { isOn in
         guard isOn, option != shownChannel,
-          liveSession?.canChangeChannel == true && !isSimulation,
+          channelMenuLockReason == nil,
           PlainLanguage.channelMenuItemEnabled(
-            option, selected: shownChannel,
-            availability: liveSession?.channelAvailability[option])
+            option, selected: shownChannel, availability: menuAvailability[option])
         else {
           return
         }

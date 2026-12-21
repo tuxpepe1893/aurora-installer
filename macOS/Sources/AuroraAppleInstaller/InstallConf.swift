@@ -35,8 +35,8 @@ public enum InstallConfError: Error, Equatable, Sendable {
 /// keycode, then the four levels' Unicode code points in hex, empty for none.
 /// It follows `keyboard` when both are present.
 ///
-/// `boot_mode` records a Single Boot request after any keyboard fields.
-/// An omitted mode keeps the existing dual-boot default.
+/// `boot_mode`, when present, is `single-boot` or `dual-boot`, choosing the
+/// install's boot mode. It follows `keymap` when both are present.
 ///
 /// `stats`, when present, is whether the owner chose to share anonymous
 /// statistics (`1` or `0`), so the first boot doesn't ask again. Without it
@@ -209,8 +209,8 @@ public struct InstallConf: Equatable, Sendable {
     let keymap = optional("keymap")
     let recordedMode = optional("boot_mode") ?? BootMode.dualBoot.rawValue
     let stats = optional("stats")
-    guard rest.isEmpty, let bootMode = BootMode(rawValue: recordedMode),
-      [nil, "0", "1"].contains(stats)
+    guard rest.isEmpty, [nil, "0", "1"].contains(stats),
+      let bootMode = BootMode(rawValue: recordedMode)
     else {
       throw InstallConfError.invalidDocument
     }

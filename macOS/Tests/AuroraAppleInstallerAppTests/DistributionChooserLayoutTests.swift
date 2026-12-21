@@ -29,7 +29,8 @@
 
       init(
         size: CGSize, distributions: [DistributionDescriptor],
-        selection: AuroraInstallationSelection, flavour: InstallerFlavour = .aurora
+        selection: AuroraInstallationSelection, flavour: InstallerFlavour = .aurora,
+        channel: ReleaseChannel? = nil, availability: ReleaseChannelAvailability? = nil
       ) {
         window = NSWindow(
           contentRect: CGRect(origin: .zero, size: size), styleMask: [.borderless],
@@ -40,6 +41,7 @@
         let hosting = NSHostingView(
           rootView: AuroraWelcomeView(
             selection: .constant(selection), device: .simulation,
+            channel: channel, availability: availability,
             distributions: distributions, onContinue: {},
             onLayoutFrame: { id, frame in box.frames[id] = frame }
           )
@@ -207,6 +209,32 @@
               XCTAssertLessThan(choices.minY, notice.minY, label)
             }
           }
+        }
+      }
+    }
+
+    func testTheNoBuildLineStaysInTheFooter() throws {
+      for size in Self.sizes {
+        for distribution in Self.lists[0] {
+          let plain = host(
+            size, Self.lists[0], selection: AuroraInstallationSelection(distribution))
+          defer { plain.window.close() }
+          let hosted = Hosted(
+            size: size, distributions: Self.lists[0],
+            selection: AuroraInstallationSelection(distribution), channel: .edge,
+            availability: .notPublished)
+          defer { hosted.window.close() }
+          let label = "\(distribution.id) at \(size)"
+          let notice = try XCTUnwrap(hosted.frames["notice"], label)
+          let footer = try XCTUnwrap(hosted.frames["page-footer"], label)
+          let content = try XCTUnwrap(hosted.frames["page-content"], label)
+          let button = try XCTUnwrap(hosted.frames["continue"], label)
+          XCTAssertGreaterThan(
+            notice.height, try XCTUnwrap(plain.frames["notice"], label).height, label)
+          XCTAssertTrue(hosted.bounds.contains(footer), "\(label): \(footer)")
+          XCTAssertTrue(footer.insetBy(dx: -0.5, dy: -0.5).contains(notice), label)
+          XCTAssertLessThanOrEqual(notice.maxX, button.minX, label)
+          XCTAssertLessThanOrEqual(content.maxY, footer.minY + 0.5, label)
         }
       }
     }
