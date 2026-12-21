@@ -69,7 +69,8 @@ import Foundation
   }
   static func layout(
     partitions: [(String, [String: Any])] = basePartitions,
-    containers: [[String: Any]]? = nil, groups: [[String: Any]]? = nil
+    containers: [[String: Any]]? = nil, groups: [[String: Any]]? = nil,
+    checkStartupVolume: (String, String) throws -> Bool = { _, _ in false }
   ) throws -> WholeDiskLayout {
     let list: [String: Any] = [
       "AllDisksAndPartitions": [
@@ -117,7 +118,8 @@ import Foundation
     ]
     return try WholeDiskLayout.parse(
       disk: "disk0", diskSize: 251_000_193_024, list: list,
-      infos: Dictionary(uniqueKeysWithValues: partitions), apfs: apfs, groups: vg)
+      infos: Dictionary(uniqueKeysWithValues: partitions), apfs: apfs, groups: vg,
+      checkStartupVolume: checkStartupVolume)
   }
   static func refused(_ text: String, _ body: () throws -> Void) {
     do {
@@ -130,7 +132,20 @@ import Foundation
 
   static func main() throws {
     // The normal case: exactly macOS goes; six partitions stay.
-    let before = try layout()
+    var probes = [String]()
+    let before = try layout { id, reference in
+      precondition(id == macSystem)
+      probes.append(reference)
+      return false
+    }
+    precondition(probes == ["disk3"])  // No external disk, no unrelated volume.
+    refused("couldn’t check System") {
+      _ = try layout { _, _ in throw MacOSRemovalRefusal(message: "couldn’t check System") }
+    }
+    refused("no macOS") {
+      let startup = try layout { _, _ in true }
+      _ = try MacOSRemoval.plan(startup, installation: installation)
+    }
     let plan = try MacOSRemoval.plan(before, installation: installation)
     precondition(plan.partition.uuid == macStore && plan.partition.identifier == "disk0s2")
     precondition(plan.kept.map(\.uuid) == [isc, stubStore, esp, boot, root, recovery])
@@ -425,6 +440,18 @@ import Foundation
     ]
     try MacOSRemoval.requireRecoveryReady(
       readyStub, owner: "aurora-owner", generatedUID: ownerGUID, usersPlist: ownerAndPRKUsers)
+    for fakeFlag in [0, 1, 2] {
+      let user: [String: Any] = ["APFSCryptoUserUUID": ownerGUID, "VolumeOwner": fakeFlag]
+      precondition(
+        !MacOSRemoval.hasVolumeOwner(generatedUID: ownerGUID, usersPlist: ["Users": [user]]))
+    }
+    let duplicate = ownerOnlyUsers["Users"] as! [[String: Any]]
+    precondition(
+      !MacOSRemoval.hasVolumeOwner(
+        generatedUID: ownerGUID, usersPlist: ["Users": duplicate + duplicate]))
+    precondition(
+      !MacOSRemoval.hasRecoveryKey(
+        usersPlist: ["Users": [["APFSCryptoUserType": "PersonalRecovery"]]]))
     refused("still marked as installing") {
       try MacOSRemoval.requireRecoveryReady(
         WholeDiskRecoveryReadiness(

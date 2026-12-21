@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 /// Removing macOS so Aurora can use the whole internal disk.
@@ -264,10 +265,11 @@ enum MacOSRemoval {
   static func hasVolumeOwner(generatedUID: String, usersPlist: [String: Any]) -> Bool {
     let want = generatedUID.uppercased()
     guard let users = usersPlist["Users"] as? [[String: Any]] else { return false }
-    return users.contains {
-      ($0["APFSCryptoUserUUID"] as? String)?.uppercased() == want
-        && ($0["VolumeOwner"] as? NSNumber)?.boolValue == true
-    }
+    let matches = users.filter { ($0["APFSCryptoUserUUID"] as? String)?.uppercased() == want }
+    guard matches.count == 1, let owner = matches[0]["VolumeOwner"] as? NSNumber,
+      CFGetTypeID(owner) == CFBooleanGetTypeID()
+    else { return false }
+    return owner.boolValue
   }
 
   /// True when `diskutil apfs listUsers -plist` lists a FileVault recovery key
@@ -275,7 +277,9 @@ enum MacOSRemoval {
   static func hasRecoveryKey(usersPlist: [String: Any]) -> Bool {
     guard let users = usersPlist["Users"] as? [[String: Any]] else { return false }
     return users.contains {
-      guard let kind = $0["APFSCryptoUserType"] as? String else { return false }
+      guard let kind = $0["APFSCryptoUserType"] as? String,
+        let raw = $0["APFSCryptoUserUUID"] as? String, UUID(uuidString: raw) != nil
+      else { return false }
       return recoveryKeyUserTypes.contains(kind)
     }
   }
@@ -706,7 +710,8 @@ extension WholeDiskLayout {
   /// refuses; nothing is inferred.
   static func parse(
     disk: String, diskSize: UInt64, list: [String: Any], infos: [String: [String: Any]],
-    apfs: [String: Any], groups: [String: Any], startupContainers: Set<String> = []
+    apfs: [String: Any], groups: [String: Any],
+    checkStartupVolume: (String, String) throws -> Bool
   ) throws -> WholeDiskLayout {
     func bad(_ what: String) -> MacOSRemovalRefusal {
       MacOSRemovalRefusal(
@@ -773,10 +778,18 @@ extension WholeDiskLayout {
         return WholeDiskVolume(
           uuid: vid, name: v["Name"] as? String ?? "", roles: roles.sorted(), group: groupOf[vid])
       }
+      // Probe only after the physical store was matched to this disk. An
+      // unreadable System volume must never be treated as an unmarked one.
+      var isStartup = false
+      if parsed.contains(where: { $0.roles.contains("Update") }) {
+        for system in parsed where system.roles.contains("System") {
+          if try checkStartupVolume(system.uuid, reference) { isStartup = true }
+        }
+      }
       containers.append(
         WholeDiskContainer(
           uuid: cid, reference: reference, storeUUID: onDisk[0].uuid, volumes: parsed,
-          isStartupContainer: startupContainers.contains(cid)))
+          isStartupContainer: isStartup))
     }
     return WholeDiskLayout(
       disk: disk, diskSize: diskSize, partitions: parts.sorted { $0.offset < $1.offset },

@@ -1174,7 +1174,10 @@ extension RecoveryActions {
   }
   static func cli(_ arguments: [String]) throws {
     try recoveryOnly()
-    try run("/sbin/mount", ["-u", "-w", volume.path])
+    // Removal owns its remount, after the feature gate and only for a real run.
+    if arguments.first != "remove-macos" {
+      try run("/sbin/mount", ["-u", "-w", volume.path])
+    }
     switch arguments {
     case ["recover"]:
       let record = try installed()
