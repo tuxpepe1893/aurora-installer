@@ -330,6 +330,45 @@
       XCTAssertEqual(NativeStage1Update.decide(candidate, records: leftover), .restage)
     }
 
+    func testOwnerTemplateIsRequiredBeforeStaging() async throws {
+      let candidate = try await Self.candidate()
+      let publicKey = String(repeating: "ab", count: 32)
+      let record = [
+        "startupKeys": "owner", "ownerStage2PublicKey": publicKey,
+        "stage2Path": candidate.stage2Path,
+      ]
+      XCTAssertThrowsError(try NativeStage1Update.requireOwnerTemplate(candidate, receipt: record))
+      {
+        XCTAssertEqual($0 as? NativeStage1UpdateError, .unsupportedStage1)
+      }
+      XCTAssertNoThrow(try NativeStage1Update.requireOwnerTemplate(candidate, receipt: [:]))
+      XCTAssertThrowsError(
+        try NativeStage1Update.requireOwnerTemplate(
+          candidate, receipt: ["ownerStage2PublicKey": publicKey]))
+      var secure = candidate.machO
+      let magic = Data("AURORA-S1-KEY01\0".utf8)
+      let offset = 0x10000 + 0x1800
+      secure.replaceSubrange(offset..<(offset + magic.count), with: magic)
+      secure.replaceSubrange(
+        (offset + magic.count)..<(offset + magic.count + 4), with: [1, 0, 0, 0])
+      let plan = try await NativeESPFileTests.plan()
+      let raw = NativeMachOStage1Tests.loadable(plan.stage1)
+      let withOwner = try NativeStage1UpdateCandidate(
+        stage1: raw, machO: NativeMachOStage1Tests.object(wrapping: raw),
+        executeWindow: true, windowMilliseconds: 0, legacy: false, espUUID: Self.espUUID,
+        secureMachO: secure)
+      XCTAssertNoThrow(try NativeStage1Update.requireOwnerTemplate(withOwner, receipt: record))
+      var stale = record
+      stale["ownerStage1TemplateSHA256"] = NativeStubFileStore.hash(candidate.machO)
+      stale["stage1SHA256"] = withOwner.enrolledSHA256
+      stale["mode"] = "macho"
+      var receipt: [String: Any] = stale
+      receipt["executeWindowSize"] = ExecuteWindow.size
+      let records = NativeStage1UpdateRecords(
+        configuration: [:], manifest: [:], receipt: receipt, stage2Path: withOwner.stage2Path)
+      XCTAssertEqual(NativeStage1Update.decide(withOwner, records: records), .update)
+    }
+
     func testTheResultIsAValidTranscriptForTheApprovedPlan() async throws {
       let (base, plan) = try NativePreservedInstallJournalTests.transcript()
       let candidate = try await Self.candidate()

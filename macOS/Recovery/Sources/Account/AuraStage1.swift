@@ -171,6 +171,13 @@ public enum Stage1KeyBlock {
     (try? offset(in: Data(image))) != nil
   }
 
+  /// The distribution's optional secure object can change independently of
+  /// its standard object. Only installations using an owner key need it.
+  public static func matchesOwnerTemplate(receipt: [String: Any], sha256: String?) -> Bool {
+    guard receipt["ownerStage2PublicKey"] != nil else { return true }
+    return receipt["ownerStage1TemplateSHA256"] as? String == sha256
+  }
+
   /// Returns `image` with its key block holding `keys`, every other byte unchanged.
   public static func filled(
     _ image: Data, keys: [Data], minimumSecurityVersion: UInt32, enforce: Bool = false

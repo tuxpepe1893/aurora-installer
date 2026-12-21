@@ -568,8 +568,8 @@ enum RecoveryActions {
       AuraBootMode(recorded: config.bootMode) == selection.mode,
       "This installation uses \(config.bootMode) boot mode only.")
     // Linux's first boot reads this policy; without either key setup writes
-    // none, as before. Enforcing needs Stage 1 key-block support that this
-    // build doesn't have yet, so it's refused before any startup change.
+    // none, as before. Fresh enrollment has no verified owner-signed fallback
+    // yet, so refuse enforcement before any startup change.
     let policy = StartupSecurityPolicy.configured(
       measuredBoot: config.measuredBoot, enforce: config.secureBootEnforce)
     try check(
@@ -735,6 +735,16 @@ enum RecoveryActions {
     try record(journal.phase)
     InstallerLog.shared.persist(to: operation.appendingPathComponent("installer.log"))
     let stage1Path = operation.appendingPathComponent("stage1")
+    let hasOwnerKey = keys?.ownerPublicKey != nil
+    func enrollmentFields() throws -> [String: String] {
+      try Stage1Enrollment.fields(
+        image: enrolledStage1, object: Stage1Enrollment.object(in: operation),
+        mode: selection.mode, operation: operation.lastPathComponent,
+        installedStage2: hash(stage2), owner: hasOwnerKey)
+    }
+    // Old operations past enrollment may have already removed their staged
+    // object. A retry must still finish, without inventing evidence for it.
+    var evidence = journal.phase.needsEnrollment ? nil : try? enrollmentFields()
     do {
       try RecoveryInstallationCoordinator.run(
         phase: journal.phase, persist: record,
@@ -742,6 +752,7 @@ enum RecoveryActions {
           // Inside this block so that a refusal restores the files and clears the journal.
           try RecoveryTiming.shared.measure("stage_stage1") {
             try stageStage1(enrolledStage1, mode: selection.mode, at: stage1Path)
+            evidence = try enrollmentFields()
           }
         },
         authorizePolicy: {
@@ -794,6 +805,9 @@ enum RecoveryActions {
           }
         },
         enroll: {
+          guard let evidence, try evidence == enrollmentFields() else {
+            throw Stage1ReenrollmentError.changedImage
+          }
           progress(
             0.55, selection.mode == .macho ? slowEnrollment : "Installing the startup software")
           try RecoveryTiming.shared.measure("enroll_kmutil") {
@@ -821,6 +835,10 @@ enum RecoveryActions {
           // A later Stage 1 update fills the same keys; public keys only.
           for (key, value) in keys?.receiptFields ?? [:] { installation[key] = value }
           for (key, value) in policy?.receiptFields ?? [:] { installation[key] = value }
+          for (key, value) in evidence ?? [:] { installation[key] = value }
+          if hasOwnerKey, evidence != nil {
+            installation["ownerStage1TemplateSHA256"] = Stage1Reenrollment.secureTemplate(m)
+          }
           try RecoveryFileTransaction.write(
             try JSONSerialization.data(
               withJSONObject: installation, options: [.prettyPrinted, .sortedKeys]), to: receipt)
@@ -1138,7 +1156,8 @@ extension RecoveryActions {
 
   static func installed() throws -> [String: Any] {
     guard recovering,
-      let value = try JSONSerialization.jsonObject(with: Data(contentsOf: receipt))
+      let value = try JSONSerialization.jsonObject(
+        with: RecoveryAccountInstaller.protectedRead(receipt, limit: 65536))
         as? [String: Any],
       value["status"] as? String == "installed"
     else {
@@ -1198,6 +1217,7 @@ extension RecoveryActions {
           == record["stage1SHA256"] as? String,
         "The recovery baseline does not match the enrolled stage 1.")
       let bytes = try asset(mode.stage2Path, manifest: m)
+      try Stage1Enrollment.requireRestorableStage2(receipt: record, sha256: hash(bytes))
       var files = try RecoveryBaseline.firmware(
         manifest: m, root: payloadRoot())
       files[path] = bytes
@@ -1319,18 +1339,21 @@ extension RecoveryActions {
     let stage1 = try asset(mode.stage1Path, manifest: m)
     let raw = try asset(AuraBootMode.rawStage1Path, manifest: m)
     let stage2 = try asset(mode.stage2Path, manifest: m)
-    let target = try esp().appendingPathComponent(config.stage2Path)
+    let espRoot = try esp()
+    let target = espRoot.appendingPathComponent(config.stage2Path)
     let stage2Bytes = (try? FileManager.default.attributesOfItem(atPath: target.path))
       .flatMap { $0[.type] as? FileAttributeType == .typeRegular ? $0[.size] as? Int : nil }
     guard
       let update = try Stage1Reenrollment.verify(
         stage1: stage1, mode: mode, chipID: chip, espUUID: config.espUUID,
-        stage2Path: config.stage2Path, receipt: record, stage2Bytes: stage2Bytes)
+        stage2Path: config.stage2Path, receipt: record, stage2Bytes: stage2Bytes,
+        secureTemplateSHA256: Stage1Reenrollment.secureTemplate(m))
     else {
       InstallerLog.shared.append("This startup software is already enrolled. Nothing was changed.")
       return false
     }
-    // The new Stage 1 keeps the keys setup chose: Aurora's current ones and the owner's.
+    let installedStage2 = try Stage1Enrollment.stage2Digest(esp: espRoot, mode: mode)
+    // Resolve the key choice only from the protected Recovery record.
     let keys: StartupKeys?
     do {
       keys = try StartupKeys.recorded(
@@ -1340,7 +1363,15 @@ extension RecoveryActions {
         message:
           "This installation's startup security keys are recorded wrongly. Nothing was changed.")
     }
-    let ownKey = keys.map({ $0.owner != .aurora }) == true
+    let ownKey = keys?.ownerPublicKey != nil
+    if !ownKey {
+      guard record["ownerStage2PublicKey"] == nil, record["enrolledStage1Operation"] == nil,
+        record["ownerStage1TemplateSHA256"] == nil,
+        record["stage1SignaturePolicy"] == nil, record["stage1MinimumSecurityVersion"] == nil,
+        record["secureBootEnforce"] == nil || record["secureBootEnforce"] as? String == "off",
+        config.secureBootEnforce != true
+      else { throw Stage1ReenrollmentError.uncertainPolicy }
+    }
     let keyed: Data? =
       try ownKey ? ownerKeyStage1(manifest: m, configuredLike: stage1, mode: mode) : stage1
     guard let keyed else {
@@ -1348,8 +1379,24 @@ extension RecoveryActions {
         message: "The new startup software can't hold this Mac's own key. Nothing was changed.")
     }
     let holdsKeys = Stage1KeyBlock.isPresent(in: keyed)
-    if let keys, holdsKeys { InstallerLog.shared.append(keys.summary) }
-    let enrolledStage1 = try (holdsKeys ? keys?.filled(keyed) : nil) ?? keyed
+    let enrolledStage1: Data
+    if ownKey, let keys {
+      let previous = try Stage1Enrollment.previousOperation(record)
+      enrolledStage1 = try Stage1Enrollment.preservingOwner(
+        keyed, previous: Stage1Enrollment.object(in: state.appendingPathComponent(previous)),
+        receipt: record, expectedKeys: keys.stage1Keys, installedStage2: installedStage2,
+        requestedEnforcement: config.secureBootEnforce == true)
+      InstallerLog.shared.append(
+        "Preserving the enrolled startup keys, policy and security version.")
+    } else {
+      if let keys, holdsKeys { InstallerLog.shared.append(keys.summary) }
+      enrolledStage1 = try (holdsKeys ? keys?.filled(keyed) : nil) ?? keyed
+    }
+    if update.finishOnly, record["enrolledStage1SHA256"] != nil {
+      guard record["enrolledStage1SHA256"] as? String == hash(enrolledStage1),
+        record["installedStage2SHA256"] as? String == installedStage2
+      else { throw Stage1ReenrollmentError.changedImage }
+    }
     progress(0.15, "Checking the recovery environment")
     try run("/sbin/mount", ["-u", "-w", volume.path])
     let fm = FileManager.default
@@ -1362,11 +1409,23 @@ extension RecoveryActions {
     let stage1Path = operation.appendingPathComponent("stage1")
     let marker = volume.appendingPathComponent(".IAPhysicalMedia")
     let disabledMarker = volume.appendingPathComponent("IAPhysicalMedia-disabled.plist")
-    let completed = update.receipt(after: record, stage2SHA256: hash(stage2))
+    var completed = update.receipt(after: record, stage2SHA256: hash(stage2))
     try Stage1ReenrollmentRunner.run(
       finishOnly: update.finishOnly,
       stage: {
         try stageStage1(enrolledStage1, mode: mode, at: stage1Path)
+        let fields = try Stage1Enrollment.fields(
+          image: enrolledStage1, object: Stage1Enrollment.object(in: operation),
+          mode: mode, operation: operation.lastPathComponent,
+          installedStage2: installedStage2, owner: ownKey)
+        for (key, value) in fields { completed[key] = value }
+        if ownKey { completed["ownerStage1TemplateSHA256"] = Stage1Reenrollment.secureTemplate(m) }
+      },
+      revalidate: {
+        guard try Stage1Enrollment.stage2Digest(esp: espRoot, mode: mode) == installedStage2,
+          try hash(Stage1Enrollment.object(in: operation)) == completed["enrolledObjectSHA256"]
+            as? String
+        else { throw Stage1ReenrollmentError.changedImage }
       },
       authorizePolicy: {
         progress(0.3, "Authorizing the boot environment")
@@ -1413,7 +1472,8 @@ extension RecoveryActions {
           JSONSerialization.data(
             withJSONObject: completed, options: [.prettyPrinted, .sortedKeys]), to: receipt)
       })
-    try? fm.removeItem(at: stage1Path)
+    // Owner re-enrollment needs this protected object to preserve policy.
+    if !ownKey { try? fm.removeItem(at: stage1Path) }
     InstallerLog.shared.append(
       "Startup software updated: \(mode.rawValue) Stage 1 \(update.stage1SHA256.prefix(12)), loading \(update.stage2Path)."
     )

@@ -20,6 +20,7 @@
     case notEnoughSpace(requiredBytes: UInt64, availableBytes: UInt64)
     /// The EFI partition lacks the boot file the new Stage 1 loads.
     case missingStage2(path: String)
+    case pendingStage2Trial
 
     var summary: String {
       func megabytes(_ bytes: UInt64) -> String { "\((bytes + 999_999) / 1_000_000) MB" }
@@ -43,6 +44,8 @@
       case .missingStage2(let path):
         return "The EFI partition has no \(path) yet. Start Linux, install its updates, then "
           + "update the boot loader again."
+      case .pendingStage2Trial:
+        return "Finish the Stage 2 trial in Linux before updating the boot loader."
       }
     }
   }
@@ -214,8 +217,10 @@
     ) -> NativeStage1UpdateDecision {
       let receipt = records.receipt
       if receipt["stage1CleanupPending"] as? Bool == true { return .update }
+      let secureTemplate = candidate.secureMachO.map { NativeStubFileStore.hash($0) }
       let enrolled =
         receipt["stage1SHA256"] as? String == candidate.enrolledSHA256
+        && Stage1KeyBlock.matchesOwnerTemplate(receipt: receipt, sha256: secureTemplate)
         && receipt["stage2Path"] as? String == candidate.stage2Path
         && receipt["mode"] as? String == candidate.mode.rawValue
         // A padded mode recorded without its window was enrolled before padding.
@@ -225,6 +230,8 @@
       let modes = records.manifest["modes"] as? [String: [String: Any]]
       let staged =
         files[candidate.stage1Path]?["sha256"] as? String == candidate.enrolledSHA256
+        && (receipt["ownerStage2PublicKey"] == nil
+          || files["macho/aura-secure-boot.macho"]?["sha256"] as? String == secureTemplate)
         && files["raw/aura-raw.bin"]?["sha256"] as? String
           == NativeStubFileStore.hash(candidate.raw)
         && records.manifest["defaultMode"] as? String == candidate.mode.rawValue
@@ -232,6 +239,27 @@
         && records.stage2Path == candidate.stage2Path
       if enrolled { return staged ? .unchanged : .restage }
       return .update
+    }
+
+    /// Stop before replacing Recovery files if this release cannot preserve
+    /// the existing owner key. Recovery separately reads the enrolled policy.
+    static func requireOwnerTemplate(
+      _ candidate: NativeStage1UpdateCandidate, receipt: [String: Any]
+    ) throws {
+      guard let keys = try StartupKeys.recorded(receipt: receipt), keys.owner != .aurora else {
+        guard receipt["ownerStage2PublicKey"] == nil, receipt["enrolledStage1Operation"] == nil
+        else { throw NativeStage1UpdateError.changedInstallation }
+        return
+      }
+      guard receipt["stage2Path"] as? String == candidate.stage2Path else {
+        throw NativeStage1UpdateError.changedInstallation
+      }
+      if Stage1KeyBlock.isPresent(in: candidate.machO) { return }
+      guard let secure = candidate.secureMachO, Stage1KeyBlock.isPresent(in: secure) else {
+        throw NativeStage1UpdateError.unsupportedStage1
+      }
+      try MachOBootObject.check(secure)
+      _ = try Stage1Configuration.copied(from: candidate.machO, into: secure)
     }
 
     /// Recovery reads the whole padded object, so the volume needs room for it
@@ -550,6 +578,7 @@
         return try NativeStage1Update.transcript(
           base, planDigest: approved.planDigest, staged: nil)
       }
+      try NativeStage1Update.requireOwnerTemplate(candidate, receipt: records.receipt)
 
       // The new Stage 1 needs its Stage 2 on the ESP, written by the distribution.
       let espURL = try mounts.mounted(
@@ -557,6 +586,9 @@
       let esp = try NativeHandoffFileTree(
         espURL, protected: false, owner: owner, volumeRoot: true,
         volumeDevice: target.esp.identifier, verifyMount: environment.verifyMount)
+      guard try esp.isAbsent("aura-try"), try esp.isAbsent(candidate.stage2Path + ".next"),
+        try esp.isAbsent(candidate.stage2Path + ".next.json")
+      else { throw NativeStage1UpdateError.pendingStage2Trial }
       try NativeStage1Update.requireStage2(
         bytes: try? esp.read(candidate.stage2Path, maximum: 64 << 20).count,
         path: candidate.stage2Path)

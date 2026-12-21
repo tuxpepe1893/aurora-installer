@@ -95,7 +95,202 @@ import Foundation
     }
   }
 
+  static func ownerChecks() throws {
+    let path = AuraStage1Format.standardStage2Path
+    let owner = Data(repeating: 7, count: 32)
+    let other = Data(repeating: 9, count: 32)
+    let operation = "operation-" + UUID().uuidString
+    var template = object(carrying: raw(path: path))
+    var keys = Stage1KeyBlock.magic
+    keys.append(contentsOf: le(UInt32(1)))
+    keys.append(Data(count: Stage1KeyBlock.fieldsSize))
+    template.replaceSubrange(0x9000..<(0x9000 + keys.count), with: keys)
+    template.replaceSubrange(0x8808..<0x8810, with: "AURALOAD".utf8)
+    template.replaceSubrange(0x8818..<0x8820, with: le(UInt64(0x8000)))
+    let earlier = try Stage1KeyBlock.filled(
+      template, keys: [owner], minimumSecurityVersion: 42)
+    let active = RecoveryDigest.sha256(Data("installed".utf8))
+    let baseline = RecoveryDigest.sha256(Data("factory".utf8))
+    let original: [String: Any] = [
+      "startupKeys": "owner", "operation": "/Volumes/Aurora/State/" + operation,
+      "stage2Path": path, "stage2SHA256": baseline, "secureBootEnforce": "off",
+    ]
+    var candidate = template
+    candidate[0xA000] = 0xff
+    func preserving(
+      _ record: [String: Any], old: Data = earlier, expected: [Data] = [owner],
+      espDigest: String = active, requested: Bool = false
+    ) throws -> Data {
+      try Stage1Enrollment.preservingOwner(
+        candidate, previous: old, receipt: record, expectedKeys: expected,
+        installedStage2: espDigest, requestedEnforcement: requested)
+    }
+    let updated = try preserving(original)
+    let filled = try Stage1KeyBlock.read(updated)
+    precondition(filled?.minimumSecurityVersion == 42 && filled?.enforce == false)
+    precondition(filled?.keys == [owner] && updated[0xA000] == 0xff)
+    let fields = try Stage1Enrollment.fields(
+      image: updated, object: updated, mode: .standard, operation: operation,
+      installedStage2: active, owner: true)
+    precondition(fields["enrolledStage1SHA256"] == RecoveryDigest.sha256(updated))
+    precondition(fields["enrolledObjectSHA256"] != RecoveryDigest.sha256(template))
+    precondition(fields["installedStage2SHA256"] == active && active != baseline)
+    precondition(fields["stage1MinimumSecurityVersion"] == "42")
+    precondition(fields["stage1SignaturePolicy"] == "audit")
+    let record = original.merging(fields) { _, value in value }
+    let source = RecoveryDigest.sha256(template)
+    var existing = receipt(stage1: template, stage2Path: path, mode: "macho-standard")
+    existing["ownerStage2PublicKey"] = String(repeating: "07", count: 32)
+    existing["ownerStage1TemplateSHA256"] = source
+    let unchanged = try Stage1Reenrollment.verify(
+      stage1: template, mode: .standard, chipID: t8103, espUUID: esp, stage2Path: path,
+      receipt: existing, stage2Bytes: 10, secureTemplateSHA256: source)
+    precondition(unchanged == nil)
+    let newSource = try Stage1Reenrollment.verify(
+      stage1: template, mode: .standard, chipID: t8103, espUUID: esp, stage2Path: path,
+      receipt: existing, stage2Bytes: 10, secureTemplateSHA256: baseline)
+    precondition(newSource != nil)
+    var package = manifest(staged: template, mode: .standard, espPath: path)
+    var files = package["files"] as! [String: [String: Any]]
+    files[AuraBootMode.ownerKeyStage1Path] = ["sha256": baseline]
+    package["files"] = files
+    let pending = Stage1Reenrollment.pending(
+      receipt: existing, hasPendingInstallation: false, bootMode: "macho-standard",
+      stage2Path: path, manifest: package)
+    precondition(pending == newSource)
+    let roundTrip =
+      try JSONSerialization.jsonObject(
+        with: JSONSerialization.data(withJSONObject: record)) as! [String: Any]
+    let repeated = try preserving(roundTrip, old: updated, espDigest: baseline)
+    precondition(repeated == updated)
+    let both = try Stage1KeyBlock.filled(template, keys: [other, owner], minimumSecurityVersion: 9)
+    let bothRecord = original.merging(["startupKeys": "both"]) { _, value in value }
+    let carried = try preserving(bothRecord, old: both, expected: [other, owner])
+    let bothBlock = try Stage1KeyBlock.read(carried)
+    precondition(bothBlock?.keys == [other, owner] && bothBlock?.minimumSecurityVersion == 9)
+    refuses(.uncertainPolicy, "changed trust set") {
+      _ = try preserving(original, expected: [other])
+    }
+    refuses(.uncertainPolicy, "enforcement from configuration") {
+      _ = try preserving(original, requested: true)
+    }
+    for (name, value) in [
+      ("enrolledStage1Operation", "../" + operation), ("stage1SignaturePolicy", "enforce"),
+      ("enrolledObjectSHA256", baseline), ("installedStage2SHA256", "absent"),
+      ("stage1MinimumSecurityVersion", "1"), ("stage2Path", AuraStage1Format.confinedStage2Path),
+      ("secureBootEnforce", "on"),
+    ] {
+      var damaged = record
+      damaged[name] = value
+      refuses(.uncertainPolicy, "inconsistent \(name)") {
+        _ = try preserving(damaged, old: updated)
+      }
+    }
+    var partial = record
+    partial.removeValue(forKey: "enrolledStage1Operation")
+    refuses(.uncertainPolicy, "new receipt with missing operation") { _ = try preserving(partial) }
+    // Only prior enforcement with unchanged evidence may survive a refresh.
+    let strict = try Stage1KeyBlock.filled(
+      template, keys: [owner], minimumSecurityVersion: UInt32.max, enforce: true)
+    let unfilled = candidate
+    candidate = strict
+    refuses(.uncertainPolicy, "pre-filled template with conflicting policy") {
+      _ = try preserving(original)
+    }
+    candidate = unfilled
+    var strictRecord = original
+    strictRecord["secureBootEnforce"] = "on"
+    refuses(.uncertainPolicy, "legacy object without Stage 2 evidence") {
+      _ = try preserving(strictRecord, old: strict)
+    }
+    let strictFields = try Stage1Enrollment.fields(
+      image: strict, object: strict, mode: .standard, operation: operation,
+      installedStage2: active, owner: true)
+    strictRecord.merge(strictFields) { _, value in value }
+    let preserved = try preserving(strictRecord, old: strict)
+    let strictBlock = try Stage1KeyBlock.read(preserved)
+    precondition(strictBlock?.enforce == true && strictBlock?.minimumSecurityVersion == UInt32.max)
+    refuses(.uncertainPolicy, "different active Stage 2") {
+      _ = try preserving(strictRecord, old: strict, espDigest: baseline)
+    }
+    try Stage1Enrollment.requireRestorableStage2(receipt: [:], sha256: baseline)
+    try Stage1Enrollment.requireRestorableStage2(receipt: original, sha256: baseline)
+    try Stage1Enrollment.requireRestorableStage2(receipt: strictRecord, sha256: active)
+    refuses(.uncertainPolicy, "restoring a different Stage 2 under enforcement") {
+      try Stage1Enrollment.requireRestorableStage2(receipt: strictRecord, sha256: baseline)
+    }
+    // A real sparse file checks that the object digest includes the hole and
+    // rewritten load commands. The image digest still identifies the input.
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let espDir = root.appendingPathComponent("m1n1")
+    try fm.createDirectory(at: espDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+    let expanded = try MachOBootObject.expandExecuteWindow(updated)
+    let file = root.appendingPathComponent("stage1")
+    try expanded.write(to: file)
+    let padded = try Data(contentsOf: file, options: .alwaysMapped)
+    let paddedFields = try Stage1Enrollment.fields(
+      image: updated, object: padded, mode: .macho, operation: operation,
+      installedStage2: active, owner: true)
+    precondition(paddedFields["enrolledStage1SHA256"] == fields["enrolledStage1SHA256"])
+    precondition(paddedFields["enrolledObjectSHA256"] == RecoveryDigest.sha256(padded))
+    precondition(paddedFields["enrolledObjectSHA256"] != fields["enrolledObjectSHA256"])
+    let fromPadded = try preserving(original, old: padded)
+    precondition(fromPadded == updated)
+    let stage1Link = root.appendingPathComponent("link")
+    try fm.createSymbolicLink(at: stage1Link, withDestinationURL: root)
+    refuses(.uncertainPolicy, "symbolic link to an operation") {
+      _ = try Stage1Enrollment.object(in: stage1Link)
+    }
+    do {
+      _ = try Stage1Enrollment.fields(
+        image: updated, object: earlier, mode: .standard, operation: operation,
+        installedStage2: active, owner: true)
+      preconditionFailure("captured the wrong input to kmutil")
+    } catch Stage1ReenrollmentError.changedImage {}
+    let target = root.appendingPathComponent(path)
+    try Data("installed".utf8).write(to: target)
+    let digest = try Stage1Enrollment.stage2Digest(esp: root, mode: .standard)
+    precondition(digest == active)
+    for path in ["aura-try", path + ".next", path + ".next.json"] {
+      let pending = root.appendingPathComponent(path)
+      try Data().write(to: pending)
+      refuses(.trialPending, path) {
+        _ = try Stage1Enrollment.stage2Digest(esp: root, mode: .standard)
+      }
+      try fm.removeItem(at: pending)
+    }
+    try fm.removeItem(at: target)
+    try fm.createSymbolicLink(at: target, withDestinationURL: file)
+    refuses(.missingStage2(path: path), "symbolic link") {
+      _ = try Stage1Enrollment.stage2Digest(esp: root, mode: .standard)
+    }
+    try fm.removeItem(at: target)
+    for afterAuthorization in [false, true] {
+      var authorized = false
+      try Data("installed".utf8).write(to: target)
+      do {
+        try Stage1ReenrollmentRunner.run(
+          stage: { if !afterAuthorization { try Data("changed".utf8).write(to: target) } },
+          revalidate: {
+            guard try Stage1Enrollment.stage2Digest(esp: root, mode: .standard) == digest else {
+              throw Stage1ReenrollmentError.changedImage
+            }
+          },
+          authorizePolicy: {
+            authorized = true
+            try Data("changed".utf8).write(to: target)
+          },
+          enroll: { fatalError() }, record: { fatalError() }, finish: { fatalError() })
+        preconditionFailure("accepted an ESP change")
+      } catch Stage1ReenrollmentError.changedImage {}
+      precondition(authorized == afterAuthorization)
+    }
+  }
+
   static func main() throws {
+    try ownerChecks()
     // An Alpha 17 installation: an unpadded object that loads m1n1/boot.bin.
     let earlier = object(carrying: raw(path: "m1n1/boot.bin"))
     let staged = object(carrying: raw(path: "m1n1/boot-ctxr.bin"))
