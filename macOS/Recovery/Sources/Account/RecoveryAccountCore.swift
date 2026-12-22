@@ -304,8 +304,8 @@ public enum RecoveryAccountInstaller {
     try protectedRead(path, limit: limit, flags: O_NOFOLLOW)
   }
 
-  /// A token on another volume must not be reached through a linked directory.
-  static func readDiskToken(_ path: URL, limit: Int) throws -> Data {
+  /// A record on another volume must not be reached through a linked directory.
+  static func readConfinedRecord(_ path: URL, limit: Int) throws -> Data {
     try protectedRead(path, limit: limit, flags: O_NOFOLLOW_ANY | O_NONBLOCK)
   }
 

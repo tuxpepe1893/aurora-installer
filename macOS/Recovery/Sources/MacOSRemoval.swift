@@ -263,6 +263,14 @@ enum MacOSRemoval {
     """
   }
 
+  /// Recognized APFS recovery records. Presence alone cannot establish login.
+  static let recoveryKeyUserTypes: Set<String> = [
+    "PersonalRecovery",
+    "Personal Recovery Key",
+    "iCloudRecovery",
+    "iCloud Recovery",
+  ]
+
   /// Read the owner and recovery records from the same Data volume inventory.
   /// A recovery user can itself have VolumeOwner set, but it cannot stand in
   /// for the finalized local account. Record presence does not prove that
@@ -296,13 +304,8 @@ enum MacOSRemoval {
             CFGetTypeID(flag) == CFBooleanGetTypeID()
           else { return nil }
           localOwner = flag.boolValue
-        } else {
-          switch type {
-          case "PersonalRecovery", "Personal Recovery Key", "iCloudRecovery", "iCloud Recovery":
-            recoveryRecord = true
-          default:
-            break
-          }
+        } else if MacOSRemoval.recoveryKeyUserTypes.contains(type) {
+          recoveryRecord = true
         }
       }
       hasLocalOwner = localOwner

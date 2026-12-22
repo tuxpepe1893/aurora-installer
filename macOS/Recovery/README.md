@@ -90,7 +90,23 @@ bless --setBoot --mount "<previous default's mount point>"
 
 On M4 and later chips (padded execute-window Mach-O), append `--compress` to `kmutil configure-boot`. Do not pass `--raw` with a `.macho` boot object. Reboot normally once `kmutil configure-boot` completes. If `bputil` still reports a pairing error after `bless --setBoot`, the running 1TR belongs to another volume: with the stub still selected, shut down completely and hold the power button until Startup Options appears, then choose Options. That 1TR is the default's, which is now the stub. Select the previous default again once enrollment ends.
 
+## Checking Recovery metadata
+
+**Keep macOS.** Removing it can lock you out of Recovery. Both removal paths remain disabled pending [installer issue #423](https://github.com/aurora-silicon/aurora-installer/issues/423). See the [whole-disk design](../docs/whole-disk.md) for background.
+
+Use only an existing launcher on the intended startup volume with a Recovery build known to include this command. In that installation’s paired 1TR Terminal, substitute the actual mounted volume name in the following command. If the launcher is missing, the volume is unmounted or the build is uncertain, stop. Do not launch the installer just to add `aura` to your PATH. Installing its launcher can remount the System volume writable.
+
+```sh
+'/Volumes/<Aurora startup volume>/aura' recovery-status
+```
+
+The command reports whether the finalized System and Data account records agree, whether that System account is listed as a local APFS owner, whether the Data and Preboot disk tokens match, and which FileVault recovery record types appear on the installation’s Data volume. Each observation is independent. The command never requests credentials, prints identifiers or token values, enrolls a key, mounts or unlocks a volume, or changes the disk or boot policy.
+
+An unavailable observation means the relevant input could not be checked. For example, an unmounted Preboot volume prevents a token comparison. Leave the volumes and settings alone. Record separately whether Apple requested an account password or opened Utilities automatically. Even a complete set of observations cannot prove that a key works or that Recovery would remain usable after removal.
+
 ## Removing macOS
+
+The following design remains disabled pending the Recovery investigation.
 
 `aura remove-macos [--dry-run]`, or Utilities → Remove macOS… in the app, deletes the Mac's macOS container so Aurora can use the whole disk ([design](../docs/whole-disk.md)). Both run the same checks and deletion; the app's confirmation has Cancel as its default button. Without a finalized recovery account the removal stops first; the app offers Create Recovery Account… when none was started and Finish Recovery Account… when one needs its post-authorization pass (`aura finish-recovery-account`). It runs only in this installation's paired Recovery and only when the recovery account is finalized, is an APFS volume owner of the startup container now, and its password verifies at the prompt: with macOS gone, that account is the only owner who can change this installation's startup security. It also requires this installation as the default startup disk and Activation Lock/Find My explicitly off. `MacOSRemoval` plans from one reading of the disk (Apple's iSC first and System Recovery last, this installation found by its System volume and group, exactly one container with a full macOS), the dry run prints that plan, and the deletion asks for the phrase `remove macos and all its data`, reads the disk again, runs `diskutil apfs deleteContainer`, verifies that every other partition is unchanged and leaves `aurora/whole-disk/removed.json` on the ESP for Linux (`aurora-whole-disk claim`). `Tests/MacOSRemovalCheck.swift` covers the planner and its refusals; no deletion has run on a Mac yet.
 

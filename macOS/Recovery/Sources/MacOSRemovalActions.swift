@@ -152,7 +152,7 @@ extension RecoveryActions {
       if name == RecoveryDiskToken.fileName {
         if !RecoveryDiskToken.matches(
           database: context.database, metadata: context.metadata,
-          read: RecoveryAccountInstaller.readDiskToken)
+          read: RecoveryAccountInstaller.readConfinedRecord)
         {
           missing.append(name)
         }

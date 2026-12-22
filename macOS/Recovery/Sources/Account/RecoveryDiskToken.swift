@@ -19,12 +19,20 @@ enum RecoveryDiskToken {
   static func matches(
     database: URL, metadata: URL, read: (URL, Int) throws -> Data
   ) -> Bool {
+    compare(database: database, metadata: metadata, read: read) == .match
+  }
+
+  enum Comparison: String { case match, different, unavailable }
+
+  static func compare(
+    database: URL, metadata: URL, read: (URL, Int) throws -> Data
+  ) -> Comparison {
     guard
       let source = try? read(database.appendingPathComponent(fileName), maximumBytes),
       let original = value(in: source),
       let destination = try? read(metadata.appendingPathComponent(fileName), maximumBytes),
       let copy = value(in: destination)
-    else { return false }
-    return original == copy
+    else { return .unavailable }
+    return original == copy ? .match : .different
   }
 }
