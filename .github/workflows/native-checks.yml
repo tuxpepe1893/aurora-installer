@@ -79,7 +79,13 @@ jobs:
   macos:
     name: macOS checks
     if: ${{ (github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') }}
-    runs-on: macos-26
+    # Our own branches use a Namespace Mac while AURORA_NAMESPACE_MACOS is on; a
+    # fork's pull request always gets GitHub's. Nothing here signs or publishes.
+    runs-on: >-
+      ${{ vars.AURORA_NAMESPACE_MACOS == 'on' && github.repository == 'aurora-silicon/aurora-installer' &&
+          (github.event_name != 'pull_request' && github.event_name != 'pull_request_target' ||
+           github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) &&
+          'nscloud-macos-tahoe-arm64-6x14' || 'macos-26' }}
     # Sequential Recovery build/fixtures plus Debug and Release Swift suites take
     # 23-27 min on macos-26 and hit 30 min during release tests under runner jitter.
     timeout-minutes: 45

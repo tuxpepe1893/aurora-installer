@@ -43,7 +43,13 @@ concurrency:
 jobs:
   matrix:
     name: Conformance matrix
-    runs-on: macos-26
+    # Our own branches use a Namespace Mac while AURORA_NAMESPACE_MACOS is on; a
+    # fork's pull request always gets GitHub's. Nothing here signs or publishes.
+    runs-on: >-
+      ${{ vars.AURORA_NAMESPACE_MACOS == 'on' && github.repository == 'aurora-silicon/aurora-installer' &&
+          (github.event_name != 'pull_request' && github.event_name != 'pull_request_target' ||
+           github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) &&
+          'nscloud-macos-tahoe-arm64-6x14' || 'macos-26' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
