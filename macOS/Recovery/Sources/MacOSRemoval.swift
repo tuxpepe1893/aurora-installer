@@ -137,6 +137,9 @@ struct MacOSRemovalPlan: Equatable {
   let espUUID: String
   /// Other startup containers kept (for example a firmware slot).
   let otherStartupContainers: [WholeDiskContainer]
+  /// Retain APFS identities as well as GPT identities. A partition can stay
+  /// in place while the container or its Recovery volume changes.
+  let retainedRecovery: [String: String]
 }
 
 struct MacOSRemovalRefusal: Error, LocalizedError, Equatable {
@@ -428,7 +431,67 @@ enum MacOSRemoval {
     return MacOSRemovalPlan(
       disk: layout.disk, macOS: target, partition: partition,
       kept: parts.filter { $0.uuid != partition.uuid }, installationStoreUUID: ownStore.uuid,
-      espUUID: installation.espUUID, otherStartupContainers: otherStartup)
+      espUUID: installation.espUUID, otherStartupContainers: otherStartup,
+      retainedRecovery: try recoveryIdentities(layout, startup: ownStore.uuid))
+  }
+
+  /// Bind both retained Recovery volumes to their own physical stores.
+  /// diskutil can renumber synthesized disks. BSD names and display names
+  /// are not stable identifiers. This does not establish owner access.
+  private static func recoveryIdentities(_ layout: WholeDiskLayout, startup: String) throws
+    -> [String: String]
+  {
+    let failure = MacOSRemovalRefusal(
+      message: "Couldn’t uniquely identify Apple System Recovery and Aurora’s paired Recovery.")
+    let fallback = layout.partitions.filter { $0.type == "Apple_APFS_Recovery" }
+    guard fallback.count == 1, fallback[0].uuid != startup,
+      layout.partitions.filter({ $0.uuid == startup && $0.type == "Apple_APFS" }).count == 1
+    else { throw failure }
+
+    let volumes = layout.containers.flatMap(\.volumes)
+    let ids = (layout.partitions.map(\.uuid) + layout.containers.map(\.uuid) + volumes.map(\.uuid))
+      .map { $0.uppercased() }
+    let groups = volumes.compactMap(\.group).map { $0.uppercased() }
+    func valid(_ id: String) -> Bool {
+      UUID(uuidString: id)?.uuidString == id && id != "00000000-0000-0000-0000-000000000000"
+    }
+    var result = [String: String]()
+    for (role, store) in [("system", fallback[0].uuid), ("aurora", startup)] {
+      let matches = layout.containers.filter { $0.storeUUID == store }
+      guard matches.count == 1, let container = matches.first else { throw failure }
+      func only(_ role: String) throws -> WholeDiskVolume {
+        let matches = container.volumes.filter { $0.roles.contains(role) }
+        guard matches.count == 1, let volume = matches.first, volume.roles == [role] else {
+          throw failure
+        }
+        return volume
+      }
+      let recovery = try only("Recovery")
+      guard recovery.group == nil else { throw failure }
+      var fields = ["Store": store, "Container": container.uuid, "Volume": recovery.uuid]
+      if store == startup {
+        // The paired environment also depends on this System/Data group
+        // and its Preboot records. Some Macs use the Data UUID as the group.
+        let system = try only("System")
+        let data = try only("Data")
+        let preboot = try only("Preboot")
+        guard let group = system.group, valid(group), data.group == group, preboot.group == nil,
+          groups.filter({ $0 == group }).count == 2,
+          group == data.uuid || !ids.contains(group)
+        else { throw failure }
+        result["auroraGroup"] = group
+        fields["System"] = system.uuid
+        fields["Data"] = data.uuid
+        fields["Preboot"] = preboot.uuid
+      }
+      for (field, identifier) in fields {
+        guard valid(identifier), ids.filter({ $0 == identifier }).count == 1,
+          !groups.contains(identifier) || (field == "Data" && identifier == result["auroraGroup"])
+        else { throw failure }
+        result[role + field] = identifier
+      }
+    }
+    return result
   }
 
   /// A second reading of the disk must equal the planned one before deletion.
@@ -461,6 +524,15 @@ enum MacOSRemoval {
       throw MacOSRemovalRefusal(
         message:
           "The partitions that had to stay changed during removal. Don’t restart; save the Installer Log."
+      )
+    }
+    guard
+      (try? recoveryIdentities(layout, startup: plan.installationStoreUUID))
+        == plan.retainedRecovery
+    else {
+      throw MacOSRemovalRefusal(
+        message:
+          "A retained Recovery identity is missing or changed. Don’t restart. Save the Installer Log."
       )
     }
   }
@@ -540,6 +612,7 @@ enum MacOSRemoval {
     var journal = claimRecord(plan, removedAt: removedAt)
     journal["phase"] = "deleting"
     journal["disk"] = plan.disk
+    journal["retainedRecovery"] = plan.retainedRecovery
     journal["kept"] = plan.kept.map { part -> [String: Any] in
       ["uuid": part.uuid, "type": part.type, "offset": part.offset, "size": part.size]
     }
@@ -712,9 +785,26 @@ enum MacOSRemoval {
       parts.contains(where: { $0.type == "Apple_APFS" && $0.uuid == own[0].storeUUID }),
       parts.contains(where: { $0.type == "EFI" && $0.uuid == installation.espUUID })
     else { throw refuse("doesn’t match the disk") }
+    // Never fill in an older journal from the disk it is meant to verify.
+    guard let reviewed = journal["retainedRecovery"] as? [String: String] else {
+      throw refuse("has no retained Recovery identities for automatic resume")
+    }
+    guard (try? recoveryIdentities(layout, startup: own[0].storeUUID)) == reviewed
+    else { throw refuse("doesn’t match the retained Recovery identities") }
     if phase == "complete" {
-      // Linux may already have moved the kept partitions and grown the root.
+      // Linux can move Aurora and grow the root. The two Apple partitions
+      // at the outer edges must retain their original identities and extents.
       guard partition == nil, target == nil else { throw refuse("doesn’t match the disk") }
+      guard let kept = journal["kept"] as? [[String: Any]], let first = parts.first,
+        let last = parts.last
+      else { throw refuse("is incomplete") }
+      for (part, type) in [(first, "Apple_APFS_ISC"), (last, "Apple_APFS_Recovery")] {
+        let saved = kept.filter { $0["type"] as? String == type }
+        guard part.type == type, parts.filter({ $0.type == type }).count == 1,
+          saved.count == 1, let entry = saved.first, entry["uuid"] as? String == part.uuid,
+          diskInteger(entry["offset"]) == part.offset, diskInteger(entry["size"]) == part.size
+        else { throw refuse("doesn’t match the retained Apple partitions") }
+      }
       return .complete
     }
     guard journal["disk"] as? String == layout.disk,
