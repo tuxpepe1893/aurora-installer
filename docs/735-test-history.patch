@@ -1,0 +1,652 @@
+From 25b40830cc71fda17d1e198423d99a855d6d4269 Mon Sep 17 00:00:00 2001
+From: David Tal <95068538+tuxpepe1893@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:20:55 +0200
+Subject: [PATCH] tests: release completed fresh install replays on small
+ scratch disks
+
+A successful resume used to keep its boot, root and disk images through the remaining cases. Free each after recording its verified result. Require a new case directory first so cleanup cannot consume an existing fixture.
+
+Signed-off-by: David Tal <95068538+tuxpepe1893@users.noreply.github.com>
+---
+ tools/whole-disk/fresh-install-test.py | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/tools/whole-disk/fresh-install-test.py b/tools/whole-disk/fresh-install-test.py
+index d04bfe30..c0f0660d 100644
+--- a/tools/whole-disk/fresh-install-test.py
++++ b/tools/whole-disk/fresh-install-test.py
+@@ -42,7 +42,7 @@ def fail(msg):
+ 
+ def setup(workdir, name, lba):
+     d = os.path.join(workdir, name)
+-    os.makedirs(d, exist_ok=True)
++    os.makedirs(d)
+     disk = fit.Disk(os.path.join(d, "disk.img"), lba)
+     state = {"kinds": {}}
+     for _, x in disk.entries():
+@@ -310,6 +310,7 @@ def main():
+                         "lost": "with every journal gone"}[how]
+                 lines.append(f"stopped right after {word}, resumed {what}: same layout, "
+                              f"macOS deleted once ({len(log)} commands)")
++                cleanup_case(d)
+                 continue
+             # A partition on the disk that no journal says this installation
+             # made is never written: refused, nothing run.
+From baa6d1415b9c8abd8eb71eeb1abf3b4218d9f4f5 Mon Sep 17 00:00:00 2001
+From: David Tal <95068538+tuxpepe1893@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:20:52 +0200
+Subject: [PATCH] tests: stop fresh disk replay when a Swift check fails to
+ build
+
+The inner Bash runner kept going when swiftc failed on the left of
+an && list. An incomplete test run could return success.
+
+Compile and execute each of the four checks on separate lines so
+errexit applies to both. Injecting a compiler failure for any of the
+four checks now stops the runner at that command.
+
+Signed-off-by: David Tal <95068538+tuxpepe1893@users.noreply.github.com>
+---
+ tools/whole-disk/fresh-test.sh | 14 +++++++++-----
+ 1 file changed, 9 insertions(+), 5 deletions(-)
+
+diff --git a/tools/whole-disk/fresh-test.sh b/tools/whole-disk/fresh-test.sh
+index efca179a..6571814a 100755
+--- a/tools/whole-disk/fresh-test.sh
++++ b/tools/whole-disk/fresh-test.sh
+@@ -37,18 +37,22 @@ docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$rec":/src:ro -v "$root/
+ set -e
+ s="Sources/InstallBootMode.swift Sources/MacOSRemovalFeature.swift Sources/MacOSRemoval.swift Sources/FreshWholeDisk.swift"
+ e=Sources/EnrollmentGate.swift
+-swiftc $s Tests/FreshWholeDiskCheck.swift -o /out/fresh-check && /out/fresh-check
+-swiftc $s $e Sources/FreshWholeDiskInstall.swift Tests/FreshWholeDiskGateCheck.swift -o /out/fresh-gate-check && /out/fresh-gate-check
+-swiftc $s Tests/MacOSRemovalCheck.swift -o /out/removal-check && /out/removal-check
++swiftc $s Tests/FreshWholeDiskCheck.swift -o /out/fresh-check
++/out/fresh-check
++swiftc $s $e Sources/FreshWholeDiskInstall.swift Tests/FreshWholeDiskGateCheck.swift -o /out/fresh-gate-check
++/out/fresh-gate-check
++swiftc $s Tests/MacOSRemovalCheck.swift -o /out/removal-check
++/out/removal-check
+ swiftc -O -parse-as-library -static-stdlib $s Tools/FreshWholeDiskTool.swift -o /out/fresh-whole-disk-tool
+ clang -c -O1 -Wall -Wextra -Werror Tests/Linux/shim.c -o /out/startup-shim.o
+ stage2="Sources/Account/RecoveryDigest.swift Sources/RestoreImageKey.swift Tests/Linux/RestoreImageKeyAgreement.swift Sources/RestoreImageMember.swift Sources/RestoreImageDirectory.swift Sources/RestoreImageStream.swift Sources/RestoreImageArchive.swift Sources/RestoreImageResourceFork.swift Sources/RestoreImageStubPlan.swift Sources/RestoreImageStubFiles.swift"
+ fresh="$s $e Sources/FreshWholeDiskInstall.swift Sources/FreshStartupContainer.swift Sources/FreshStartupFiles.swift Sources/RestoreImageSource.swift Sources/FreshStartupInstall.swift Sources/FreshFirstOwner.swift"
+ swiftc -O -parse-as-library -static-stdlib -D FRESH_WHOLE_DISK_TEST -I Tests/Linux -I Compression/include $fresh $stage2 Tools/FreshStartupTool.swift /out/startup-shim.o -Xlinker -l:libcrypto.so.3 -o /out/aurora-fresh-startup-test
+ payload="$fresh $stage2 Sources/Account/AuraStage1.swift Sources/FreshPayload.swift Sources/FreshPayloadInstall.swift"
+-# The disk stage checks the later stages’ inputs before it deletes macOS, so it links them.
++# Link the later stages so the disk stage can check their inputs before removal.
+ swiftc -O -parse-as-library -static-stdlib -D FRESH_WHOLE_DISK_TEST -I Tests/Linux -I Compression/include $payload Sources/FreshHardware.swift Sources/FreshPreflight.swift Tools/FreshWholeDiskInstallTool.swift /out/startup-shim.o -Xlinker -l:libcrypto.so.3 -o /out/aurora-fresh-install-test
+-swiftc -O -parse-as-library -static-stdlib -I Tests/Linux -I Compression/include $payload Tests/FreshPayloadCheck.swift /out/startup-shim.o -Xlinker -l:libcrypto.so.3 -o /out/fresh-payload-check && /out/fresh-payload-check
++swiftc -O -parse-as-library -static-stdlib -I Tests/Linux -I Compression/include $payload Tests/FreshPayloadCheck.swift /out/startup-shim.o -Xlinker -l:libcrypto.so.3 -o /out/fresh-payload-check
++/out/fresh-payload-check
+ swiftc -O -parse-as-library -static-stdlib -D FRESH_WHOLE_DISK_TEST -I Tests/Linux -I Compression/include $payload Sources/FreshHardware.swift Tools/FreshPayloadTool.swift /out/startup-shim.o -Xlinker -l:libcrypto.so.3 -o /out/aurora-fresh-payload-test'
+ fresh_python -m unittest discover -s tests -p 'test_whole_disk.py'
+ fresh_python tools/whole-disk/fresh-image-test.py /out/fresh-whole-disk-tool "$gpt_in_container" /out/img
+From 4b077b2fa2f7b3dd325b1605a4d66073ce6cf411 Mon Sep 17 00:00:00 2001
+From: David Tal <95068538+tuxpepe1893@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:20:52 +0200
+Subject: [PATCH] tests: round-trip the fresh removal fixture through diskutil
+
+Derive the designated store, partition UUID and size from the same
+partition records as diskutil info. Give each APFS group listing its
+own container identity and check the parsed layout before exercising
+the macOS removal refusal.
+
+This leaves the normal build gate and production code untouched.
+
+Signed-off-by: David Tal <95068538+tuxpepe1893@users.noreply.github.com>
+---
+ .../Tests/FreshWholeDiskGateCheck.swift       | 46 +++++++++----------
+ 1 file changed, 23 insertions(+), 23 deletions(-)
+
+diff --git a/macOS/Recovery/Tests/FreshWholeDiskGateCheck.swift b/macOS/Recovery/Tests/FreshWholeDiskGateCheck.swift
+index 76c1ecb9..05f8a1ac 100644
+--- a/macOS/Recovery/Tests/FreshWholeDiskGateCheck.swift
++++ b/macOS/Recovery/Tests/FreshWholeDiskGateCheck.swift
+@@ -101,33 +101,31 @@ import Foundation
+         ] as [String: Any]
+       }
+     }
+-    var containers = [[String: Any]]()
+-    for (container, part) in [
+-      (iscContainer, isc), (macOS, macOSPart), (sfrContainer, sfr),
+-    ] {
+-      let object: [String: Any] = [
+-        "APFSContainerUUID": container.uuid, "ContainerReference": container.reference,
+-        "PhysicalStores": [["DeviceIdentifier": part.identifier] as [String: Any]],
+-        "Volumes": volumes(container),
++    let containers: [[String: Any]] = layout.containers.map { c in
++      guard let store = layout.partitions.first(where: { $0.uuid == c.storeUUID }) else {
++        fatalError("fixture has no physical store for \(c.reference)")
++      }
++      let physicalStore: [String: Any] = [
++        "DeviceIdentifier": store.identifier, "DiskUUID": store.uuid,
++        "Size": NSNumber(value: store.size),
++      ]
++      return [
++        "APFSContainerUUID": c.uuid, "ContainerReference": c.reference,
++        "DesignatedPhysicalStore": store.identifier, "PhysicalStores": [physicalStore],
++        "Volumes": volumes(c),
+       ]
+-      containers.append(object)
+     }
+     let apfsObject: [String: Any] = ["Containers": containers]
+     let apfs = try plist("apfs.plist", apfsObject)
+-    let groupVolumes: [[String: Any]] = [
+-      ["DiskUUID": macOS.volumes[0].uuid], ["DiskUUID": macOS.volumes[1].uuid],
+-    ]
+-    let groupObject: [String: Any] = [
+-      "VolumeGroups": [
+-        [
+-          "APFSVolumeGroupUUID": macGroup, "Volumes": groupVolumes,
+-        ] as [String: Any]
+-      ] as [[String: Any]]
+-    ]
+-    let groupsObject: [String: Any] = [
+-      "Containers": [groupObject] as [[String: Any]]
+-    ]
+-    let groups = try plist("groups.plist", groupsObject)
++    let listings: [[String: Any]] = layout.containers.map { c in
++      let members = c.volumes.filter { $0.group == macGroup }.map { ["DiskUUID": $0.uuid] }
++      let groups: [[String: Any]] =
++        members.isEmpty ? [] : [["APFSVolumeGroupUUID": macGroup, "Volumes": members]]
++      return [
++        "APFSContainerUUID": c.uuid, "ContainerReference": c.reference, "VolumeGroups": groups,
++      ]
++    }
++    let groups = try plist("groups.plist", ["Containers": listings])
+     let calls = work.appendingPathComponent("calls.log").path
+     let script = work.appendingPathComponent("diskutil")
+     let scriptText = """
+@@ -149,6 +147,8 @@ import Foundation
+       [.posixPermissions: 0o755], ofItemAtPath: script.path)
+     var tools = FreshWholeDiskTools()
+     tools.diskutil = script.path
++    let observed = try FreshWholeDiskInstall.read(layout.disk, tools: tools)
++    precondition(observed == layout, "stand-in diskutil must reproduce the planned layout")
+     let journal = work.appendingPathComponent("journal.json")
+     do {
+       _ = try FreshWholeDiskInstall.install(
+From d21bdfce4e43ccc2acfe91779c800e2470a49f31 Mon Sep 17 00:00:00 2001
+From: David Tal <95068538+tuxpepe1893@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:23:25 +0200
+Subject: [PATCH] recovery: share startup marker checks with the fresh disk
+ reader
+
+When combining #724 and #735 the fresh reader needs a startup
+volume probe. Use the same System identity and mount checks as the
+installed Recovery path. A read error must stop the review.
+
+Exercise both markers, a read-only mount, unreadable metadata and
+a changed mount identity. Update the replay to expect a refusal
+when Activation Lock status is missing, as required by #724.
+
+Keep the #423 removal hold in place.
+
+Signed-off-by: David Tal <95068538+tuxpepe1893@users.noreply.github.com>
+---
+ .../Sources/FreshWholeDiskInstall.swift       | 27 ++++++++--
+ macOS/Recovery/Sources/MacOSRemoval.swift     | 32 ++++++++++++
+ .../Sources/MacOSRemovalActions.swift         | 26 ++--------
+ .../Tests/FreshWholeDiskGateCheck.swift       | 51 +++++++++++++++++++
+ tools/whole-disk/fresh-install-test.py        |  9 ++--
+ tools/whole-disk/fresh_fake_diskutil.py       | 14 +++--
+ 6 files changed, 124 insertions(+), 35 deletions(-)
+
+diff --git a/macOS/Recovery/Sources/FreshWholeDiskInstall.swift b/macOS/Recovery/Sources/FreshWholeDiskInstall.swift
+index 0731da26..4bb85c99 100644
+--- a/macOS/Recovery/Sources/FreshWholeDiskInstall.swift
++++ b/macOS/Recovery/Sources/FreshWholeDiskInstall.swift
+@@ -319,7 +319,26 @@ enum FreshWholeDiskInstall {
+     return try WholeDiskLayout.parse(
+       disk: disk, diskSize: size, list: list, infos: infos,
+       apfs: plist(run(tools.diskutil, ["apfs", "list", "-plist"])),
+-      groups: plist(run(tools.diskutil, ["apfs", "listVolumeGroups", "-plist"])))
++      groups: plist(run(tools.diskutil, ["apfs", "listVolumeGroups", "-plist"])),
++      checkStartupVolume: { id, container in
++        do {
++          return try WholeDiskLayout.isAuroraStartupVolume(
++            id, container: container,
++            disk: { try plist(run(tools.diskutil, ["info", "-plist", $0], timeout: 30)) },
++            mountReadOnly: { _ = try run(tools.diskutil, ["mount", "readOnly", $0], timeout: 30) },
++            entryExists: { url in
++              var info = stat()
++              if lstat(url.path, &info) == 0 { return true }
++              if errno == ENOENT { return false }
++              throw failure("Couldn’t inspect \(url.lastPathComponent).")
++            })
++        } catch {
++          throw FreshWholeDiskRefusal(
++            message:
++              "The System volume couldn’t be checked for Aurora startup files. Nothing was changed."
++          )
++        }
++      })
+   }
+ 
+   // MARK: Journal
+@@ -782,9 +801,7 @@ enum FreshWholeDiskInstall {
+   /// (`MacOSRemovalActions.findMyEnabled`): refuse when the firmware
+   /// variables can't be read, while NVRAM holds a Find My token, or when
+   /// `system_profiler` reports Activation Lock as anything but disabled. A
+-  /// recoveryOS without `system_profiler`, or whose hardware profile has no
+-  /// Activation Lock entry, is decided by NVRAM alone; a `system_profiler`
+-  /// that is there but fails, hangs or prints something unreadable refuses.
++  /// recoveryOS without an explicit disabled status also refuses.
+   static func refuseWithFindMy(tools: FreshWholeDiskTools) throws {
+     guard let data = try? run(tools.nvram, ["-x", "-p"]),
+       let values = try? PropertyListSerialization.propertyList(from: data, format: nil)
+@@ -812,7 +829,7 @@ enum FreshWholeDiskInstall {
+     if MacOSRemoval.activationLockBlocked(nvram: values, hardwareProfile: hardwareProfile) {
+       throw FreshWholeDiskRefusal(
+         message:
+-          "Find My is on for this Mac. Turn it off in macOS (System Settings → your name → iCloud → Find My Mac) or remove this Mac at icloud.com/find first: once macOS is gone, restoring this Mac would need that Apple Account. Nothing was changed."
++          "Find My is on or Activation Lock couldn’t be confirmed off. Check Find My in macOS (System Settings → your name → iCloud → Find My Mac) before trying again. Nothing was changed."
+       )
+     }
+   }
+diff --git a/macOS/Recovery/Sources/MacOSRemoval.swift b/macOS/Recovery/Sources/MacOSRemoval.swift
+index a92be7d9..cd28d50c 100644
+--- a/macOS/Recovery/Sources/MacOSRemoval.swift
++++ b/macOS/Recovery/Sources/MacOSRemoval.swift
+@@ -758,6 +758,38 @@ enum MacOSRemoval {
+ }
+ 
+ extension WholeDiskLayout {
++  /// Bind both marker checks to the expected System volume and container.
++  /// A disappearing mount could otherwise turn an unreadable marker into ENOENT.
++  static func isAuroraStartupVolume(
++    _ id: String, container: String, disk: (String) throws -> [String: Any],
++    mountReadOnly: (String) throws -> Void, entryExists: (URL) throws -> Bool
++  ) throws -> Bool {
++    func verify(_ info: [String: Any]) throws {
++      guard (info["VolumeUUID"] as? String)?.uppercased() == id,
++        info["APFSContainerReference"] as? String == container
++      else {
++        throw MacOSRemovalRefusal(
++          message: "The System volume being checked doesn’t match its APFS container.")
++      }
++    }
++    var info = try disk(id)
++    try verify(info)
++    if (info["MountPoint"] as? String)?.isEmpty != false {
++      try mountReadOnly(id)
++      info = try disk(id)
++      try verify(info)
++    }
++    guard let mount = info["MountPoint"] as? String, mount.hasPrefix("/") else {
++      throw MacOSRemovalRefusal(message: "The System volume couldn’t be mounted for review.")
++    }
++    try verify(disk(mount))
++    let root = URL(fileURLWithPath: mount, isDirectory: true)
++    let markers = ["Aurora/Recovery/State/installation.json", "Finish Installation.app"]
++    let marked = try markers.contains { try entryExists(root.appendingPathComponent($0)) }
++    try verify(disk(mount))
++    return marked
++  }
++
+   /// Builds the layout from diskutil's own listings: `list -plist internal
+   /// physical`, `info -plist` of every partition of `disk`, `apfs list -plist`
+   /// and `apfs listVolumeGroups -plist`. Any missing or contradictory field
+diff --git a/macOS/Recovery/Sources/MacOSRemovalActions.swift b/macOS/Recovery/Sources/MacOSRemovalActions.swift
+index e98160be..5c543bca 100644
+--- a/macOS/Recovery/Sources/MacOSRemovalActions.swift
++++ b/macOS/Recovery/Sources/MacOSRemovalActions.swift
+@@ -73,28 +73,10 @@ extension RecoveryActions {
+   /// A mount disappearing halfway through a probe would also give ENOENT.
+   private static func isAuroraStartupVolume(_ id: String, container: String) throws -> Bool {
+     if id == systemUUID { return true }
+-    func verify(_ info: [String: Any]) throws {
+-      try check(
+-        (info["VolumeUUID"] as? String)?.uppercased() == id
+-          && info["APFSContainerReference"] as? String == container,
+-        "The System volume being checked doesn’t match its APFS container.")
+-    }
+-    var info = try disk(id)
+-    try verify(info)
+-    if (info["MountPoint"] as? String)?.isEmpty != false {
+-      try run("/usr/sbin/diskutil", ["mount", "readOnly", id], timeout: 30)
+-      info = try disk(id)
+-      try verify(info)
+-    }
+-    guard let mount = info["MountPoint"] as? String, mount.hasPrefix("/") else {
+-      throw RecoveryFailure(message: "The System volume couldn’t be mounted for review.")
+-    }
+-    try verify(disk(mount))
+-    let root = URL(fileURLWithPath: mount, isDirectory: true)
+-    let markers = ["Aurora/Recovery/State/installation.json", "Finish Installation.app"]
+-    let marked = try markers.contains { try entryExists(root.appendingPathComponent($0)) }
+-    try verify(disk(mount))
+-    return marked
++    return try WholeDiskLayout.isAuroraStartupVolume(
++      id, container: container, disk: disk,
++      mountReadOnly: { _ = try run("/usr/sbin/diskutil", ["mount", "readOnly", $0], timeout: 30) },
++      entryExists: entryExists)
+   }
+ 
+   /// Find My / Activation Lock keeps Activation Lock on this Mac after macOS
+diff --git a/macOS/Recovery/Tests/FreshWholeDiskGateCheck.swift b/macOS/Recovery/Tests/FreshWholeDiskGateCheck.swift
+index 05f8a1ac..5413a2c0 100644
+--- a/macOS/Recovery/Tests/FreshWholeDiskGateCheck.swift
++++ b/macOS/Recovery/Tests/FreshWholeDiskGateCheck.swift
+@@ -126,6 +126,16 @@ import Foundation
+       ]
+     }
+     let groups = try plist("groups.plist", ["Containers": listings])
++    let system = macOS.volumes[0].uuid
++    let root = work.appendingPathComponent("Test System", isDirectory: true)
++    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
++    func volumeInfo(_ name: String, _ mount: String, _ container: String) throws -> String {
++      try plist(
++        name, ["VolumeUUID": system, "APFSContainerReference": container, "MountPoint": mount])
++    }
++    let unmounted = try volumeInfo("unmounted.plist", "", macOS.reference)
++    let mounted = try volumeInfo("mounted.plist", root.path, macOS.reference)
++    let changed = try volumeInfo("changed.plist", root.path, sfrContainer.reference)
+     let calls = work.appendingPathComponent("calls.log").path
+     let script = work.appendingPathComponent("diskutil")
+     let scriptText = """
+@@ -137,6 +147,12 @@ import Foundation
+         'info -plist disk0s1') cat '\(info1)' ;;
+         'info -plist disk0s2') cat '\(info2)' ;;
+         'info -plist disk0s3') cat '\(info3)' ;;
++        'info -plist \(system)')
++          if [ -f '\(work.path)/mounted' ]; then cat '\(mounted)'; else cat '\(unmounted)'; fi ;;
++        'mount readOnly \(system)') : > '\(work.path)/mounted' ;;
++        'info -plist \(root.path)')
++          if [ -f '\(work.path)/changed' ]; then cat '\(changed)'; else cat '\(mounted)'; fi
++          if [ -f '\(work.path)/drift' ]; then : > '\(work.path)/changed'; fi ;;
+         'apfs list -plist') cat '\(apfs)' ;;
+         'apfs listVolumeGroups -plist') cat '\(groups)' ;;
+         *) echo "unexpected diskutil $*" >&2; exit 1 ;;
+@@ -149,6 +165,9 @@ import Foundation
+     tools.diskutil = script.path
+     let observed = try FreshWholeDiskInstall.read(layout.disk, tools: tools)
+     precondition(observed == layout, "stand-in diskutil must reproduce the planned layout")
++    let probes = (try String(contentsOfFile: calls, encoding: .utf8)).split(separator: "\n")
++    precondition(probes.filter { $0 == "mount readOnly \(system)" }.count == 1)
++    precondition(probes.filter { $0 == "info -plist \(root.path)" }.count == 2)
+     let journal = work.appendingPathComponent("journal.json")
+     do {
+       _ = try FreshWholeDiskInstall.install(
+@@ -162,6 +181,38 @@ import Foundation
+     } catch let refusal as FreshWholeDiskRefusal {
+       precondition(refusal.message == MacOSRemoval.disabledMessage)
+     }
++    // Neither kind of Aurora marker may be mistaken for a clean macOS installation.
++    for name in ["Finish Installation.app", "Aurora/Recovery/State/installation.json"] {
++      let marker = root.appendingPathComponent(name)
++      try FileManager.default.createDirectory(
++        at: marker.deletingLastPathComponent(), withIntermediateDirectories: true)
++      try Data().write(to: marker)
++      let marked = try FreshWholeDiskInstall.read(layout.disk, tools: tools)
++      precondition(marked.containers.contains { $0.uuid == macOS.uuid && $0.isStartupContainer })
++      do {
++        _ = try FreshWholeDisk.plan(marked, request: request)
++        fatalError("an Aurora startup container must not be offered for removal")
++      } catch is FreshWholeDiskRefusal {}
++      try FileManager.default.removeItem(at: marker)
++    }
++
++    func expectProbeRefusal() throws {
++      do {
++        _ = try FreshWholeDiskInstall.read(layout.disk, tools: tools)
++        fatalError("a failed marker check must stop the fresh installer")
++      } catch is FreshWholeDiskRefusal {}
++    }
++    // A path component that is a file returns ENOTDIR, not ENOENT.
++    let aurora = root.appendingPathComponent("Aurora")
++    try FileManager.default.removeItem(at: aurora)
++    try Data().write(to: aurora)
++    try expectProbeRefusal()
++    try FileManager.default.removeItem(at: aurora)
++    // The same mount path reports a different container after the marker reads.
++    try Data().write(to: work.appendingPathComponent("drift"))
++    try expectProbeRefusal()
++    precondition(
++      FileManager.default.fileExists(atPath: work.appendingPathComponent("changed").path))
+     precondition(!FileManager.default.fileExists(atPath: journal.path))
+     let ran = (try String(contentsOfFile: calls, encoding: .utf8)).split(separator: "\n")
+     precondition(!ran.contains { $0.contains("deleteContainer") })
+diff --git a/tools/whole-disk/fresh-install-test.py b/tools/whole-disk/fresh-install-test.py
+index 7ee557ea..7ca01963 100644
+--- a/tools/whole-disk/fresh-install-test.py
++++ b/tools/whole-disk/fresh-install-test.py
+@@ -354,18 +354,19 @@ def main():
+         lines.append(f"{label}: refused before the phrase (exit 2), no command run")
+         cleanup_case(d)
+ 
+-    # A recoveryOS whose hardware profile has no Activation Lock entry, or that
+-    # has no system_profiler at all, is decided by its firmware variables.
++    # Clean NVRAM alone cannot establish that Activation Lock is disabled.
+     for label in ("Activation Lock status missing", "no system_profiler"):
+         d, disk = setup(workdir, "nvram-only-" + label.replace(" ", "-"), lba)
+         if label == "no system_profiler":
+             os.unlink(os.path.join(d, "tools", "system_profiler"))
+         else:
+             set_state(d, "activationLock", "")
++        before = disk.pread(0, 8 * SS)
+         p = install(binary, d, disk)
+-        if p.returncode:
++        if p.returncode != 2 or disk.pread(0, 8 * SS) != before or state(d).get("log") \
++                or "Activation Lock" not in p.stderr or "to continue" in p.stdout:
+             fail(f"{label}: {p.returncode} {p.stdout} {p.stderr}")
+-        lines.append(f"{label}: decided by NVRAM, installs")
++        lines.append(f"{label}: refused before the phrase (exit 2), no command run")
+         cleanup_case(d)
+ 
+     # A wrong digest stops before the journal marks root as written.
+diff --git a/tools/whole-disk/fresh_fake_diskutil.py b/tools/whole-disk/fresh_fake_diskutil.py
+index 6dfcd694..e2e78e57 100644
+--- a/tools/whole-disk/fresh_fake_diskutil.py
++++ b/tools/whole-disk/fresh_fake_diskutil.py
+@@ -2,8 +2,8 @@
+ """A stand-in for diskutil, newfs_msdos, nvram and bputil on one disk image,
+ for fresh-install-test.py. Only what aurora-fresh-install calls:
+ 
+-  diskutil list -plist disk0 | info -plist (ID | VOLUME-UUID) | apfs list -plist
+-           apfs listVolumeGroups -plist | apfs deleteContainer REF | mount VOLUME-UUID
++  diskutil list -plist disk0 | info -plist (ID | VOLUME-UUID | MOUNTPOINT) | apfs list -plist
++           apfs listVolumeGroups -plist | apfs deleteContainer REF | mount [readOnly] VOLUME-UUID
+            addPartition PREDECESSOR (apfs LABEL | %EFI% %noformat% | %Linux% %noformat%) BYTES
+            apfs changeVolumeRole DEVICE D | rename DEVICE NAME
+            apfs addVolume REF apfs NAME -role S|B|R [-groupWith DEVICE]
+@@ -230,19 +230,25 @@ def main():
+                 return ident, x
+         return None
+ 
+-    all_volumes = {v["APFSVolumeUUID"]: v for ident, x in by_id.items() if kinds.get(x["uuid"])
+-                   for v in volumes(ident, x)}
++    all_volumes = {v["APFSVolumeUUID"]: dict(v, APFSContainerReference=container_ref(ident))
++                   for ident, x in by_id.items() if kinds.get(x["uuid"]) for v in volumes(ident, x)}
+     if args[:2] == ["list", "-plist"] and args[2:] == ["disk0"]:
+         out({"AllDisksAndPartitions": [{
+             "DeviceIdentifier": "disk0", "Content": "GUID_partition_scheme",
+             "Partitions": [{"DeviceIdentifier": k} for k in sorted(by_id, key=lambda k: by_id[k]["first"])]}]})
+     elif args[:2] == ["info", "-plist"]:
+         ident = args[2]
++        if os.path.isabs(ident):
++            matches = [vid for vid in mounted if vid in all_volumes and files(vid) == ident]
++            if len(matches) != 1 or not os.path.isdir(ident):
++                die(f"Could not identify a mounted volume at {ident}")
++            ident = matches[0]
+         if ident == "disk0":
+             out({"DeviceIdentifier": "disk0", "Size": table(image)[1], "Internal": True})
+         elif ident in all_volumes:
+             v = all_volumes[ident]
+             info = {"VolumeUUID": ident, "DiskUUID": ident, "VolumeName": v["Name"],
++                    "APFSContainerReference": v["APFSContainerReference"],
+                     "MountPoint": files(ident) if ident in mounted else "",
+                     "DeviceIdentifier": v.get("DeviceIdentifier") or ""}
+             for _, x in by_id.items():
+From 95316e3dcc5353b9510a7d9c5137ce846c196381 Mon Sep 17 00:00:00 2001
+From: David Tal <95068538+tuxpepe1893@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:39:17 +0200
+Subject: [PATCH] recovery: preserve unrelated files on fresh payload retries
+
+The writer removed any regular file with the temporary prefix,
+including notes, before checking whether an existing destination
+matched the expected data.
+
+Check the destination first. Limit temporary cleanup to the lowercase
+random UUID format the writer creates and exclude the target name.
+Check the owner, link count and expected modes where supported.
+
+Exercise refused retries and both ownership models. Give the image
+replay the same temporary filename format as the writer.
+
+Signed-off-by: David Tal <95068538+tuxpepe1893@users.noreply.github.com>
+---
+ .../Sources/FreshPayloadInstall.swift         | 23 +++++++--
+ macOS/Recovery/Tests/FreshPayloadCheck.swift  | 49 +++++++++++++++++--
+ tools/whole-disk/fresh-payload-test.py        |  2 +-
+ 3 files changed, 66 insertions(+), 8 deletions(-)
+
+diff --git a/macOS/Recovery/Sources/FreshPayloadInstall.swift b/macOS/Recovery/Sources/FreshPayloadInstall.swift
+index 71b18d6e..2fa0651d 100644
+--- a/macOS/Recovery/Sources/FreshPayloadInstall.swift
++++ b/macOS/Recovery/Sources/FreshPayloadInstall.swift
+@@ -167,17 +167,30 @@ enum FreshPayloadInstall {
+       }
+     }
+ 
+-    private func removeStaleTemporaries(in directory: URL) throws {
++    private static let temporaryPrefix = ".aurora-fresh-"
++
++    private func removeStaleTemporaries(in directory: URL, excluding leaf: String) throws {
+       let names: [String]
+       do {
+         names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+       } catch {
+         throw refuse("The destination directory \(directory.path) can’t be inspected.")
+       }
+-      for name in names where name.hasPrefix(".aurora-fresh-") {
++      for name in names where name.hasPrefix(Self.temporaryPrefix) {
++        // Only the lowercase, random UUIDs created by write. A shared prefix
++        // alone does not identify an interrupted write, even on the ESP.
++        let suffix = String(name.dropFirst(Self.temporaryPrefix.count))
++        guard name.caseInsensitiveCompare(leaf) != .orderedSame,
++          let id = UUID(uuidString: suffix), id.uuidString.lowercased() == suffix,
++          id.uuid.6 & 0xf0 == 0x40, id.uuid.8 & 0xc0 == 0x80
++        else { continue }
+         let stale = directory.appendingPathComponent(name)
+         var info = stat()
++        // A stop can leave the initial private mode or a finalized payload mode.
+         guard lstat(stale.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
++          !keepsOwnership
++            || (info.st_uid == owner && info.st_nlink == 1
++              && [0o600, 0o644, 0o755].contains(info.st_mode & 0o7777)),
+           unlink(stale.path) == 0
+         else {
+           throw refuse("An interrupted write in \(directory.path) can’t be removed.")
+@@ -192,7 +205,6 @@ enum FreshPayloadInstall {
+       let leaf = parts.removeLast()
+       if !parts.isEmpty { try makeDirectory(parts.joined(separator: "/")) }
+       let parent = root.appendingPathComponent(parts.joined(separator: "/"), isDirectory: true)
+-      try removeStaleTemporaries(in: parent)
+       let destination = parent.appendingPathComponent(leaf)
+       var info = stat()
+       if lstat(destination.path, &info) == 0 {
+@@ -204,6 +216,8 @@ enum FreshPayloadInstall {
+         else {
+           throw refuse("The destination \(path) already holds other data.")
+         }
++        // A conflicting destination must leave the directory untouched.
++        try removeStaleTemporaries(in: parent, excluding: leaf)
+         if keepsOwnership, info.st_mode & 0o777 != mode {
+           guard chmod(destination.path, mode) == 0 else {
+             throw refuse("The destination \(path) couldn’t be finalized.")
+@@ -214,8 +228,9 @@ enum FreshPayloadInstall {
+       } else if errno != ENOENT {
+         throw refuse("The destination \(path) can’t be inspected.")
+       }
++      try removeStaleTemporaries(in: parent, excluding: leaf)
+       let temporary = parent.appendingPathComponent(
+-        ".aurora-fresh-\(UUID().uuidString.lowercased())")
++        Self.temporaryPrefix + UUID().uuidString.lowercased())
+       let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+       guard fd >= 0 else { throw refuse("The destination \(path) can’t be written.") }
+       var published = false
+diff --git a/macOS/Recovery/Tests/FreshPayloadCheck.swift b/macOS/Recovery/Tests/FreshPayloadCheck.swift
+index 06b1af75..dd71b56a 100644
+--- a/macOS/Recovery/Tests/FreshPayloadCheck.swift
++++ b/macOS/Recovery/Tests/FreshPayloadCheck.swift
+@@ -156,9 +156,19 @@ func syntheticStage1() -> Data {
+     let parent = tempRoot.appendingPathComponent(
+       "Aurora Installer.app/Contents/MacOS", isDirectory: true)
+     try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+-    let stale = parent.appendingPathComponent(".aurora-fresh-interrupted")
+-    try Data("partial".utf8).write(to: stale)
+-    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stale.path)
++    let original = Data("partial".utf8)
++    func temporary(_ mode: Int) throws -> URL {
++      let url = parent.appendingPathComponent(".aurora-fresh-" + UUID().uuidString.lowercased())
++      try original.write(to: url)
++      try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
++      return url
++    }
++    let unrelated = [
++      "notes", "b0d4e237-0a53-4205-ba32-4ede23fbf302.bak",
++      "28B710C6-A42E-4A65-B5C8-3717A868E269", "714b2b7e-b589-11ef-b97d-acde48001122",
++    ].map { parent.appendingPathComponent(".aurora-fresh-" + $0) }
++    for file in unrelated { try original.write(to: file) }
++    let stale = try temporary(0o600)
+     _ = try writer.write(relative, data: Data("recovery".utf8), mode: 0o755)
+     precondition(!FileManager.default.fileExists(atPath: stale.path), "stale temporary left")
+     let output = tempRoot.appendingPathComponent(relative)
+@@ -168,9 +178,42 @@ func syntheticStage1() -> Data {
+       return info.st_mode & 0o777
+     }
+     precondition(permissions(output.path) == 0o755)
++    let finalized = try temporary(0o755)
+     try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: output.path)
+     _ = try writer.write(relative, data: Data("recovery".utf8), mode: 0o755)
+     precondition(permissions(output.path) == 0o755, "existing file mode was not repaired")
++    precondition(!FileManager.default.fileExists(atPath: finalized.path))
++    let esp = try FreshPayloadInstall.Writer(
++      root: tempRoot, owner: geteuid() &+ 1, keepsOwnership: false)
++    let fatTemporary = try temporary(0o777)
++    _ = try esp.write(relative, data: Data("recovery".utf8))
++    precondition(!FileManager.default.fileExists(atPath: fatTemporary.path))
++    for target in [writer, esp] {
++      let pending = try temporary(0o644)
++      refuses("conflicting retry") { _ = try target.write(relative, data: original) }
++      precondition(
++        FileManager.default.contents(atPath: pending.path) == original,
++        "conflicting destination must stop before cleanup")
++      _ = try target.write(relative, data: Data("recovery".utf8), mode: 0o755)
++      precondition(!FileManager.default.fileExists(atPath: pending.path))
++      for file in unrelated {
++        precondition(FileManager.default.contents(atPath: file.path) == original)
++      }
++    }
++    let protected = try temporary(0o600)
++    let protectedPath = "Aurora Installer.app/Contents/MacOS/" + protected.lastPathComponent
++    refuses("destination mistaken for temporary") {
++      _ = try writer.write(protectedPath, data: Data("different".utf8))
++    }
++    let other = try FreshPayloadInstall.Writer(root: tempRoot, owner: geteuid() &+ 1)
++    let newFile = relative + ".new"
++    refuses("foreign owner") { _ = try other.write(newFile, data: original) }
++    try FileManager.default.setAttributes([.posixPermissions: 0o666], ofItemAtPath: protected.path)
++    refuses("unexpected mode") { _ = try writer.write(newFile, data: original) }
++    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: protected.path)
++    try FileManager.default.linkItem(at: protected, to: tempRoot.appendingPathComponent("alias"))
++    refuses("multiple links") { _ = try writer.write(newFile, data: original) }
++    precondition(FileManager.default.contents(atPath: protected.path) == original)
+     print("fresh-payload: all checks passed")
+   }
+ }
+diff --git a/tools/whole-disk/fresh-payload-test.py b/tools/whole-disk/fresh-payload-test.py
+index 72b891e3..71392810 100644
+--- a/tools/whole-disk/fresh-payload-test.py
++++ b/tools/whole-disk/fresh-payload-test.py
+@@ -413,7 +413,7 @@ def main():
+     if p.returncode or state["log"] != before:
+         fail(f"second payload run: {p.returncode} {p.stdout}\n{p.stderr}")
+     executable = os.path.join(app, "Contents/MacOS/OmarchyRecovery")
+-    stale = os.path.join(app, "Contents/MacOS/.aurora-fresh-interrupted")
++    stale = os.path.join(app, "Contents/MacOS", f".aurora-fresh-{uuid.uuid4()}")
+     # Killed before rename: a stray temporary in the Recovery app must not
+     # break the strict signature check on retry.
+     os.unlink(executable)
