@@ -158,6 +158,11 @@ class OwnerVerificationTests(unittest.TestCase):
                 esp_check.OwnerVerification.load(root, public, template, uboot, 1)
             (root / "tools").mkdir()
             (root / "tools/secboot_sign.py").write_text("# no payload API\n")
+            override = root / "tools/owner_secboot_sign.py"
+            override.symlink_to("secboot_sign.py")
+            with self.assertRaisesRegex(esp_check.VerificationError, "trusted Aura"):
+                esp_check.OwnerVerification.load(root, public, template, uboot, 1)
+            override.unlink()
             with self.assertRaisesRegex(esp_check.VerificationError, "lacks enforcing"):
                 esp_check.OwnerVerification.load(root, public, template, uboot, 1)
 

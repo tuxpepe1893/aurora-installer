@@ -79,7 +79,9 @@ class OwnerVerification:
         _require_seed_region(uboot)
         # Same trusted Aura tool as aurora-secboot. No signing or private key
         # access here. Loading the installed module is opt-in, even on an ESP.
-        verifier = aura_dir / "tools/secboot_sign.py"
+        verifier = aura_dir / "tools/owner_secboot_sign.py"
+        if not verifier.is_symlink() and not verifier.exists():
+            verifier = aura_dir / "tools/secboot_sign.py"
         if verifier.is_symlink() or not verifier.is_file():
             raise VerificationError(f"{verifier}: expected a trusted Aura verification tool")
         try:
