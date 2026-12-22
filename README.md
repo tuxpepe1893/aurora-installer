@@ -8,6 +8,10 @@ Start with **Omarchy** (featured first, keyboard-first desktop on Arch Linux ARM
 
 The app and privileged helper use a built-in Swift engine for disk planning, partitioning, image writing, firmware extraction and Recovery setup. Installation runs without a Python runtime or a downloaded engine.
 
+## Experimental Linux installer and USB creator
+
+[Linux preview](tools/linux-installer/README.md) is an early, separate prototype for making USB media on Linux and installing Aurora Fedora Remix alongside an existing Linux system. It requires an Apple-authorized boot path on the target. Start with the read-only preview. Disk writes are for disposable lab systems only.
+
 ## Screenshots
 
 Screenshots automatically adapt to your GitHub light or dark theme.

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MIT
+import os
 import sys
 try:
     from . import asn1
@@ -38,10 +39,18 @@ def check_decoded(dest, decoded, raw_size):
 
 def decode_lzfse_liblzfse(cdata, raw_size):
     check_raw_size(raw_size)
-    try:
-        lzfse = CDLL("liblzfse.so.1")
-    except OSError:
-        lzfse = CDLL("liblzfse.so")
+    # Use the same explicit library as the APFS and AEA readers on hosts
+    # without a system liblzfse package. Never fall back from an explicit path.
+    library = os.environ.get("AURORA_LZFSE_LIB")
+    if library and os.geteuid() != 0:
+        if not os.path.isabs(library):
+            raise IM4PError("AURORA_LZFSE_LIB must be an absolute path")
+        lzfse = CDLL(library)
+    else:
+        try:
+            lzfse = CDLL("liblzfse.so.1")
+        except OSError:
+            lzfse = CDLL("liblzfse.so")
 
     # size_t lzfse_decode_buffer(uint8_t *dst, size_t dst_size,
     #     const uint8_t *src, size_t src_size, void *scratch);

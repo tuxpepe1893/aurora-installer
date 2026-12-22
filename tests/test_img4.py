@@ -149,6 +149,21 @@ class Decode(unittest.TestCase):
             except Exception as e:
                 return e, library, alloc
 
+    def test_explicit_lzfse_path_matches_firmware_readers(self):
+        path = "/build/liblzfse.so"
+        with mock.patch.dict(img4.os.environ, AURORA_LZFSE_LIB=path), \
+                mock.patch.object(img4.os, "geteuid", return_value=1000), \
+                mock.patch.object(img4, "CDLL", return_value=FakeLibrary(None, 3)) as load:
+            self.assertEqual(img4.decode_lzfse_liblzfse(b"compressed", 3), b"ZZZ")
+            load.assert_called_once_with(path)
+            load.side_effect = OSError("missing")
+            with self.assertRaises(OSError):
+                img4.decode_lzfse_liblzfse(b"compressed", 3)
+            self.assertEqual(load.call_count, 2)
+            img4.os.environ["AURORA_LZFSE_LIB"] = "untrusted/relative"
+            with self.assertRaises(img4.IM4PError):
+                img4.decode_lzfse_liblzfse(b"compressed", 3)
+
     def test_sizes_are_passed_as_size_t(self):
         for name in self.DECODERS:
             out, library, _ = self.run_decoder(name, 32)
