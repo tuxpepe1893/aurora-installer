@@ -352,15 +352,28 @@ def classify(gpt, chosen, inspect=None):
     return {"own": own, "macos": macos[0] if macos else None, "others": others}
 
 
+FINISH_ACCOUNT = "'/Volumes/<startup-volume>/aura' finish-recovery-account"
+
 OWNER_PHASES = {
-    "allocating": f"this installation's recovery account wasn't finished. Open {PRODUCT} Installer "
-                  "in its Recovery again to finish it, then authorize it in Startup Disk",
-    "creating": f"this installation's recovery account wasn't finished. Open {PRODUCT} Installer "
-                "in its Recovery again to finish it, then authorize it in Startup Disk",
-    "prepared": "this installation's recovery account isn't authorized yet. Choose this "
-                "installation in Startup Disk and authorize the account there",
-    "awaiting-ownership": "this installation's recovery account isn't authorized yet. Choose "
-                          "this installation in Startup Disk and authorize the account there",
+    "allocating": f"this installation's recovery account wasn't finished. Open {PRODUCT} "
+                  "Installer in its Recovery and finish it (or run "
+                  f"{FINISH_ACCOUNT} in Terminal), authorize it in Startup Disk, then run "
+                  "that finish command once more after that restart",
+    "creating": f"this installation's recovery account wasn't finished. Open {PRODUCT} "
+                "Installer in its Recovery and finish it (or run "
+                f"{FINISH_ACCOUNT} in Terminal), authorize it in Startup Disk, then run "
+                "that finish command once more after that restart",
+    "prepared": "this installation's recovery account still needs the finalization pass after "
+                "Startup Disk authorization. If it is not authorized yet, choose this "
+                "installation in Startup Disk and authorize the account there. Startup Disk "
+                "restarts the Mac immediately; open this installation's Recovery again and run "
+                f"{FINISH_ACCOUNT} before removing macOS",
+    "awaiting-ownership": "this installation's recovery account still needs the finalization "
+                          "pass after Startup Disk authorization. If it is not authorized yet, "
+                          "choose this installation in Startup Disk and authorize the account "
+                          "there. Startup Disk restarts the Mac immediately; open this "
+                          "installation's Recovery again and run "
+                          f"{FINISH_ACCOUNT} before removing macOS",
 }
 
 
@@ -461,8 +474,8 @@ def owner_problem(recovery, pointer, group=None, *, promoted=None, preboot_missi
     elif not state["account"]:
         state["problem"] = ("this installation has no recovery account of its own yet. Create it "
                             f"in its Recovery ({PRODUCT} Installer → Utilities → Create Recovery "
-                            "Account…) "
-                            "and authorize it in Startup Disk")
+                            "Account…), authorize it in Startup Disk, then finish it after "
+                            f"that restart with {FINISH_ACCOUNT}")
     elif group and not _same_group(rec, group):
         state["problem"] = "the recovery account record names another installation"
     elif state["phase"] != "finalized":
@@ -688,17 +701,23 @@ def write_atomic(path, obj):
 def check_record(gpt, chosen, record, inspect=None):
     """Checks Recovery's record against the disk: this installation's, macOS's
     partition gone. Returns (layout, freeOffset, freeSize)."""
-    if not isinstance(record, dict) or record.get("schema") != 1 \
-            or record.get("phase") != "removed":
+    if (not isinstance(record, dict) or type(record.get("schema")) is not int
+            or record["schema"] != 1 or record.get("phase") != "removed"):
         raise Refusal("The removal record on the EFI partition is not one this tool knows.")
     try:
         esp, removed = norm(record["espUUID"]), norm(record["removedPartitionUUID"])
         store = norm(record["installationStoreUUID"])
-        lo, n = int(record["freeOffset"]), int(record["freeSize"])
+        norm(record["removedContainerUUID"])
+        lo, n = record["freeOffset"], record["freeSize"]
+        start, size = record["removedOffset"], record["removedSize"]
     except (KeyError, TypeError, ValueError, AttributeError):
         raise Refusal("The removal record on the EFI partition is incomplete; nothing was changed.")
-    if lo < 0 or n <= 0:
-        raise Refusal("The removal record on the EFI partition is incomplete; nothing was changed.")
+    # Do not coerce JSON booleans, strings or floats to byte counts. The gap
+    # includes the old partition plus any immediately adjacent free sectors.
+    if (any(type(v) is not int or v % gpt["sector"] for v in (lo, n, start, size))
+            or not gpt["first"] <= lo <= start < start + size <= lo + n <= gpt["last"]):
+        raise Refusal("The removal record on the EFI partition is incomplete or its extents "
+                      "don't match; nothing was changed.")
     if esp != chosen["esp"]:
         raise Refusal("The removal record belongs to another installation.")
     if removed in {p["uuid"] for p in gpt["parts"]}:
@@ -720,14 +739,16 @@ def claim_plan(gpt, chosen, record, inspect=None):
     end = (lo + n) // MIB * MIB
     if end - start < MIN_CLAIM:
         raise Refusal("Less than 1 GiB was freed; nothing to claim.")
-    if any(s <= lo and lo + n <= s + l for s, l in free_extents(gpt)):
+    if (lo, n) in free_extents(gpt):
         return layout, start, end - start, None
     # An earlier claim stopped after adding the partition: accept exactly one
     # partition of ours over exactly the planned range, nothing else in it.
     inside = [p for p in gpt["parts"] if p["start"] < lo + n and p["start"] + p["size"] > lo]
     if len(inside) == 1 and inside[0]["start"] == start and inside[0]["size"] == end - start \
             and inside[0]["type"] == LINUX and inside[0]["name"] == CLAIM_NAME:
-        return layout, start, end - start, inside[0]
+        before = dict(gpt, parts=[p for p in gpt["parts"] if p is not inside[0]])
+        if (lo, n) in free_extents(before):
+            return layout, start, end - start, inside[0]
     raise Refusal("The space Recovery freed is no longer free; nothing was changed.")
 
 
@@ -825,9 +846,9 @@ def v2_stage(gpt, chosen, record, v2, devs, inspect=None):
     if pending != list(MOVED[len(MOVED) - len(pending):]):
         raise Refusal("The startup container, EFI partition and /boot aren't where a claim "
                       "would have left them; nothing was changed.")
+    isc_end = parts["isc"]["start"] + parts["isc"]["size"]
     if len(pending) == len(MOVED):
-        isc_end = parts["isc"]["start"] + parts["isc"]["size"]
-        if not (isc_end <= lo and lo + n <= parts["stub"]["start"]):
+        if isc_end != lo or lo + n != parts["stub"]["start"]:
             raise Refusal("The space Recovery freed isn't directly before the startup container.")
         plan = initial_move_plan(parts, devs, to, root_start)
         if v2 is not None and v2.get("v2") != plan:
@@ -839,6 +860,9 @@ def v2_stage(gpt, chosen, record, v2, devs, inspect=None):
                       "has no claim record for it; nothing was changed.")
     try:
         moves, old, new = plan["moves"], plan["root"], plan["newRoot"]
+        if isc_end != lo or lo + n != moves["stub"]["from"]:
+            raise Refusal("The recorded free extent no longer matches the original startup "
+                          "container position; nothing was changed.")
         for k in MOVED:
             m, p = moves[k], parts[k]
             if (m["uuid"], m["size"], m["to"]) != (p["uuid"], p["size"], to[k]) or \

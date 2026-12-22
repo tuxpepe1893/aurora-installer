@@ -475,9 +475,10 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
 
     let message: String
     if model.accountNeedsAuthorization {
+      let finish = MacOSRemoval.finishAccountCommand(volumeName: DestinationVolume.name)
       message =
         systemName + " is ready for authorization. Select “" + DestinationVolume.name
-        + "”, click “Restart…”, then “Authorize Users…”. Enter the credentials for your macOS account and the recovery account you just created."
+        + "”, click “Restart…”, then “Authorize Users…”. Enter the credentials for your macOS account and the recovery account you just created. Startup Disk restarts the Mac immediately; after that restart, open this installation’s Recovery again and finish the recovery account in Aurora Installer. If the installer does not open, open Terminal in Recovery and run `\(finish)`."
     } else if updating || model.recoveryInterface {
       message =
         "The startup software for “" + DestinationVolume.name
@@ -714,7 +715,7 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
 
   /// Holding Shift on the completion screen offers the optional recovery account.
   private var offersAccount: Bool {
-    shiftHeld && model.accountOptional && model.stage == .complete
+    shiftHeld && model.canOpenRecoveryAccountSetup
   }
 
   @discardableResult private func present(_ panel: RecoverySheet, focus: NSView? = nil) -> Bool {

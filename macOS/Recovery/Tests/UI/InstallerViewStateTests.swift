@@ -355,6 +355,24 @@ final class InstallerViewStateTests: XCTestCase {
     XCTAssertNil(window.attachedSheet)
   }
 
+  func testStartedUnfinishedAccountCanBeResumedFromComplete() {
+    let model = InstallerModel()
+    model.stage = .complete
+    model.accountOptional = false
+    model.accountNeedsAuthorization = true
+    XCTAssertTrue(model.canOpenRecoveryAccountSetup)
+    model.showRecoveryAccountSetup()
+    XCTAssertEqual(model.stage, .account)
+
+    let finished = InstallerModel()
+    finished.stage = .complete
+    finished.accountOptional = false
+    finished.accountNeedsAuthorization = false
+    XCTAssertFalse(finished.canOpenRecoveryAccountSetup)
+    finished.showRecoveryAccountSetup()
+    XCTAssertEqual(finished.stage, .complete)
+  }
+
   func testEveryPrimaryButtonWaitsInPlace() throws {
     let model = InstallerModel()
     let (window, controller) = show(model)
