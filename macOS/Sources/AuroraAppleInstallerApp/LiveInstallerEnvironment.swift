@@ -1247,6 +1247,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
     if snapshot.recoveryRetryAvailable {
       _ = try requireMatchingJobDevice(snapshot)
+      if let failure = snapshot.recoveryRetryFailure {
+        return .requiresRecoveryRetry(failure)
+      }
       return .requiresRecoveryAuthorization
     }
     if let failure = snapshot.initialFailureWithoutDiskChanges {
@@ -1276,13 +1279,19 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     else { return InstallerPendingOptions() }
     do {
       try await client.waitForHelper(attempts: 10)
+    } catch {
+      // The helper isn't running (for example after a reboot), so it hasn't
+      // answered about the saved job; never treat that as a missing job.
+      return InstallerPendingOptions()
+    }
+    do {
       let snapshot = try await client.jobStatus(hint, otherBuild: true)
       let retryAvailable =
         snapshot.recoveryRetryAvailable && (try? requireMatchingJobDevice(snapshot)) != nil
       return InstallerPendingOptions(
         retry: retryAvailable, startOver: snapshot.startOverAvailable == true)
     } catch let error as InstallerJobError where error == .unavailable {
-      // The helper keeps no record of this job: only the hint is left.
+      // The helper answered and keeps no record of this job: only the hint is left.
       return InstallerPendingOptions(startOver: true)
     } catch {
       return InstallerPendingOptions()
@@ -1406,6 +1415,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     if operation == .updateBootLoader {
       return try await updateBootLoader(authorization: authorization)
     }
+    if operation == .startHelperToResume {
+      throw InstallerAppError.approvalUnavailable
+    }
     guard buildProfile.allowsEncryption || !encryptLinuxDisk else {
       throw NSError(
         domain: "AuroraPrivateTest", code: 1,
@@ -1497,7 +1509,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
               stubRecoveryPrefetchURL: prefetchedRecovery,
               deferredPayloadStagingDirectory: deferredStagingDirectory
             )
-          case .updateBootLoader:
+          case .updateBootLoader, .startHelperToResume:
             throw InstallerAppError.approvalUnavailable
           case .retryRecoveryAuthorization:
             return try await coordinator.retryRecoveryAuthorization(

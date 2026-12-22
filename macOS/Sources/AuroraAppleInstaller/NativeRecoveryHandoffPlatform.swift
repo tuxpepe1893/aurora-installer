@@ -416,7 +416,7 @@
       let metadata = try privateBytes(package.metadataURL, maximum: 65_536)
       let evidence = try NativeHandoffEvidence(snapshot: snapshot, metadata: metadata)
       let before = try environment.snapshot()
-      _ = try evidence.requireLayout(before)
+      let liveParts = try evidence.requireLayout(before)
       guard
         let container = before.containers.first(where: {
           $0.storeUUID.lowercased() == evidence.target.uuid.lowercased()
@@ -427,8 +427,7 @@
       let data = container.volumes.filter { $0.roles == ["Data"] && $0.group == group }
       let preboot = container.volumes.filter { $0.roles == ["Preboot"] }
       guard systems.count == 1, data.count == 1, preboot.count == 1,
-        container.volumes.filter({ $0.roles == ["Recovery"] }).count == 1,
-        systems[0].identifier == evidence.installed.systemVolume
+        container.volumes.filter({ $0.roles == ["Recovery"] }).count == 1
       else {
         throw NativeHandoffValidationError.invalidTarget
       }
@@ -492,11 +491,12 @@
         throw NativeHandoffValidationError.changedContent
       }
       let esp = evidence.installed.populatedPartitions[0]
+      let liveESP = liveParts[0]
       let espURL = try mounts.mounted(
-        esp.partitionIdentifier, uuid: esp.partitionUuid, key: "DiskUUID", browsable: false)
+        liveESP.identifier, uuid: esp.partitionUuid, key: "DiskUUID", browsable: false)
       let espTree = try NativeHandoffFileTree(
         espURL, protected: false, owner: environment.owner,
-        volumeRoot: true, volumeDevice: esp.partitionIdentifier,
+        volumeRoot: true, volumeDevice: liveESP.identifier,
         verifyMount: environment.verifyMount)
       let espMembers = archive.members.filter {
         $0.name.hasPrefix("esp/") && !$0.name.hasSuffix("/")
@@ -508,7 +508,9 @@
       try await Self.verifyESP(
         archive: archive, espMembers: espMembers, layout: layout, espTree: espTree, esp: esp,
         installIDs: try evidence.imageIDs.map { try evidence.installIDsDocument(for: $0) })
-      for part in evidence.installed.populatedPartitions.dropFirst() {
+      for (part, livePart) in zip(
+        evidence.installed.populatedPartitions.dropFirst(), liveParts.dropFirst())
+      {
         guard let member = archive.members.first(where: { $0.name == part.population }),
           UInt64(member.sizeBytes) == part.installedBytes
         else {
@@ -518,17 +520,26 @@
         // always reads back all images, including that fast initial-write path.
         if fullReadback || part.verification == "raw-prefix-sha256" {
           guard
-            try environment.rawDigest(part.partitionIdentifier, part.installedBytes)
+            try environment.rawDigest(livePart.identifier, part.installedBytes)
               == part.contentSha256
           else {
             throw NativeHandoffValidationError.changedContent
           }
         }
       }
-      guard
-        NativeUpdateVolumeAdmission.matches(
-          try environment.snapshot(), recorded: before, stubStoreUUID: container.storeUUID)
-      else {
+      let after = try environment.snapshot()
+      // Mounting the ESP on a post-reboot retry can let Disk Arbitration
+      // populate its FAT volume label between `before` and `after`.
+      let layoutMatches: Bool
+      if let espLabel = evidence.espLabel {
+        layoutMatches = NativeESPLabelAdmission.matches(
+          after, recorded: before, espUUID: liveESP.uuid, label: espLabel,
+          stubStoreUUID: container.storeUUID)
+      } else {
+        layoutMatches = NativeUpdateVolumeAdmission.matches(
+          after, recorded: before, stubStoreUUID: container.storeUUID)
+      }
+      guard layoutMatches else {
         throw NativeHandoffValidationError.changedLayout
       }
       return NativePreparedRecoveryHandoff(
@@ -606,7 +617,7 @@
             "--setBoot", "--device", "/dev/" + prepared.systemIdentifier,
             "--user", authorization.username, "--stdinpass",
           ], authorization.password + Data([10]), authorization.password)
-      } catch { throw NativeHandoffValidationError.authorizationFailed }
+      } catch { throw Self.classifyBlessFailure(error) }
       let selectedBytes = try environment.command("/usr/sbin/bless", ["--getBoot", "--plist"])
       guard
         let selection = try PropertyListSerialization.propertyList(from: selectedBytes, format: nil)
@@ -617,6 +628,37 @@
       try RecoveryAccountHandoff.requireStartupSelection(
         prepared.target, info: environment.disk(volume))
       try system.prepareForRecovery()
+    }
+
+    /// Distinguishes a rejected administrator password from a non-credential
+    /// `bless` / `BootabilityService` refusal (such as `BYErrorDomain Code=410`
+    /// / `SEP command 82 returned 6 (image4)`).
+    static func classifyBlessFailure(_ error: any Error) -> NativeHandoffValidationError {
+      if let validation = error as? NativeHandoffValidationError {
+        return validation
+      }
+      guard let refusal = error as? RemovalStartupRefusal else {
+        return .authorizationFailed
+      }
+      let text = (refusal.output + "\n" + refusal.reason).lowercased()
+      let credentialIndicators = [
+        "password", "credential", "authenticat", "secure token", "securetoken",
+        "not an admin", "not authorized", "permission denied", "volume owner",
+        "odnode", "bad user", "unknown user", "user not found", "no such user",
+        "invalid user", "account", "login failed", "incorrect",
+      ]
+      if credentialIndicators.contains(where: { text.contains($0) }) {
+        return .authorizationFailed
+      }
+      let bootPolicyIndicators = [
+        "byerrordomain", "bootpolicy", "localpolicy", "local policy",
+        "sep command", "image4", "personalization", "bootability",
+        "apticket", "paired recovery", "manifest",
+      ]
+      if bootPolicyIndicators.contains(where: { text.contains($0) }) {
+        return .startupSelectionFailed(refusal.reason)
+      }
+      return .authorizationFailed
     }
 
     private func uuid(_ value: String) throws -> String {

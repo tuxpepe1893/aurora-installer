@@ -548,6 +548,9 @@
     /// Stages this release's Stage 1 for an existing installation, which
     /// Recovery then enrolls. Linux and its partitions stay as they are.
     case updateBootLoader
+    /// Starts the in-memory session helper after a reboot so a saved
+    /// installation can be loaded and resumed.
+    case startHelperToResume
   }
 
   public enum CredentialSheetError: String, Equatable, Sendable {
@@ -635,6 +638,7 @@
   public enum InstallerRestorationResult: Sendable {
     case completed(CompletionDisplay)
     case requiresRecoveryAuthorization
+    case requiresRecoveryRetry(EngineXPCSubmissionError)
     case failedBeforeDiskChanges(EngineXPCSubmissionError)
   }
 

@@ -632,7 +632,7 @@
             "--setBoot", "--device", "/dev/" + volumes.system.identifier,
             "--user", authorization.username, "--stdinpass",
           ], authorization.password + Data([10]), authorization.password)
-      } catch { throw NativeHandoffValidationError.authorizationFailed }
+      } catch { throw NativeRecoveryHandoffPlatform.classifyBlessFailure(error) }
       let selected = try environment.command("/usr/sbin/bless", ["--getBoot", "--plist"])
       guard
         let selection = try PropertyListSerialization.propertyList(from: selected, format: nil)

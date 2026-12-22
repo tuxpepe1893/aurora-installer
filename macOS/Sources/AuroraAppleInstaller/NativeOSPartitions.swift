@@ -71,11 +71,7 @@
         } else {
           volumeID = nil
         }
-        let excluded = CharacterSet(charactersIn: "*?/\\|,;:+=<>[]\"")
-        let clean = (name + " - " + label).unicodeScalars.filter { !excluded.contains($0) }
-        let ascii = String(String.UnicodeScalarView(clean)).decomposedStringWithCompatibilityMapping
-          .unicodeScalars.filter { $0.isASCII && $0.value >= 32 && $0.value != 127 }
-        let fatLabel = String(String.UnicodeScalarView(ascii).prefix(11))
+        let fatLabel = Self.fatLabel(partitionName: name, osName: label)
         guard index != 0 || !fatLabel.isEmpty else { throw NativeOSPartitionError.invalidMetadata }
         result.append(
           Part(
@@ -84,6 +80,14 @@
       }
       parts = result
       installIDs = try Self.imageIDs(template["aurora_install_ids"], volumeID: result[0].volumeID)
+    }
+
+    static func fatLabel(partitionName: String, osName: String) -> String {
+      let excluded = CharacterSet(charactersIn: "*?/\\|,;:+=<>[]\"")
+      let clean = (partitionName + " - " + osName).unicodeScalars.filter { !excluded.contains($0) }
+      let ascii = String(String.UnicodeScalarView(clean)).decomposedStringWithCompatibilityMapping
+        .unicodeScalars.filter { $0.isASCII && $0.value >= 32 && $0.value != 127 }
+      return String(String.UnicodeScalarView(ascii).prefix(11))
     }
 
     static func imageIDs(_ value: Any?, volumeID: String?) throws -> ImageIDs? {

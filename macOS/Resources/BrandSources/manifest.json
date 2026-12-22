@@ -172,7 +172,48 @@
     "transformation": "Rendered with rsvg-convert (1024x1024) and ImageMagick 7: trimmed, fitted into 128x128 with transparent margins; colours and proportions unchanged.",
     "sha256": "7879e513bc7f0c576ee4070c6de89be1de4f2ed62011300eac77f552f1feb34b"
   },
+  "DistributionLogos/ubuntu.png": {
+    "source": "Packaging/DistributionIcons/ubuntu.svg",
+    "source_sha256": "1fdcb9ef896bfd27a0aeae3e80647c4b1af9d509a9f2ba1e3a0e9a8d55cb75c5",
+    "attribution": "Aurora Silicon; original artwork",
+    "license": "Original artwork by Aurora Silicon, placeholder pending Canonical permission",
+    "license_basis": "Our own drawing: a letter U on an indigo tile. It uses no Canonical artwork. Canonical's own logo needs its written permission: https://canonical.com/legal/intellectual-property-policy",
+    "condition": "Chooser tile to identify the Ubuntu-based choice, beside the notice that it is not provided or endorsed by Canonical. Never made to resemble the Circle of Friends. Replace it with Canonical's logo only after written permission.",
+    "transformation": "Rendered with rsvg-convert 2.62.3 at 64x64.",
+    "sha256": "812fa6aaec647affed392884e8cb6e0c45cd6b85cd502172a9ff954eeb924228"
+  },
+  "DistributionLogos/ubuntu@2x.png": {
+    "source": "Packaging/DistributionIcons/ubuntu.svg",
+    "source_sha256": "1fdcb9ef896bfd27a0aeae3e80647c4b1af9d509a9f2ba1e3a0e9a8d55cb75c5",
+    "attribution": "Aurora Silicon; original artwork",
+    "license": "Original artwork by Aurora Silicon, placeholder pending Canonical permission",
+    "license_basis": "Our own drawing: a letter U on an indigo tile. It uses no Canonical artwork. Canonical's own logo needs its written permission: https://canonical.com/legal/intellectual-property-policy",
+    "condition": "Chooser tile to identify the Ubuntu-based choice, beside the notice that it is not provided or endorsed by Canonical. Never made to resemble the Circle of Friends. Replace it with Canonical's logo only after written permission.",
+    "transformation": "Rendered with rsvg-convert 2.62.3 at 128x128.",
+    "sha256": "a6d1ea9fb58741ba15398d67e02670331226714428a8c8acdfeb01d34774455d"
+  },
+  "DistributionLogos/ubuntu-dark.png": {
+    "source": "Packaging/DistributionIcons/ubuntu-dark.svg",
+    "source_sha256": "07a17f2f3e2b42101c011f4a7347829bbd0232a78b8c9489c00553e949ce686b",
+    "attribution": "Aurora Silicon; original artwork",
+    "license": "Original artwork by Aurora Silicon, placeholder pending Canonical permission",
+    "license_basis": "Our own drawing: a letter U on an indigo tile. It uses no Canonical artwork. Canonical's own logo needs its written permission: https://canonical.com/legal/intellectual-property-policy",
+    "condition": "Chooser tile (dark appearance) to identify the Ubuntu-based choice, beside the notice that it is not provided or endorsed by Canonical. Never made to resemble the Circle of Friends. Replace it with Canonical's logo only after written permission.",
+    "transformation": "Rendered with rsvg-convert 2.62.3 at 64x64.",
+    "sha256": "d42a3cbfc301453badcb3ae6ce4b7b97d98f4ceb353af7f384e667701cc28e08"
+  },
+  "DistributionLogos/ubuntu-dark@2x.png": {
+    "source": "Packaging/DistributionIcons/ubuntu-dark.svg",
+    "source_sha256": "07a17f2f3e2b42101c011f4a7347829bbd0232a78b8c9489c00553e949ce686b",
+    "attribution": "Aurora Silicon; original artwork",
+    "license": "Original artwork by Aurora Silicon, placeholder pending Canonical permission",
+    "license_basis": "Our own drawing: a letter U on an indigo tile. It uses no Canonical artwork. Canonical's own logo needs its written permission: https://canonical.com/legal/intellectual-property-policy",
+    "condition": "Chooser tile (dark appearance) to identify the Ubuntu-based choice, beside the notice that it is not provided or endorsed by Canonical. Never made to resemble the Circle of Friends. Replace it with Canonical's logo only after written permission.",
+    "transformation": "Rendered with rsvg-convert 2.62.3 at 128x128.",
+    "sha256": "51f5504411b06929cf73691cb2c6577c834d22c8d0663fbfe8326746ae231fb6"
+  },
   "DistributionLogos: not used": {
-    "steamos": "No Valve or SteamOS marks until Valve allows them; text only (Ryan, 2026-12-01)."
+    "steamos": "No Valve or SteamOS marks until Valve allows them; text only (Ryan, 2026-12-01).",
+    "canonical": "No Circle of Friends or Ubuntu wordmark until Canonical permits it in writing; our own U tile meanwhile (Ryan, 2026-12-21)."
   }
 }

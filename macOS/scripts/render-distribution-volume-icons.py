@@ -9,7 +9,8 @@ against their recorded SHA-256; nothing else is fetched or drawn.
 Usage: render-distribution-volume-icons.py SOURCES_DIR [OUTPUT_DIR]
 
 SOURCES_DIR holds fedora-remix.svg, arch.svg, debian.svg and nixos.svg as
-downloaded from the manifest's source URLs. OUTPUT_DIR defaults to
+downloaded from the manifest's source URLs. Ubuntu's is our own drawing, in
+Packaging/DistributionIcons. OUTPUT_DIR defaults to
 Packaging/DistributionIcons. Needs rsvg-convert and Pillow.
 """
 import hashlib
@@ -40,6 +41,8 @@ SOURCES = {
     'debian': ('debian.svg', 'DistributionLogos/debian.png'),
     'nixos': ('nixos.svg', 'DistributionLogos/nixos.png'),
     'omarchy': (None, 'DistributionLogos/omarchy.png'),
+    # Our own artwork, kept beside the icons; not downloaded.
+    'ubuntu': (ROOT / 'Packaging/DistributionIcons/ubuntu.svg', 'DistributionLogos/ubuntu.png'),
 }
 
 
@@ -127,7 +130,7 @@ def main():
         else:
             path = sources / source
             if sha256(path.read_bytes()) != record['source_sha256']:
-                raise ValueError(source + ' does not match ' + entry + "'s recorded source")
+                raise ValueError(str(source) + ' does not match ' + entry + "'s recorded source")
             image = fedora_remix_dark(path) if name == 'fedora' else render_svg(path, 2048)
             logo, largest = trimmed(image), 1024
         data = icns(logo, largest)

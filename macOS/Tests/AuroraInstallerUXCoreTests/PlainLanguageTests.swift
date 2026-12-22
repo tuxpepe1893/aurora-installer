@@ -902,6 +902,29 @@
           technicalDetail: "detail")
         XCTAssertEqual(display.remedy, "Update the installer and choose Check again.")
       }
+      // A non-credential bless startup selection failure keeps its own explanation
+      // and stays retryable without claiming the macOS password was wrong.
+      let startupNotice = EngineFailureNotice(
+        reason: .recoveryPreparation, exitStatus: 1, diskUnchanged: false,
+        summary: "macOS couldn't set Aurora as the startup disk: BYErrorDomain Code=410")
+      let startupDisplay = PlainLanguage.failure(
+        for: EngineXPCSubmissionError.engineFailed(startupNotice),
+        retryRecoveryAvailable: true)
+      XCTAssertEqual(
+        startupDisplay.headline, "macOS couldn’t select Aurora as the startup disk")
+      XCTAssertTrue(startupDisplay.retryRecoveryAvailable)
+      XCTAssertTrue(startupDisplay.plainDetail.contains("password was accepted"))
+      XCTAssertTrue(startupDisplay.plainDetail.contains("BYErrorDomain Code=410"))
+      XCTAssertFalse(startupDisplay.remedy?.contains("password you used before") == true)
+
+      // Post-reboot stopped helper messaging stays actionable without saying "Quit and open again".
+      let stopped = PlainLanguage.savedInstallationHelperStopped(switchedOff: false)
+      XCTAssertEqual(stopped.headline, "The installer helper stopped")
+      XCTAssertTrue(stopped.remedy?.contains(PlainLanguage.startHelperToResumeAction) == true)
+      let switchedOff = PlainLanguage.savedInstallationHelperStopped(switchedOff: true)
+      XCTAssertEqual(switchedOff.headline, "The installer helper is turned off")
+      XCTAssertTrue(switchedOff.remedy?.contains(PlainLanguage.startHelperToResumeAction) == true)
+
       // A run that may have changed the disk keeps the careful remedy.
       let changed = PlainLanguage.engineFailure(
         EngineFailureNotice(

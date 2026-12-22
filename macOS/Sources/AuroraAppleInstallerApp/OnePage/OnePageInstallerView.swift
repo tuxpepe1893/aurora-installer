@@ -821,7 +821,14 @@ struct OnePageInstallerView: View {
         Button(PlainLanguage.startOver) { showsStartOverConfirmation = true }
           .auroraSecondaryButton()
       }
-      if failure.retryRecoveryAvailable {
+      if session.helperResumeAvailable {
+        Button(PlainLanguage.startHelperToResumeAction) {
+          session.presentResumeHelperCredentials()
+        }
+        .auroraPrimaryButton()
+        .disabled(!session.canStartHelperToResume)
+        .keyboardShortcut(.defaultAction)
+      } else if failure.retryRecoveryAvailable {
         Button(PlainLanguage.retry) { showsRecoveryRetryConfirmation = true }
           .auroraPrimaryButton()
           .disabled(!session.canRetryRecoveryAuthorization)
@@ -967,7 +974,7 @@ struct OnePageInstallerView: View {
       if let technical {
         InstallerDetailsButton(title: "Details", text: technical)
       }
-      if session.hasExecutionStarted && !retryAvailable {
+      if session.hasExecutionStarted && !retryAvailable && !session.helperResumeAvailable {
         CautionCallout(
           text:
             "You can’t restart this installation yet. Keep this Mac plugged in, and check Completed steps."

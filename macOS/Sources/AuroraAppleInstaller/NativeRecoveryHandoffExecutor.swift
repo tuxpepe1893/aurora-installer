@@ -41,6 +41,11 @@
           throw NativeRecoveryJournalError.invalidState
         }
         throw NativeInstallerExecutionError.recoveryAuthorizationFailed
+      } catch NativeHandoffValidationError.startupSelectionFailed(let detail) {
+        guard try journal.snapshot().state == .started else {
+          throw NativeRecoveryJournalError.invalidState
+        }
+        throw NativeHandoffValidationError.startupSelectionFailed(detail)
       }
       try journal.recordPrepared()
       return try journal.complete()

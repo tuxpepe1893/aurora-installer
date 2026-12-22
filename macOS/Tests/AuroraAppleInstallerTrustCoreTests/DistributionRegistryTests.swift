@@ -235,13 +235,14 @@
     func testLogosAreOnlyThoseTheProjectsTermsAllow() {
       // Fedora Remix, NixOS and Debian logos are licensed for identification;
       // Arch Linux ARM's logo is shown on the Arch Linux ARM choice only under
-      // written permission (2026-12-02). BrandSources/manifest.json records
-      // each asset's source, licence, and permission.
+      // written permission (2026-12-02). Ubuntu's is our own drawing, not
+      // Canonical's logo. BrandSources/manifest.json records each asset's
+      // source, licence, and permission.
       XCTAssertEqual(
         Dictionary(uniqueKeysWithValues: DistributionRegistry.all.map { ($0.id, $0.logo) }),
         [
           "fedora": "fedora", "arch": "arch", "nixos": "nixos", "omarchy": "omarchy",
-          "debian": "debian", "ubuntu": nil,
+          "debian": "debian", "ubuntu": "ubuntu",
         ])
     }
 

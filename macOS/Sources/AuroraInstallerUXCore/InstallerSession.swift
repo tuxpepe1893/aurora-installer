@@ -161,6 +161,10 @@
     /// Only the person's confirmed Start over acts on it.
     public private(set) var startOverAvailable = false
     public private(set) var startOverMessage: String?
+    /// True when a saved installation exists, the session helper is not
+    /// running (for example after a reboot), and this build can start it.
+    public private(set) var helperResumeAvailable = false
+    private var helperResumeSwitchedOff = false
 
     private let environment: any InstallerEnvironment
     private var retrySheet = CredentialSheetState.hidden
@@ -296,6 +300,14 @@
         && environment.helperStatus.isReady
     }
 
+    /// Doesn't ask whether this Mac may install: after a restart it hasn't been
+    /// inspected yet, which counts as blocked. A saved job exists only on a Mac
+    /// that passed that check, and resuming it checks the Mac again.
+    public var canStartHelperToResume: Bool {
+      guard case .failed = phase else { return false }
+      return helperResumeAvailable && !isBusy && !isExecuting && credentialSheet.context == nil
+    }
+
     public var canStartOver: Bool {
       guard case .failed = phase else { return false }
       return startOverAvailable && hasExecutionStarted && !isBusy && !isExecuting
@@ -350,55 +362,12 @@
 
       do {
         if try environment.hasPendingInstallation() {
-          let currentOperation = operationID
-          hasExecutionStarted = true
-          isExecuting = true
-          defer { isExecuting = false }
-          installStartedAt = Date()
-          phase = .installing(journal.display(startedAt: installStartedAt))
-          let received = SessionJournalBuffer()
-          let restoration = try await environment.resumeInstallation(
-            journal: { [weak self] chunk in
-              received.append(chunk)
-              Task { @MainActor in
-                guard let self, self.operationID == currentOperation else { return }
-                self.drainJournal(received)
-              }
-            },
-            preparation: { [weak self] step in
-              Task { @MainActor in
-                guard let self, self.operationID == currentOperation else { return }
-                self.journal.prepare(helperStep: step)
-                self.showPreparation()
-              }
-            },
-            startedAt: { [weak self] started in
-              Task { @MainActor in
-                guard let self, self.operationID == currentOperation else { return }
-                self.installStartedAt = started
-                self.showPreparation()
-              }
-            },
-            statusDetail: makeStatusDetailHandler(operation: currentOperation)
-          )
-          guard operationID == currentOperation else { return }
-          drainJournal(received)
-          operationID = UUID()
-          switch restoration {
-          case .completed(let completion):
-            await route(completion)
-          case .failedBeforeDiskChanges(let failure):
-            hasExecutionStarted = false
-            phase = .failed(PlainLanguage.failure(for: failure))
-          case .requiresRecoveryAuthorization:
-            restoredRecoveryRetry = true
-            recoveryRetryAvailable = true
-            phase = .failed(
-              PlainLanguage.failure(
-                for: EngineXPCSubmissionError.recoveryAuthorizationFailed,
-                retryRecoveryAvailable: true))
-            await refreshPendingOptions()
+          let helper = await environment.probeHelperStatus()
+          if Self.helperCanBeStartedToResume(helper) {
+            presentStoppedHelperForPendingInstallation(helper)
+            return
           }
+          await resumePendingInstallation()
           return
         }
         let host = try await environment.inspect()
@@ -447,6 +416,103 @@
           )
         }
       } catch {
+        if error as? EngineXPCSubmissionError == .machineOwnerCredentialsRejected {
+          hasExecutionStarted = false
+        }
+        if hasExecutionStarted {
+          phase = .failed(PlainLanguage.failure(for: error))
+          await refreshPendingOptions(after: error)
+        } else {
+          phase = .unsupported(PlainLanguage.failure(for: error))
+        }
+      }
+    }
+
+    private static func helperCanBeStartedToResume(_ helper: HelperDisplay) -> Bool {
+      helper.canInstall && (helper.status == .missing || helper.status == .disabled)
+    }
+
+    private func presentStoppedHelperForPendingInstallation(_ helper: HelperDisplay) {
+      hasExecutionStarted = true
+      helperResumeAvailable = true
+      helperResumeSwitchedOff = helper.canTurnBackOn
+      startOverAvailable = false
+      phase = .failed(
+        PlainLanguage.savedInstallationHelperStopped(switchedOff: helper.canTurnBackOn))
+    }
+
+    private func resumePendingInstallation() async {
+      operationID = UUID()
+      let currentOperation = operationID
+      hasExecutionStarted = true
+      helperResumeAvailable = false
+      helperResumeSwitchedOff = false
+      isExecuting = true
+      defer { isExecuting = false }
+      journal.reset()
+      latestStatusDetailSequence = 0
+      installStartedAt = Date()
+      phase = .installing(journal.display(startedAt: installStartedAt))
+      let received = SessionJournalBuffer()
+      do {
+        let restoration = try await environment.resumeInstallation(
+          journal: { [weak self] chunk in
+            received.append(chunk)
+            Task { @MainActor in
+              guard let self, self.operationID == currentOperation else { return }
+              self.drainJournal(received)
+            }
+          },
+          preparation: { [weak self] step in
+            Task { @MainActor in
+              guard let self, self.operationID == currentOperation else { return }
+              self.journal.prepare(helperStep: step)
+              self.showPreparation()
+            }
+          },
+          startedAt: { [weak self] started in
+            Task { @MainActor in
+              guard let self, self.operationID == currentOperation else { return }
+              self.installStartedAt = started
+              self.showPreparation()
+            }
+          },
+          statusDetail: makeStatusDetailHandler(operation: currentOperation)
+        )
+        guard operationID == currentOperation else { return }
+        drainJournal(received)
+        operationID = UUID()
+        switch restoration {
+        case .completed(let completion):
+          await route(completion)
+        case .failedBeforeDiskChanges(let failure):
+          hasExecutionStarted = false
+          phase = .failed(PlainLanguage.failure(for: failure))
+        case .requiresRecoveryAuthorization:
+          restoredRecoveryRetry = true
+          recoveryRetryAvailable = true
+          phase = .failed(
+            PlainLanguage.failure(
+              for: EngineXPCSubmissionError.recoveryAuthorizationFailed,
+              retryRecoveryAvailable: true))
+          await refreshPendingOptions()
+        case .requiresRecoveryRetry(let failure):
+          restoredRecoveryRetry = true
+          recoveryRetryAvailable = true
+          phase = .failed(
+            PlainLanguage.failure(for: failure, retryRecoveryAvailable: true))
+          await refreshPendingOptions()
+        }
+      } catch {
+        drainJournal(received)
+        operationID = UUID()
+        if error as? InstallerJobError == .unavailable {
+          let helper = await environment.probeHelperStatus()
+          if Self.helperCanBeStartedToResume(helper) {
+            presentStoppedHelperForPendingInstallation(helper)
+            return
+          }
+        }
         if error as? EngineXPCSubmissionError == .machineOwnerCredentialsRejected {
           hasExecutionStarted = false
         }
@@ -942,6 +1008,21 @@
       )
     }
 
+    /// Presents the administrator password sheet to start the session helper
+    /// so a saved installation can be loaded after a reboot.
+    public func presentResumeHelperCredentials() {
+      guard canStartHelperToResume else {
+        return
+      }
+      retrySheet = .presented(
+        CredentialSheetContext(
+          kind: .startHelperToResume,
+          bindingDigest: "",
+          helperSwitchedOff: helperResumeSwitchedOff
+        )
+      )
+    }
+
     /// Run by the credential sheet as it appears: asks the helper itself and,
     /// when the person switched it off in Login Items, tells the sheet so it
     /// can offer to turn it back on before the password is typed.
@@ -1079,6 +1160,44 @@
           )
           return
         }
+      case .startHelperToResume:
+        guard helperResumeAvailable, !isBusy else {
+          dismissCredentials()
+          return
+        }
+        retrySheet = .presented(context.verifying())
+        isExecuting = true
+        do {
+          try await environment.ensureHelper(
+            authorization, reenablingSwitchedOff: context.helperSwitchedOff)
+        } catch {
+          isExecuting = false
+          if let submission = error as? EngineXPCSubmissionError,
+            submission == .machineOwnerCredentialsRejected
+          {
+            retrySheet = .presented(context.failed(.credentialsRejected))
+            return
+          }
+          if let setup = error as? InstallerHelperSetupError {
+            let sheetError = Self.credentialSheetError(for: setup)
+            if sheetError == .helperSwitchedOff {
+              helperResumeSwitchedOff = true
+            }
+            retrySheet = .presented(context.failed(sheetError))
+            return
+          }
+          retrySheet = .hidden
+          phase = .failed(PlainLanguage.failure(for: error))
+          return
+        }
+        retrySheet = .hidden
+        helperResumeAvailable = false
+        helperResumeSwitchedOff = false
+        isExecuting = false
+        isBusy = true
+        defer { isBusy = false }
+        await resumePendingInstallation()
+        return
       }
 
       operationID = UUID()
@@ -1217,6 +1336,18 @@
       phase = .installing(journal.display(startedAt: installStartedAt))
     }
 
+    private static func credentialSheetError(
+      for setup: InstallerHelperSetupError
+    ) -> CredentialSheetError {
+      switch setup {
+      case .cancelled: .helperSetupCancelled
+      case .switchedOff: .helperSwitchedOff
+      case .busy: .helperBusy
+      case .notAdministrator: .notAdministrator
+      case .unavailable, .failed: .helperSetupFailed
+      }
+    }
+
     private func handleExecutionFailure(
       _ error: any Error,
       context: CredentialSheetContext,
@@ -1274,14 +1405,7 @@
         if context.kind != .retryRecoveryAuthorization {
           hasExecutionStarted = false
         }
-        let sheetError: CredentialSheetError =
-          switch setup {
-          case .cancelled: .helperSetupCancelled
-          case .switchedOff: .helperSwitchedOff
-          case .busy: .helperBusy
-          case .notAdministrator: .notAdministrator
-          case .unavailable, .failed: .helperSetupFailed
-          }
+        let sheetError = Self.credentialSheetError(for: setup)
         let reopened = context.failed(sheetError)
         if context.kind != .retryRecoveryAuthorization, let plan {
           phase = .awaitingInstall(plan, helper: helper, sheet: .presented(reopened))
@@ -1626,6 +1750,8 @@
       recoveryRetryAvailable = false
       startOverAvailable = false
       startOverMessage = nil
+      helperResumeAvailable = false
+      helperResumeSwitchedOff = false
       isExecuting = false
       lastHost = nil
       layoutListsRecoveryTarget = false
@@ -1655,6 +1781,8 @@
       recoveryRetryAvailable = false
       startOverAvailable = false
       startOverMessage = nil
+      helperResumeAvailable = false
+      helperResumeSwitchedOff = false
       isExecuting = false
       refusedPlan = nil
       if !keepingPrefetch {

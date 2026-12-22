@@ -1032,7 +1032,16 @@
       else {
         return false
       }
-      return submissionError == .recoveryAuthorizationFailed
+      switch submissionError {
+      case .recoveryAuthorizationFailed:
+        return true
+      case .engineFailed(let notice):
+        return !notice.diskUnchanged
+          && notice.reason == .recoveryPreparation
+          && NativeInstallerExecutor.isStartupSelectionSummary(notice.summary)
+      default:
+        return false
+      }
     }
   }
 

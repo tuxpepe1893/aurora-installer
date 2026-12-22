@@ -78,6 +78,8 @@ enum RecoveryBranding {
       logo = "nixos"
     } else if lower.contains("debian") {
       logo = "debian"
+    } else if lower.contains("ubuntu") {
+      logo = "ubuntu"
     } else if lower.contains("omarchy") {
       logo = "omarchy"
     } else {

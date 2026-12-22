@@ -81,6 +81,7 @@
           "omarchy.png", "fedora.png", "fedora@2x.png", "fedora-dark.png", "fedora-dark@2x.png",
           "arch.png", "arch@2x.png", "arch-dark.png", "arch-dark@2x.png",
           "nixos.png", "nixos@2x.png", "debian.png", "debian@2x.png",
+          "ubuntu.png", "ubuntu@2x.png", "ubuntu-dark.png", "ubuntu-dark@2x.png",
         ])
       let manifest = try Self.brandManifest()
       for file in files {
@@ -107,6 +108,11 @@
           "Fedora_Remix_secondary_mark.svg") ?? false)
       XCTAssertNotNil(manifest["DistributionLogos/arch.png"]?["permission"])
       XCTAssertNotNil(manifest["DistributionLogos: not used"]?["steamos"])
+      // Ubuntu's tile is our own drawing until Canonical permits its logo.
+      XCTAssertNotNil(manifest["DistributionLogos: not used"]?["canonical"])
+      XCTAssertEqual(
+        manifest["DistributionLogos/ubuntu.png"]?["license"],
+        "Original artwork by Aurora Silicon, placeholder pending Canonical permission")
       let credits = TrademarkNotice.credits.string
       XCTAssertTrue(credits.contains("Fedora Remix mark"))
       XCTAssertTrue(credits.contains("NixOS Logo\u{201D} by Simon Frankau"))

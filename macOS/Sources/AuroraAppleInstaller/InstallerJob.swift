@@ -289,6 +289,14 @@
     /// tuning) for the installer summary. Older helpers never report it.
     public var warnings: [String]? = nil
 
+    /// The typed failure recorded when a job paused at a retryable Recovery
+    /// handoff checkpoint, so reopening the app preserves non-password startup
+    /// selection failures instead of reporting them as wrong-password retries.
+    public var recoveryRetryFailure: EngineXPCSubmissionError? {
+      guard recoveryRetryAvailable, let failure else { return nil }
+      return failure.submissionError()
+    }
+
     public var initialFailureWithoutDiskChanges: EngineXPCSubmissionError? {
       guard phase == .failed, recoveryAttempt == nil, let failure, failure.diskUnchanged else {
         return nil

@@ -31,7 +31,7 @@ ICONS = ROOT / 'Packaging/DistributionIcons'
 AURORA_ICON = ICONS / 'aurora.icns'
 DISTRIBUTION_ICONS = {
     distribution: ICONS / (distribution + '.icns')
-    for distribution in ('fedora', 'arch', 'nixos', 'omarchy', 'debian')
+    for distribution in ('fedora', 'arch', 'nixos', 'omarchy', 'debian', 'ubuntu')
 }
 
 

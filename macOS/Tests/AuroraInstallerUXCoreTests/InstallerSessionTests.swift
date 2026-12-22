@@ -1301,6 +1301,96 @@
       XCTAssertEqual(environment.calls, ["ensureHelper:owner", "execute"])
     }
 
+    func testPostRebootPendingInstallationPromptsToStartStoppedHelperAndResumesSavedJob()
+      async throws
+    {
+      let environment = MockInstallerEnvironment()
+      environment.pendingInstallation = true
+      environment.helper = HelperDisplay(status: .missing, canInstall: true)
+      environment.startOverAvailable = true
+      let startupNotice = EngineFailureNotice(
+        reason: .recoveryPreparation, exitStatus: 1, diskUnchanged: false,
+        summary: "macOS couldn't set Aurora as the startup disk: BYErrorDomain Code=410")
+      environment.pendingRecoveryFailure = .engineFailed(startupNotice)
+
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+
+      // Did not hang in resumeInstallation or enable Start over when helper is gone after reboot.
+      XCTAssertEqual(environment.resumeCount, 0)
+      XCTAssertTrue(session.helperResumeAvailable)
+      XCTAssertTrue(session.canStartHelperToResume)
+      XCTAssertFalse(session.canStartOver)
+      guard case .failed(let stoppedFailure) = session.phase else {
+        return XCTFail("Expected stopped helper failure, got \(session.phase)")
+      }
+      XCTAssertEqual(stoppedFailure.headline, "The installer helper stopped")
+
+      // Presenting credentials opens startHelperToResume; wrong password reopens in place.
+      session.presentResumeHelperCredentials()
+      XCTAssertEqual(session.credentialSheet.context?.kind, .startHelperToResume)
+      environment.ensureHelperError = EngineXPCSubmissionError.machineOwnerCredentialsRejected
+      await session.submit(try authorization())
+      XCTAssertEqual(session.credentialSheet.context?.error, .credentialsRejected)
+      XCTAssertTrue(session.helperResumeAvailable)
+      XCTAssertEqual(environment.resumeCount, 0)
+
+      // Valid password starts the helper and loads the saved job with its non-password failure.
+      await session.submit(try authorization())
+      XCTAssertEqual(environment.calls, ["ensureHelper:owner", "ensureHelper:owner"])
+      XCTAssertEqual(environment.resumeCount, 1)
+      XCTAssertFalse(session.helperResumeAvailable)
+      XCTAssertNil(session.credentialSheet.context)
+      XCTAssertTrue(session.canRetryRecoveryAuthorization)
+      guard case .failed(let resumedFailure) = session.phase else {
+        return XCTFail("Expected resumed failure, got \(session.phase)")
+      }
+      XCTAssertTrue(resumedFailure.retryRecoveryAvailable)
+      XCTAssertEqual(
+        resumedFailure.headline, "macOS couldn’t select Aurora as the startup disk")
+      XCTAssertFalse(resumedFailure.remedy?.contains("password you used before") == true)
+    }
+
+    func testPostRebootHelperCanStartBeforeThisMacIsInspected() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.pendingInstallation = true
+      environment.helper = HelperDisplay(status: .missing, canInstall: true)
+      environment.pendingRecoveryRetry = true
+      // The live environment reports blocked until something inspects the Mac.
+      environment.installationBlocked = true
+
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+
+      XCTAssertTrue(session.canStartHelperToResume)
+      session.presentResumeHelperCredentials()
+      XCTAssertEqual(session.credentialSheet.context?.kind, .startHelperToResume)
+      await session.submit(try authorization())
+      XCTAssertEqual(environment.calls, ["ensureHelper:owner"])
+      XCTAssertEqual(environment.resumeCount, 1)
+    }
+
+    func testPostRebootPendingInstallationOffersReenableWhenHelperIsSwitchedOff() async throws {
+      let environment = MockInstallerEnvironment()
+      environment.pendingInstallation = true
+      environment.helper = HelperDisplay(status: .disabled, canInstall: true)
+      environment.pendingRecoveryRetry = true
+
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+
+      XCTAssertEqual(environment.resumeCount, 0)
+      XCTAssertTrue(session.helperResumeAvailable)
+      session.presentResumeHelperCredentials()
+      XCTAssertEqual(session.credentialSheet.context?.kind, .startHelperToResume)
+      XCTAssertEqual(session.credentialSheet.context?.helperSwitchedOff, true)
+
+      await session.submit(try authorization())
+      XCTAssertEqual(environment.calls, ["ensureHelper:owner:reenable"])
+      XCTAssertEqual(environment.resumeCount, 1)
+      XCTAssertTrue(session.canRetryRecoveryAuthorization)
+    }
+
     func testATypoDuringHelperSetupShowsTheUsualRejection() async throws {
       let environment = MockInstallerEnvironment()
       environment.helper = HelperDisplay(status: .missing, canInstall: true)
@@ -2323,6 +2413,7 @@
 
     var pendingInstallation = false
     var pendingRecoveryRetry = false
+    var pendingRecoveryFailure: EngineXPCSubmissionError?
     var pendingInitialFailure: EngineXPCSubmissionError?
     var resumeError: (any Error)?
     var resumeGate: OperationGate?
@@ -2371,6 +2462,7 @@
       await resumeGate?.wait()
       if let resumeError { throw resumeError }
       if let pendingInitialFailure { return .failedBeforeDiskChanges(pendingInitialFailure) }
+      if let pendingRecoveryFailure { return .requiresRecoveryRetry(pendingRecoveryFailure) }
       if pendingRecoveryRetry { return .requiresRecoveryAuthorization }
       return .completed(
         CompletionDisplay(

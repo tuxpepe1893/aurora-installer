@@ -12,10 +12,38 @@
         && UUID(uuidString: volume.uuid)?.uuidString == volume.uuid
     }
 
-    /// True when `live` equals `recorded`, or equals `recorded` plus one new
-    /// ungrouped Update volume when `recorded` had none.
+    /// Synthesized APFS volume BSD identifiers (such as `disk6s2` vs `disk2s2`)
+    /// can renumber across a reboot while the underlying APFS volume identity,
+    /// name, roles, and volume group stay identical.
+    private static func matchesVolume(_ live: RemovalVolume, recorded: RemovalVolume) -> Bool {
+      live.uuid == recorded.uuid && live.name == recorded.name
+        && live.roles == recorded.roles && live.group == recorded.group
+    }
+
+    private static func sameVolumes(_ live: [RemovalVolume], _ recorded: [RemovalVolume]) -> Bool {
+      guard live.count == recorded.count else { return false }
+      let liveUUIDs = Set(live.map(\.uuid))
+      let recordedUUIDs = Set(recorded.map(\.uuid))
+      guard liveUUIDs.count == live.count, recordedUUIDs.count == recorded.count else {
+        return false
+      }
+      let liveSorted = live.sorted { $0.uuid < $1.uuid }
+      let recordedSorted = recorded.sorted { $0.uuid < $1.uuid }
+      return zip(liveSorted, recordedSorted).allSatisfy { matchesVolume($0, recorded: $1) }
+    }
+
+    private static func sameContainer(
+      _ live: RemovalContainer, _ recorded: RemovalContainer
+    ) -> Bool {
+      live.uuid == recorded.uuid && live.storeUUID == recorded.storeUUID
+        && sameVolumes(live.volumes, recorded.volumes)
+    }
+
+    /// True when `live` matches `recorded` (tolerating renumbered synthesized
+    /// APFS BSD identifiers), or matches `recorded` plus one new ungrouped
+    /// Update volume when `recorded` had none.
     static func matches(_ live: [RemovalVolume], recorded: [RemovalVolume]) -> Bool {
-      if live == recorded { return true }
+      if sameVolumes(live, recorded) { return true }
       guard !recorded.contains(where: { $0.roles == ["Update"] }),
         live.count == recorded.count + 1
       else { return false }
@@ -24,7 +52,7 @@
       guard added.count == 1, let update = added.first, isUpdateVolume(update) else {
         return false
       }
-      return live.filter { $0.uuid != update.uuid } == recorded
+      return sameVolumes(live.filter { $0.uuid != update.uuid }, recorded)
     }
 
     static func matches(_ live: RemovalContainer, recorded: RemovalContainer) -> Bool {
@@ -32,8 +60,9 @@
         && matches(live.volumes, recorded: recorded.volumes)
     }
 
-    /// True when `live` matches `recorded`, allowing at most one late-appearing
-    /// ungrouped Update volume in the startup container named by `stubStoreUUID`.
+    /// True when `live` matches `recorded`, allowing renumbered synthesized APFS
+    /// container/volume BSD identifiers and at most one late-appearing ungrouped
+    /// Update volume in the startup container named by `stubStoreUUID`.
     static func matches(
       _ live: RemovalSnapshot, recorded: RemovalSnapshot, stubStoreUUID: String
     ) -> Bool {
@@ -41,12 +70,16 @@
         live.diskSize == recorded.diskSize, live.macOSStoreUUID == recorded.macOSStoreUUID,
         live.macOSContainerUUID == recorded.macOSContainerUUID,
         live.partitions == recorded.partitions,
-        live.containers.count == recorded.containers.count
+        live.containers.count == recorded.containers.count,
+        Set(live.containers.map(\.uuid)).count == live.containers.count,
+        Set(recorded.containers.map(\.uuid)).count == recorded.containers.count
       else { return false }
-      return zip(live.containers, recorded.containers).allSatisfy { current, saved in
+      let liveContainers = live.containers.sorted { $0.uuid < $1.uuid }
+      let recordedContainers = recorded.containers.sorted { $0.uuid < $1.uuid }
+      return zip(liveContainers, recordedContainers).allSatisfy { current, saved in
         saved.storeUUID == stubStoreUUID
           ? matches(current, recorded: saved)
-          : current == saved
+          : sameContainer(current, saved)
       }
     }
   }

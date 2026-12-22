@@ -626,7 +626,18 @@
             package: package, journal: journal,
             authorization: authorization, requirement: requirement, fullReadback: fullReadback)
         }
-      } catch let error as NativeInstallerExecutionError { throw error } catch {
+      } catch let error as NativeInstallerExecutionError {
+        throw error
+      } catch NativeHandoffValidationError.startupSelectionFailed(let detail) {
+        let redacted = EngineStandardErrorRedactor.redact(
+          Data(detail.utf8), truncated: false, secrets: [authorization.password])
+        throw NativeInstallerExecutionError.engineFailed(
+          EngineFailureReport(
+            notice: EngineFailureNotice(
+              reason: .recoveryPreparation, exitStatus: 1,
+              diskUnchanged: false, summary: Self.startupSelectionSummary(redacted)),
+            redactedStandardErrorTail: redacted))
+      } catch {
         throw NativeInstallerExecutionError.engineFailed(
           EngineFailureReport(
             notice: EngineFailureNotice(
@@ -912,6 +923,8 @@
       switch error {
       case NativeHandoffValidationError.authorizationFailed:
         return "macOS didn't accept the password to choose this installation as the startup disk."
+      case NativeHandoffValidationError.startupSelectionFailed(let detail):
+        return Self.startupSelectionSummary(detail)
       case NativePreservedInstallError.changedLayout, NativePreservedInstallError.unavailable:
         return NativeStage1UpdateError.changedInstallation.summary
       case is NativeBootChainError:
@@ -922,6 +935,10 @@
     }
 
     static func preservedSummary(for error: any Error) -> String? {
+      let underlying = (error as? NativePreservedBootSelectionFailure)?.operation ?? error
+      if case NativeHandoffValidationError.startupSelectionFailed(let detail) = underlying {
+        return Self.startupSelectionSummary(detail)
+      }
       if let chain = error as? NativeBootChainError, chain.releaseLacksMachO {
         return NativeBootChainError.releaseLacksMachOSummary
       }
@@ -969,6 +986,20 @@
       case is CancellationError: "\(sourceOwnerSummaryPrefix): the check was canceled."
       default: "\(sourceOwnerSummaryPrefix)."
       }
+    }
+
+    private static let startupSelectionSummaryPrefix =
+      "macOS couldn't set Aurora as the startup disk"
+
+    static func startupSelectionSummary(_ detail: String) -> String {
+      let clean = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !clean.isEmpty else { return "\(startupSelectionSummaryPrefix)." }
+      return "\(startupSelectionSummaryPrefix): \(clean)"
+    }
+
+    public static func isStartupSelectionSummary(_ summary: String) -> Bool {
+      summary == "\(startupSelectionSummaryPrefix)."
+        || summary.hasPrefix("\(startupSelectionSummaryPrefix): ")
     }
 
     /// Whether a shown summary is a refusal about macOS's Preboot list of

@@ -191,6 +191,122 @@
       }
     }
 
+    func testPostRebootRetryToleratesRenumberedAPFSContainersAndESPFATLabelDiscovery() async throws
+    {
+      let fixture = try NativeRecoveryHandoffFixture()
+      defer { fixture.remove() }
+      try fixture.writeMetadataWithDefaultOSName("Fedora")
+
+      // Simulate reboot renumbering both GPT slices (disk0s4..disk0s7 -> disk0s14..disk0s17)
+      // and synthesized APFS containers (disk4/disk8 -> disk5/disk2) while the recorded journal
+      // evidence still carries the pre-reboot names, plus ESP FAT label discovery on mount.
+      let sliceRenumber = [
+        "disk0s4": "disk0s14", "disk0s5": "disk0s15",
+        "disk0s6": "disk0s16", "disk0s7": "disk0s17",
+      ]
+      fixture.espPartitionIdentifier = "disk0s15"
+      fixture.partitionRenumberMap = ["disk0s16": "disk0s6", "disk0s17": "disk0s7"]
+      fixture.diskSnapshot.partitions = fixture.diskSnapshot.partitions.map { part in
+        let identifier = sliceRenumber[part.identifier] ?? part.identifier
+        let name = part.identifier == "disk0s5" ? "" : part.name
+        return RemovalPartition(
+          identifier: identifier, uuid: part.uuid, type: part.type,
+          offset: part.offset, size: part.size, name: name)
+      }
+      fixture.macOSContainerRef = "disk5"
+      fixture.stubContainerRef = "disk2"
+      fixture.systemVolumeIdentifier = "disk2s2"
+      fixture.sourceSystemIdentifier = "disk5s1"
+      fixture.sourcePrebootIdentifier = "disk5s3"
+      let macContainer = fixture.diskSnapshot.containers[0]
+      let stubContainer = fixture.diskSnapshot.containers[1]
+      fixture.diskSnapshot.containers = [
+        RemovalContainer(
+          uuid: stubContainer.uuid, storeUUID: stubContainer.storeUUID,
+          volumes: stubContainer.volumes.enumerated().map { idx, vol in
+            RemovalVolume(
+              uuid: vol.uuid, name: vol.name, roles: vol.roles, group: vol.group,
+              identifier: vol.roles == ["System"] ? "disk2s2" : "disk2s\(idx + 3)")
+          }),
+        RemovalContainer(
+          uuid: macContainer.uuid, storeUUID: macContainer.storeUUID,
+          volumes: macContainer.volumes.enumerated().map { idx, vol in
+            let id =
+              vol.roles == ["System"]
+              ? "disk5s1"
+              : (vol.roles == ["Preboot"] ? "disk5s3" : "disk5s\(idx + 5)")
+            return RemovalVolume(
+              uuid: vol.uuid, name: vol.name, roles: vol.roles, group: vol.group, identifier: id)
+          }),
+      ]
+      fixture.espNameAfterFirstSnapshot = "EFI - FEDOR"
+
+      let transcript = try await fixture.executor().execute(
+        package: fixture.package, journal: fixture.journalURL,
+        authorization: fixture.authorization(), requirement: "fixture", fullReadback: true)
+      XCTAssertFalse(transcript.isEmpty)
+      XCTAssertEqual(fixture.rawReads, ["disk0s16", "disk0s17"])
+      XCTAssertEqual(fixture.blessCalls, 1)
+      XCTAssertEqual(fixture.lastBlessDevice, "/dev/disk2s2")
+      XCTAssertEqual(try fixture.journalSnapshot().state, .complete)
+    }
+
+    func testNonCredentialBlessFailureIsNotReportedAsWrongPasswordAndRemainsRetryable() async throws
+    {
+      let fixture = try NativeRecoveryHandoffFixture()
+      defer { fixture.remove() }
+      let bootPolicyError = RemovalStartupRefusal(
+        reason:
+          "Error Domain=BYErrorDomain Code=410 \"Failed to create paired recovery local policy\"",
+        output:
+          "BootPolicy: SEP command 82 returned 6\n"
+          + "Error Domain=BYErrorDomain Code=410 \"Failed to create paired recovery local policy\" "
+          + "(image4 (6))")
+      fixture.blessError = bootPolicyError
+      do {
+        _ = try await fixture.executor().execute(
+          package: fixture.package, journal: fixture.journalURL,
+          authorization: fixture.authorization(), requirement: "fixture", fullReadback: false)
+        XCTFail("Expected startup selection failure")
+      } catch let error as NativeHandoffValidationError {
+        XCTAssertEqual(error, .startupSelectionFailed(bootPolicyError.reason))
+      }
+      XCTAssertEqual(try fixture.journalSnapshot().state, .started)
+      XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.activeVersion.path))
+
+      // Verify RecoveryAuthorizationRetryPolicy admits the mapped engine failure.
+      let notice = EngineFailureNotice(
+        reason: .recoveryPreparation, exitStatus: 1, diskUnchanged: false,
+        summary: NativeInstallerExecutor.startupSelectionSummary(bootPolicyError.reason))
+      XCTAssertTrue(NativeInstallerExecutor.isStartupSelectionSummary(notice.summary))
+      XCTAssertTrue(
+        RecoveryAuthorizationRetryPolicy.isEligible(
+          after: EngineXPCSubmissionError.engineFailed(notice)))
+
+      // Credential refusal from bless still maps to recoveryAuthorizationFailed.
+      fixture.blessError = RemovalStartupRefusal(reason: "Authentication failed for user mina")
+      do {
+        _ = try await fixture.executor().execute(
+          package: fixture.package, journal: fixture.journalURL,
+          authorization: fixture.authorization(), requirement: "fixture", fullReadback: false)
+        XCTFail("Expected recoveryAuthorizationFailed")
+      } catch {
+        XCTAssertEqual(error as? NativeInstallerExecutionError, .recoveryAuthorizationFailed)
+      }
+      XCTAssertEqual(
+        NativeRecoveryHandoffPlatform.classifyBlessFailure(
+          RemovalStartupRefusal(
+            reason: "BootPolicy: user is not a volume owner; authentication denied")),
+        .authorizationFailed)
+      XCTAssertEqual(
+        NativeRecoveryHandoffPlatform.classifyBlessFailure(
+          RemovalStartupRefusal(reason: "bless stopped with code 1")),
+        .authorizationFailed)
+      XCTAssertEqual(
+        NativeRecoveryHandoffPlatform.classifyBlessFailure(RemovalStartupRefusal(reason: "")),
+        .authorizationFailed)
+    }
+
     func testFailedAuthorizationPreservesAnEightRecordRetryAndRetryRechecksAllImages() async throws
     {
       let fixture = try NativeRecoveryHandoffFixture()
@@ -440,13 +556,25 @@
     let system: URL
     let esp: URL
     let sourcePreboot: URL
-    let package: ImportedEngineHandoffPackage
+    var package: ImportedEngineHandoffPackage
     let journalURL: URL
     let vector: [String: Any]
-    let diskSnapshot: RemovalSnapshot
+    var diskSnapshot: RemovalSnapshot
     var rawReads = [String]()
     var blessCalls = 0
-    var rejectBless = false, rejectRoot = false, rejectOwner = false, rejectSignature = false
+    var rejectBless = false
+    var blessError: (any Error)?
+    var lastBlessDevice: String?
+    var macOSContainerRef = "disk4"
+    var stubContainerRef = "disk8"
+    var systemVolumeIdentifier = "disk8s1"
+    var sourceSystemIdentifier = "disk4s1"
+    var sourcePrebootIdentifier = "disk4s3"
+    var espPartitionIdentifier = "disk0s5"
+    var partitionRenumberMap = [String: String]()
+    var espNameAfterFirstSnapshot: String?
+    private var snapshotCalls = 0
+    var rejectRoot = false, rejectOwner = false, rejectSignature = false
     var rejectStartup = false, rejectMount = false, rejectLayout = false
     var observedDevice: String?
     var activeVersion: URL {
@@ -606,6 +734,67 @@
         to: journalURL, atomically: false, encoding: .utf8)
     }
 
+    func writeMetadataWithDefaultOSName(_ name: String) throws {
+      let oldMetadata = try Data(contentsOf: package.metadataURL)
+      var metadataObject = try JSONSerialization.jsonObject(with: oldMetadata) as! [String: Any]
+      var osList = metadataObject["os_list"] as! [[String: Any]]
+      osList[0]["default_os_name"] = name
+      metadataObject["os_list"] = osList
+      let updatedMetadata = try JSONSerialization.data(
+        withJSONObject: metadataObject, options: [.sortedKeys])
+      XCTAssertEqual(chmod(package.metadataURL.path, 0o600), 0)
+      try updatedMetadata.write(to: package.metadataURL)
+      XCTAssertEqual(chmod(package.metadataURL.path, 0o400), 0)
+
+      let oldMetaDigest = SHA256Digest(hashing: oldMetadata).rawValue
+      let newMetaDigest = SHA256Digest(hashing: updatedMetadata).rawValue
+      let records = try EngineTranscriptDecoder().decode(Data(contentsOf: journalURL))
+      guard case .plan(let plan) = records[2].message else {
+        XCTFail("Expected plan record at sequence 3")
+        return
+      }
+      let updatedPlan = EnginePlanMessage(
+        planDigest: plan.planDigest, deviceIdentifier: plan.deviceIdentifier,
+        storeIdentifier: plan.storeIdentifier, layoutDigest: plan.layoutDigest,
+        candidateKind: plan.candidateKind, sourceIdentifier: plan.sourceIdentifier,
+        offsetBytes: plan.offsetBytes, lengthBytes: plan.lengthBytes,
+        engineVersion: plan.engineVersion, engineDigest: plan.engineDigest,
+        metadataDigest: newMetaDigest, payloadDigest: plan.payloadDigest,
+        repairManifestDigest: plan.repairManifestDigest,
+        requiredHumanSteps: plan.requiredHumanSteps)
+      let oldPlanDigest = plan.planDigest
+      let newPlanDigest = updatedPlan.computedPlanDigest
+
+      var journal = try String(contentsOf: journalURL, encoding: .utf8)
+      XCTAssertTrue(journal.contains(oldMetaDigest))
+      XCTAssertTrue(journal.contains(oldPlanDigest))
+      journal = journal.replacingOccurrences(of: oldMetaDigest, with: newMetaDigest)
+      journal = journal.replacingOccurrences(of: oldPlanDigest, with: newPlanDigest)
+
+      for evidenceName in ["apfs-target-prepared", "stub-and-esp-installed"] {
+        let evidenceURL = URL(fileURLWithPath: journalURL.path + "." + evidenceName + ".evidence")
+        let oldBytes = try Data(contentsOf: evidenceURL)
+        let oldText = String(decoding: oldBytes, as: UTF8.self)
+        XCTAssertTrue(oldText.contains(oldPlanDigest))
+        let newBytes = Data(
+          oldText.replacingOccurrences(of: oldPlanDigest, with: newPlanDigest).utf8)
+        XCTAssertEqual(chmod(evidenceURL.path, 0o600), 0)
+        try newBytes.write(to: evidenceURL)
+        let oldEvDigest = SHA256Digest(hashing: oldBytes).rawValue
+        let newEvDigest = SHA256Digest(hashing: newBytes).rawValue
+        XCTAssertTrue(journal.contains(oldEvDigest))
+        journal = journal.replacingOccurrences(of: oldEvDigest, with: newEvDigest)
+      }
+      try journal.write(to: journalURL, atomically: false, encoding: .utf8)
+      package = ImportedEngineHandoffPackage(
+        packageURL: package.packageURL, manifestURL: package.manifestURL,
+        requestURL: package.requestURL, identityURL: package.identityURL,
+        metadataURL: package.metadataURL, payloadURL: package.payloadURL,
+        bindingDigest: package.bindingDigest, planDigest: newPlanDigest,
+        deviceIdentifier: package.deviceIdentifier, storeIdentifier: package.storeIdentifier,
+        installationIntent: package.installationIntent)
+    }
+
     func remove() { try? FileManager.default.removeItem(at: root) }
     func authorization() throws -> MachineOwnerAuthorization {
       try MachineOwnerAuthorization(username: "mina", password: Data("owner-password".utf8))
@@ -619,7 +808,18 @@
     func environment() -> NativeHandoffEnvironment {
       NativeHandoffEnvironment(
         snapshot: {
+          self.snapshotCalls += 1
           var result = self.diskSnapshot
+          if self.snapshotCalls >= 2, let espName = self.espNameAfterFirstSnapshot,
+            let espIndex = result.partitions.firstIndex(where: {
+              $0.type == "EFI" && $0.identifier == self.espPartitionIdentifier
+            })
+          {
+            let esp = result.partitions[espIndex]
+            result.partitions[espIndex] = RemovalPartition(
+              identifier: esp.identifier, uuid: esp.uuid, type: esp.type,
+              offset: esp.offset, size: esp.size, name: espName)
+          }
           if self.rejectLayout { result.partitions[3].size += 4096 }
           return result
         }, device: { self.observedDevice ?? self.package.deviceIdentifier },
@@ -628,9 +828,10 @@
         },
         rawDigest: { identifier, _ in
           self.rawReads.append(identifier)
-          return self.rejectRoot && identifier == "disk0s7"
+          let lookup = self.partitionRenumberMap[identifier] ?? identifier
+          return self.rejectRoot && lookup == "disk0s7"
             ? String(repeating: "d", count: 64)
-            : (self.vector["rawDigests"] as! [String: String])[identifier]!
+            : (self.vector["rawDigests"] as! [String: String])[lookup]!
         },
         verifyRecovery: { _, requirement in
           XCTAssertEqual(requirement, "fixture")
@@ -638,7 +839,10 @@
         }, owner: geteuid(), mountRoot: root.appendingPathComponent("Volumes"),
         sourcePrebootMount: sourcePreboot,
         verifyMount: { fd, url, device in
-          let paths = ["disk8s1": self.system, "disk0s5": self.esp, "disk4s3": self.sourcePreboot]
+          let paths = [
+            self.systemVolumeIdentifier: self.system, self.espPartitionIdentifier: self.esp,
+            self.sourcePrebootIdentifier: self.sourcePreboot,
+          ]
           var opened = stat()
           var named = stat()
           guard !self.rejectMount, paths[device]?.path == url.path, fstat(fd, &opened) == 0,
@@ -653,10 +857,16 @@
         environment: environment(),
         bless: { arguments, input, secret in
           self.blessCalls += 1
+          self.lastBlessDevice = arguments.count >= 3 ? arguments[2] : nil
           XCTAssertEqual(
-            arguments, ["--setBoot", "--device", "/dev/disk8s1", "--user", "mina", "--stdinpass"])
+            arguments,
+            [
+              "--setBoot", "--device", "/dev/" + self.systemVolumeIdentifier,
+              "--user", "mina", "--stdinpass",
+            ])
           XCTAssertEqual(input, Data("owner-password\n".utf8))
           XCTAssertEqual(secret, Data("owner-password".utf8))
+          if let blessError = self.blessError { throw blessError }
           if self.rejectBless { throw NativeHandoffValidationError.authorizationFailed }
         })
       return NativeRecoveryHandoffExecutor(platform: platform, owner: geteuid())
@@ -684,14 +894,15 @@
       let name = arguments[2]
       if name == "/" {
         return try plist([
-          "APFSVolumeGroupID": bootstrap["sourceGroupUUID"]!, "APFSContainerReference": "disk4",
+          "APFSVolumeGroupID": bootstrap["sourceGroupUUID"]!,
+          "APFSContainerReference": macOSContainerRef,
         ])
       }
-      if name == "disk4s1" {
+      if name == sourceSystemIdentifier {
         return try plist([
           "VolumeUUID": bootstrap["sourceSystemUUID"]!,
           "APFSVolumeGroupID": bootstrap["sourceGroupUUID"]!,
-          "APFSContainerReference": "disk4",
+          "APFSContainerReference": macOSContainerRef,
         ])
       }
       if name == "selected-target" {
@@ -699,24 +910,29 @@
           "APFSVolumeGroupID": rejectStartup ? UUID().uuidString : config["groupUUID"]!
         ])
       }
-      if name == "disk8s1" {
+      if name == systemVolumeIdentifier {
         return try plist([
           "VolumeUUID": config["systemUUID"]!, "APFSVolumeGroupID": config["groupUUID"]!,
-          "APFSContainerReference": "disk8", "MountPoint": system.path,
+          "APFSContainerReference": stubContainerRef, "MountPoint": system.path,
         ])
       }
-      if name == diskSnapshot.containers[1].volumes[1].uuid
-        || name == config["prebootUUID"] as? String
-      {
-        return try plist(["APFSContainerReference": "disk8"])
+      if diskSnapshot.containers.contains(where: { container in
+        container.volumes.contains(where: { $0.roles == ["Data"] && $0.uuid == name })
+      }) || name == config["prebootUUID"] as? String {
+        return try plist(["APFSContainerReference": stubContainerRef])
       }
-      if name == "disk4s3" {
+      if name == sourcePrebootIdentifier {
+        let prebootUUID =
+          diskSnapshot.containers
+          .first(where: { $0.storeUUID == diskSnapshot.macOSStoreUUID })?
+          .volumes.first(where: { $0.roles == ["Preboot"] })?.uuid
+          ?? diskSnapshot.containers[0].volumes[2].uuid
         return try plist([
-          "VolumeUUID": diskSnapshot.containers[0].volumes[2].uuid,
+          "VolumeUUID": prebootUUID,
           "MountPoint": sourcePreboot.path,
         ])
       }
-      if name == "disk0s5" {
+      if name == espPartitionIdentifier {
         return try plist(["DiskUUID": config["espUUID"]!, "MountPoint": esp.path])
       }
       throw NativeHandoffValidationError.invalidTarget

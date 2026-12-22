@@ -513,7 +513,8 @@
           .map { $0.trimmingCharacters(in: .whitespaces) }.last { !$0.isEmpty }
         throw RemovalStartupRefusal(
           reason: String(
-            (last ?? "bless stopped with code \(process.terminationStatus)").prefix(300)))
+            (last ?? "bless stopped with code \(process.terminationStatus)").prefix(300)),
+          output: String(text.suffix(4_096)))
       }
     }
 

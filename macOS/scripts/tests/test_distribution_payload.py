@@ -715,25 +715,22 @@ class DistributionPayloadTests(unittest.TestCase):
                     icon = archive.read(metadata['icon'])
                 self.assertEqual(icon[:4], b'icns')
                 self.assertEqual(int.from_bytes(icon[4:8], 'big'), len(icon))
-                # The distribution's own logo, or the Aurora mark when it has none.
                 name, = [key for key, record in provenance.items() if distribution in record['used_by']]
-                self.assertEqual(name, distribution if distribution != 'ubuntu' else 'aurora')
+                self.assertEqual(name, distribution)
                 self.assertEqual(hashlib.sha256(icon).hexdigest(), provenance[name]['sha256'])
                 self.assertEqual(len(icon), provenance[name]['bytes'])
                 self.assertEqual(icon, payload.distribution_icon_path(distribution).read_bytes())
                 if distribution in observed:
                     self.assertEqual(icon, observed[distribution])
                 observed[distribution] = icon
-        # Each distribution with a logo shows its own; only Ubuntu falls back.
-        self.assertEqual(set(provenance), {'aurora', 'fedora', 'arch', 'nixos', 'omarchy', 'debian'})
+        self.assertEqual(set(provenance), {'aurora', 'fedora', 'arch', 'nixos', 'omarchy', 'debian', 'ubuntu'})
         self.assertEqual(len(set(observed.values())), 6)
-        self.assertEqual(observed['ubuntu'], payload.AURORA_ICON.read_bytes())
+        self.assertNotIn(payload.AURORA_ICON.read_bytes(), observed.values())
         for name, record in provenance.items():
             data = (payload.ROOT / 'Packaging/DistributionIcons' / (name + '.icns')).read_bytes()
             self.assertEqual(hashlib.sha256(data).hexdigest(), record['sha256'], name)
 
     def test_a_distribution_without_its_own_icon_shows_the_aurora_mark(self):
-        self.assertEqual(payload.distribution_icon_path('ubuntu'), payload.AURORA_ICON)
         self.assertEqual(payload.distribution_icon_path('future'), payload.AURORA_ICON)
         self.assertEqual(payload.distribution_icon_path('fedora'),
                          payload.ROOT / 'Packaging/DistributionIcons/fedora.icns')

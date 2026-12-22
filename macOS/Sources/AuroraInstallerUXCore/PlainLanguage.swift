@@ -922,6 +922,16 @@
             : "Check your internet connection, then choose \(retry). The installer picks up where it stopped and reuses what it downloaded."
         )
       case .recoveryPreparation:
+        if !unchanged, NativeInstallerExecutor.isStartupSelectionSummary(notice.summary) {
+          return FailureDisplay(
+            headline: "macOS couldn’t select Aurora as the startup disk",
+            plainDetail:
+              "Your files are installed and your password was accepted, but macOS refused to update the startup disk policy. \(notice.summary)",
+            technicalDetail: technicalDetail,
+            remedy:
+              "Restart macOS, open \(windowTitle) again, and choose \(retry). On a freshly restored Mac, macOS may need one restart before it can create a new boot policy."
+          )
+        }
         return FailureDisplay(
           headline: "Recovery preparation didn’t finish",
           plainDetail: cause,
@@ -1026,6 +1036,27 @@
       )
     }
 
+    public static let startHelperToResumeAction = "Start helper"
+    public static let authorizeStartHelperTitle = "Start the installer helper"
+    public static let authorizeTurnOnAndStartHelper = "Turn on and continue"
+
+    /// Shown when a saved installation exists after a reboot (or after the
+    /// helper was turned off in Login Items) and this build can start the
+    /// helper itself to load the saved job.
+    public static func savedInstallationHelperStopped(switchedOff: Bool) -> FailureDisplay {
+      FailureDisplay(
+        headline: switchedOff
+          ? "The installer helper is turned off"
+          : "The installer helper stopped",
+        plainDetail: switchedOff
+          ? "Your saved installation is safe. The helper was turned off in Login Items, so it needs to be turned back on before \(windowTitle) can check your progress."
+          : "Your saved installation is safe. After a restart, macOS stops the session helper until you start it again.",
+        remedy: switchedOff
+          ? "Choose \(startHelperToResumeAction) to turn the helper back on and check your saved installation."
+          : "Choose \(startHelperToResumeAction) and enter your macOS administrator password to check your saved installation."
+      )
+    }
+
     /// Shown only by builds that cannot install the helper themselves, when
     /// the installer package has not put it in place.
     public static let helperNotInstalled =
@@ -1071,6 +1102,8 @@
         if case .engineFailed(let notice) = error as? EngineXPCSubmissionError,
           notice.reason == .networkUnavailable || notice.reason == .macOSSpaceRequired
             || notice.reason == .earlierInstallationPresent
+            || (notice.reason == .recoveryPreparation
+              && NativeInstallerExecutor.isStartupSelectionSummary(notice.summary))
         {
           let display = engineFailure(notice, technicalDetail: technical)
           return FailureDisplay(

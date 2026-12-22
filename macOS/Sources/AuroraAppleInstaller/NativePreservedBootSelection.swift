@@ -48,7 +48,7 @@
               "--setBoot", "--device", "/dev/" + system.identifier,
               "--user", authorization.username, "--stdinpass",
             ], authorization.password + Data([10]), authorization.password)
-        } catch { throw NativeHandoffValidationError.authorizationFailed }
+        } catch { throw NativeRecoveryHandoffPlatform.classifyBlessFailure(error) }
         try tree.prepareForRecovery()
       } catch {
         let operation = error
