@@ -101,7 +101,7 @@ import unittest
 directory = Path("/src/tests/offline_expansion")
 sys.path.insert(0, str(directory))
 modules = {p.stem for p in directory.glob("test_*.py")}
-if not {"test_bridge", "test_fedora_finish", "test_layout"}.issubset(modules):
+if not {"test_bridge", "test_fedora_finish", "test_layout", "test_signed_completion"}.issubset(modules):
     raise SystemExit("Required offline expansion tests are missing")
 suite = unittest.TestSuite()
 for name in sorted(modules):

@@ -6,9 +6,9 @@ Run unprivileged on Fedora with AURORA_1TR_FIXTURE pointing at the compiled
 RelocationImageFixture. The input represents the time AFTER hypothetical
 macOS removal. Two anonymous RAM files are the only relocation targets.
 
-Only the disposable LUKS2 header and its test-passphrase checks are real.
-Payload patterns, filesystem UUID, observations and completion proof are
-synthetic. There is no mapping, mount, host key enrollment, partition
+The disposable LUKS2 header, its test input and the Ed25519 signatures are
+real. Payload patterns, filesystem UUID, key custody and system observations
+are synthetic. There is no mapping, mount, host key enrollment, partition
 command, actual 1TR or host boot in this test.
 """
 from dataclasses import replace
@@ -27,6 +27,7 @@ _paths = sys.path[:]
 try:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import fedora_finish as finish
+    import signed_completion as signed
     import test_layout
 finally:
     sys.path[:] = _paths
@@ -263,6 +264,15 @@ class Bridge(unittest.TestCase):
         self.assertEqual(fcntl.fcntl(self.record, fcntl.F_GET_SEALS), seals)
         self.verify("original")
         self.check_passphrase(SOURCE)
+        self.plan = finish.RootPlan(
+            operation=OPERATION, disk_uuid=str(uuid.UUID(int=999)), esp_uuid=str(uuid.UUID(int=4)),
+            root_uuid=str(uuid.UUID(int=6)), luks_uuid=self.luks_uuid, btrfs_uuid=str(uuid.UUID(int=12)),
+            binding_sha256=self.binding, manifest_sha256=self.manifest, header_sha256=self.header,
+            sector=SS, disk_length=SIZE, source=SOURCE, destination=DESTINATION, length=LENGTH,
+            expanded_length=EXPANDED, offset=self.offset)
+        self.signer = signed.Signer()
+        self.state = signed.State(self.signer.pin)
+        self.challenge = self.state.begin(self.plan)
 
     def check_passphrase(self, start):
         header = read(self.image, start, self.offset)
@@ -305,6 +315,15 @@ class Bridge(unittest.TestCase):
         self.gpt("prefix")
 
     def handoff(self):
+        plan = self.plan
+        tables, payload = self.verify("expanded")
+        seal = self.signer.sign(plan, self.challenge, self.inventory, tables, payload)
+        receipt = signed.receipt(plan, seal)
+        del self.signer
+
+        # Re-read the sealed inventory and verify the relocated bytes separately
+        # on the receiving side. Neither the receipt nor its sender supplies the pin.
+        inventory = read(self.record, 0, os.fstat(self.record).st_size)
         tables, payload = self.verify("expanded")
         disk = str(uuid.UUID(bytes_le=tables[SS + 56:SS + 72]))
         parts = 2 * SS
@@ -316,20 +335,6 @@ class Bridge(unittest.TestCase):
         first, last = struct.unpack_from("<QQ", tables, parts + 5 * 128 + 32)
         start = first * SS
         size = (last - first + 1) * SS
-        plan = finish.RootPlan(
-            operation=OPERATION, disk_uuid=str(uuid.UUID(int=999)), esp_uuid=str(uuid.UUID(int=4)),
-            root_uuid=str(uuid.UUID(int=6)), luks_uuid=self.luks_uuid, btrfs_uuid=str(uuid.UUID(int=12)),
-            binding_sha256=self.binding, manifest_sha256=self.manifest, header_sha256=self.header,
-            sector=SS, disk_length=SIZE, source=SOURCE, destination=DESTINATION, length=LENGTH,
-            expanded_length=EXPANDED, offset=self.offset)
-        # A fixture representing the independently verified completion seal.
-        # This checksum authenticates nothing. There is no signer or real authorization.
-        seal = sha(b"simulation-only:1tr-completion:v1\0" + uuid.UUID(OPERATION).bytes
-                   + bytes.fromhex(plan.digest()) + bytes.fromhex(self.manifest)
-                   + tables + bytes.fromhex(payload))
-        proof = finish.VerifiedCompletion(OPERATION, plan.digest(), self.manifest, seal)
-        receipt = dict(kind=finish.KIND, phase=finish.PHASE, operation=OPERATION,
-                       plan_sha256=plan.digest(), manifest_sha256=self.manifest, seal_sha256=seal)
         old = LENGTH - self.offset
         dm = finish.Mapping((253, 41), (259, 6), self.offset, old)
         host = finish.HostEvidence(
@@ -339,19 +344,28 @@ class Bridge(unittest.TestCase):
             kernel_start=start, kernel_length=size, partition=(259, 6), mappings=(dm,),
             filesystem_devices=(dm.device,), filesystem_length=old, legacy_markers=(),
             table_state="expanded", root_format="crypto_LUKS", filesystem="btrfs")
+        def observe(evidence, *, approved=False, record=receipt, completion=seal):
+            return self.state.next_step(plan, record, evidence, completion, inventory,
+                                        tables, payload, authorized=approved)
+
         self.assertEqual(finish.next_step(plan, receipt, host, authorized=True), "verify")
-        self.assertEqual(finish.next_step(plan, receipt, host, verified=proof), "request-authorization")
+        corrupt = seal[:-1] + bytes([seal[-1] ^ 1])
+        with self.assertRaisesRegex(ValueError, "invalid completion signature"):
+            observe(host, approved=True, record=signed.receipt(plan, corrupt), completion=corrupt)
+        self.assertEqual(observe(host), "request-authorization")
         with self.assertRaises(ValueError):
-            finish.next_step(plan, dict(receipt, manifest_sha256=sha(b"stale")), host, verified=proof)
+            observe(host, record=dict(receipt, manifest_sha256=sha(b"stale")))
         with self.assertRaises(ValueError):
-            finish.next_step(plan, receipt, replace(host, header_sha256=sha(b"other")), verified=proof)
+            observe(replace(host, header_sha256=sha(b"other")))
         full = size - self.offset
         mapped = replace(host, mappings=(replace(dm, length=full),))
         grown = replace(mapped, filesystem_length=full)
         for evidence, action in ((host, "resize-mapping"), (mapped, "resize-filesystem"),
                                  (grown, "complete"), (grown, "complete")):
-            self.assertEqual(finish.next_step(plan, receipt, evidence, verified=proof, authorized=True),
-                             action)
+            self.assertEqual(observe(evidence, approved=True), action)
+        self.state.release()
+        with self.assertRaisesRegex(ValueError, "inactive or stale completion"):
+            observe(grown, approved=True)
 
     def test_cut_resume_reverse_and_handoff(self):
         self.seed()
