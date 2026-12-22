@@ -42,7 +42,7 @@ def fail(msg):
 
 def setup(workdir, name, lba):
     d = os.path.join(workdir, name)
-    os.makedirs(d, exist_ok=True)
+    os.makedirs(d)
     disk = fit.Disk(os.path.join(d, "disk.img"), lba)
     state = {"kinds": {}}
     for _, x in disk.entries():
@@ -310,6 +310,7 @@ def main():
                         "lost": "with every journal gone"}[how]
                 lines.append(f"stopped right after {word}, resumed {what}: same layout, "
                              f"macOS deleted once ({len(log)} commands)")
+                cleanup_case(d)
                 continue
             # A partition on the disk that no journal says this installation
             # made is never written: refused, nothing run.
