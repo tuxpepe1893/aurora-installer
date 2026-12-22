@@ -271,8 +271,13 @@ BASE="https://downloads.example.test/$INSTALLER_STREAM_PATH"
 # The MX Mac feeds at the bucket root, as live today: a channel, its release
 # set and the MX installer download. Nothing below may change them.
 mx_tag=os-v4.0.4-mac.1.20260924-rc
-mkdir -p "$BUCKET_DIR/channels/stable" "$BUCKET_DIR/releases/$mx_tag" \
+# The stream path is "installer", so excluding its whole subtree would
+# also exclude both MX installer directories. Snapshot the four roots we seed.
+mx_dirs=(
+  "$BUCKET_DIR/channels/stable" "$BUCKET_DIR/releases/$mx_tag"
   "$BUCKET_DIR/installer/stable" "$BUCKET_DIR/installer/2.0.10"
+)
+mkdir -p "${mx_dirs[@]}"
 printf 'mx stable catalog' >"$BUCKET_DIR/channels/stable/catalog.signed.json"
 printf '{"schema_version":1,"channel":"stable","os_tag":"%s"}\n' "$mx_tag" >"$BUCKET_DIR/channels/stable/channel.json"
 head -c 64 /dev/zero >"$BUCKET_DIR/releases/$mx_tag/payload.zip"
@@ -301,7 +306,7 @@ printf c >"$WORK/first object"
 object_digest after "$WORK/first object" "$WORK/last object"
 [[ $before != "$after" ]] || fail "a changed first object changes the snapshot"
 
-object_digest MX_ROOT_DIGEST "$BUCKET_DIR" -not -path "$STREAM_DIR/*"
+object_digest MX_ROOT_DIGEST "${mx_dirs[@]}"
 
 # --- the envelope carries the catalog and its signature together ------------
 stage_payload "os-v4.0.2-mac.1.20260902" 128
@@ -671,6 +676,8 @@ AURORA_PUBLISH_ASSUME_YES=installer-v2.0.8 "$PUBLISHER" app-publish \
   fail "the zip already served may finish publishing" "$(cat "$WORK/resume.log")"
 grep -q '"build_number": 40' "$STREAM_DIR/installer/rc/installer.json" ||
   fail "the finished publish records the zip's build" "$(cat "$STREAM_DIR/installer/rc/installer.json")"
+cp "$STREAM_DIR/installer/rc/installer.json" "$WORK/rc-installer.json" ||
+  fail "save the published RC pointer"
 printf '{"schema_version": 1, "version": "2.0.9", "sha256": "other", "build_number": 50}\n' \
   >"$STREAM_DIR/installer/rc/installer.json"
 if AURORA_PUBLISH_ASSUME_YES=installer-v2.0.8 "$PUBLISHER" app-publish \
@@ -692,7 +699,9 @@ fi
 grep -q "malformed build_number" "$WORK/same-malformed.log" ||
   fail "the refusal names the malformed field" "$(cat "$WORK/same-malformed.log")"
 grep -q "^aws s3 cp" "$CALLS" && fail "malformed metadata uploads nothing"
-rm -f "$STREAM_DIR/installer/rc/installer.json" "$STREAM_DIR/installer/rc/$INSTALLER_FILE_STEM.zip"
+# Restore the valid RC pointer beside the served zip for the prune checks.
+cp "$WORK/rc-installer.json" "$STREAM_DIR/installer/rc/installer.json" ||
+  fail "restore the published RC pointer"
 pass "an identical zip never skips the metadata check"
 
 # --- a build with a leading zero compares as decimal, not octal
@@ -796,8 +805,7 @@ pass "a bucket lock is reported after promotion, never as a failed release"
 
 # --- prune keeps what a channel can reach and the newest spare set ----------
 # Live now: stable -> os-v…20260902 (sequence 100), rc -> os-v…20260907,
-# installer/stable -> 2.0.0. Everything else under releases/ and installer/<v>/
-# is unreferenced.
+# installer/stable -> 2.0.0, installer/rc -> 2.0.8, installer/testing -> 2.0.6.
 head -c 64 /dev/zero >"$WORK/old.pkg"
 mkdir -p "$STREAM_DIR/installer/1.9.0" && cp "$WORK/old.pkg" "$STREAM_DIR/installer/1.9.0/$INSTALLER_FILE_STEM-1.9.0.pkg"
 mkdir -p "$STREAM_DIR/releases/4.0.1.m.1" && cp "$WORK/old.pkg" "$STREAM_DIR/releases/4.0.1.m.1/other-lane.iso"
@@ -824,7 +832,11 @@ rm -f "$BUCKET_LOCKED"
 rm -rf "$STREAM_DIR/releases/v4.0.2-mac.1.10.090226"
 pass "prune stops at a bucket lock with one message and no partial deletion"
 
-object_digest before "$STREAM_DIR/channels" "$STREAM_DIR/installer/stable"
+prune_dirs=(
+  "$STREAM_DIR/channels" "$STREAM_DIR/installer/stable"
+  "$STREAM_DIR/installer/rc" "$STREAM_DIR/installer/testing"
+)
+object_digest before "${prune_dirs[@]}"
 AURORA_PUBLISH_ASSUME_YES=prune "$PUBLISHER" prune --confirm >"$WORK/prune.log" 2>&1 ||
   fail "prune --confirm succeeds" "$(cat "$WORK/prune.log")"
 [[ ! -d $STREAM_DIR/installer/1.9.0 ]] || fail "prune removes the unreferenced installer version"
@@ -832,7 +844,7 @@ AURORA_PUBLISH_ASSUME_YES=prune "$PUBLISHER" prune --confirm >"$WORK/prune.log" 
 [[ -d $STREAM_DIR/releases/os-v4.0.2-mac.1.20260907 ]] || fail "prune keeps the rc release set"
 [[ -d $STREAM_DIR/installer/2.0.0 ]] || fail "prune keeps the referenced installer version"
 [[ -d $STREAM_DIR/releases/4.0.1.m.1 ]] || fail "prune leaves other lanes alone"
-object_digest after "$STREAM_DIR/channels" "$STREAM_DIR/installer/stable"
+object_digest after "${prune_dirs[@]}"
 [[ $before == "$after" ]] || fail "prune never touches channel or download objects"
 pass "prune deletes only unreferenced immutable sets and never a channel object"
 
@@ -1030,8 +1042,8 @@ AURORA_PUBLISH_ASSUME_YES=prune "$PUBLISHER" prune --confirm >"$WORK/legacy-prun
 pass "prune preserves payloads referenced by old clients' development alias"
 
 # --- the MX Mac feeds at the bucket root are never touched ---------------------
-object_digest after "$BUCKET_DIR" -not -path "$STREAM_DIR/*"
-[[ $after == "$MX_ROOT_DIGEST" ]] || fail "the MX Mac feeds are unchanged" "$(cd "$BUCKET_DIR" && find . -type f -not -path "./$INSTALLER_STREAM_PATH/*")"
+object_digest after "${mx_dirs[@]}"
+[[ $after == "$MX_ROOT_DIGEST" ]] || fail "the MX Mac feeds are unchanged" "$(find "${mx_dirs[@]}" -type f)"
 grep -E "^aws s3 (rm|cp) " "$CALLS" | grep -vE "s3://test-bucket/$INSTALLER_STREAM_PATH/" | grep -q . &&
   fail "no write or delete leaves the stream" "$(grep -E "^aws s3 (rm|cp) " "$CALLS" | grep -vE "s3://test-bucket/$INSTALLER_STREAM_PATH/")"
 pass "publishing, promoting and pruning never touch the MX Mac feeds at the bucket root"
