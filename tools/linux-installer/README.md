@@ -92,6 +92,8 @@ sudo ./aurora-linux plan --source "$HOME/aurora-source" \
 
 The default request is 48 GiB with a minimum of 32 GiB. Free space inside a filesystem does not create an unallocated partition gap. [space.py](space.py) has a separate read-only `plan` for the supported Omarchy layout. Its `apply` step changes the running filesystem and GPT and needs an external checkpoint, a separate confirmation and a restart. Keep it out of the normal installation path.
 
+Before a shrink, the space review runs the same paired Recovery, System Recovery and primary boot file checks as deployment. It reads the existing EFI mount and stops if the mount is unavailable. A change to the Recovery result or to the primary Stage 2, EFI loader or firmware archive invalidates the plan. The metadata checks cannot confirm that Recovery starts or accepts the owner login. Verify both Recovery paths independently before changing the disk.
+
 A reviewed `install` requires the matching plan hash and confirmation at the local console. It stages a second ESP, boot filesystem and encrypted Fedora root in unused space. Retrying an incomplete stage can replace those three staging filesystems. Keep the original OS and its default boot selection. If interrupted, preserve the original disk and review a fresh plan before proceeding.
 
 ### Recovery and disk unlock

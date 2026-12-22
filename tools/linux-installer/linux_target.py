@@ -322,28 +322,38 @@ def mounted(node, kind, options):
 
 
 @contextlib.contextmanager
-def primary_mount(node):
+def primary_mount(node, *, mounted_at=None):
+    """The desktop space review may only use its already mounted primary ESP."""
     mounts = [r.split() for r in Path("/proc/self/mountinfo").read_text().splitlines()
               if r.split()[2] == devnum(node)]
     if mounts:
         require(len(mounts) == 1 and mounts[0][3] == "/" and mounts[0][4] in ("/boot/efi", "/efi"),
                 "primary EFI mount is ambiguous")
         path = Path(mounts[0][4])
-        require(path.stat().st_dev == node.lstat().st_rdev, "wrong EFI mount")
+        require((mounted_at is None or path == mounted_at)
+                and path.stat().st_dev == node.lstat().st_rdev, "wrong EFI mount")
         yield path
     else:
+        require(mounted_at is None, "the primary EFI partition is no longer mounted")
         with mounted(node, "vfat", "ro") as root:
             yield root
 
 
-def primary_state(node):
+def primary_state(node, *, mounted_at=None):
     import secondary
     require(attributes(node).get("TYPE") == "vfat", "the primary EFI filesystem is unavailable")
-    with primary_mount(node) as root:
+    with primary_mount(node, mounted_at=mounted_at) as root:
         files = ("m1n1/boot.bin", "EFI/BOOT/BOOTAA64.EFI", "vendorfw/firmware.cpio")
         state = {name: media.file_hash(secondary.child(root, name), 512 * MIB) for name in files}
         require(not any((root / "m1n1").glob("boot*.next*")), "finish the primary boot trial first")
         return state
+
+
+def startup_state(startup, system, primary, facts, *, mounted_at=None):
+    """Check the same two Recovery paths and primary boot files before either disk operation."""
+    import recovery
+    status = recovery.inspect(startup, system, facts)
+    return status, primary_state(primary, mounted_at=mounted_at)
 
 
 @contextlib.contextmanager
@@ -368,7 +378,6 @@ def row_map(table):
 
 
 def snapshot(disk, path, facts, sizes, ids, doc, mib, pin):
-    import recovery
     table = disk.table()
     rows = row_map(table)
     review = plan(table, facts, sizes, ids, doc["payload"], mib, pin)
@@ -378,8 +387,7 @@ def snapshot(disk, path, facts, sizes, ids, doc, mib, pin):
     primary = nodes[before[-4]["number"]]
     startup = nodes[before[-5]["number"]]
     system = nodes[before[-1]["number"]]
-    review["recovery"] = recovery.inspect(startup, system, facts)
-    evidence = primary_state(primary)
+    review["recovery"], evidence = startup_state(startup, system, primary, facts)
     review["vendor"] = evidence["vendorfw/firmware.cpio"]
     review["original"] = evidence
     review["primary_node"] = primary

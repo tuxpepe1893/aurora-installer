@@ -159,10 +159,11 @@ def _health(fsid, devices, root="/"):
             "active disk swap must be resolved first")
 
 
-def _boot_check(path, rows, primary):
+def _boot_check(path, rows, facts):
     # Bind a non-USB boot to its actual startup volume group and separate boot mounts.
     chosen = wd.read_chosen(target.BASE / "chosen")
-    require(chosen["esp"].lower() == primary, "conflicting startup volume handoff")
+    require(chosen["esp"].lower() == facts["primary"] and catalog.canonical_uuid(facts.get("group"))
+            and chosen["group"].lower() == facts["group"], "conflicting startup volume handoff")
     raw = wd.read_gpt(path)
     require(raw["sector"] == 4096 and [(p["uuid"].lower(), p["type"], p["start"], p["size"])
             for p in raw["parts"]] == [(r["uuid"], r["type"], r["start"], r["end"] - r["start"])
@@ -171,7 +172,7 @@ def _boot_check(path, rows, primary):
     require(not layout["others"] and layout["own"]["uuid"].lower() == rows[-5]["uuid"]
             and sum(v["role"] == wd.ROLE_RECOVERY for v in layout["own"]["volumes"]) == 1,
             "could not bind the paired Recovery to the primary startup group")
-    esp, boot = (path + "p" + str(r["number"]) for r in rows[-4:-2])
+    startup, esp, boot, _, system = (path + "p" + str(r["number"]) for r in rows[-5:])
     mounts = restore.mounts_of(esp)
     require(mounts in (["/boot/efi"], ["/efi"]) and restore.mounts_of(boot) == ["/boot"]
             and wd.run(["findmnt", "-nro", "FSTYPE", "-M", mounts[0]]).strip() == "vfat"
@@ -181,7 +182,8 @@ def _boot_check(path, rows, primary):
     require(not any((root / name).exists() for name in
                     (wd.RECORD, wd.LUKS_GROW, restore.REQUEST_DIR))
             and not any(root.glob("**/boot-ctxr.bin.next")), "pending primary boot or storage change")
-    return chosen["group"]
+    status, files = target.startup_state(Path(startup), Path(system), Path(esp), facts, mounted_at=root)
+    return {"group": chosen["group"], "recovery": status, "primary_files": files}
 
 
 def _sample(path, disk, requested):
@@ -195,7 +197,7 @@ def _sample(path, disk, requested):
             "kernel and GPT disagree. Restart the primary and check again")
     listed = wd.run(["lsblk", "-rno", "PARTUUID", "--properties-by", "blkid"]).lower().split()
     require(all(listed.count(r["uuid"]) == 1 for r in rows), "missing or duplicate partition identity")
-    group = _boot_check(path, rows, primary)
+    startup = _boot_check(path, rows, facts)
     fsid = wd.root_fsid("/")
     require(catalog.canonical_uuid(fsid), "unrecognized primary Btrfs filesystem")
     crypt = wd.root_crypt("/")
@@ -219,7 +221,7 @@ def _sample(path, disk, requested):
                 "unexpected partition holder")
         members.append({"number": int(wd.partnum(node)), "devid": info["devid"],
                         "offset": crypt["offset"] if crypt else 0, "luks": uid})
-    identity = {"firmware": facts, "group": group, "fsid": fsid, "members": members,
+    identity = {"firmware": facts, **startup, "fsid": fsid, "members": members,
                 "boot": Path("/proc/sys/kernel/random/boot_id").read_text().strip()}
     free = os.statvfs("/")
     return table, {"identity": identity, "sizes": [x["size"] for x in fs],
