@@ -413,7 +413,7 @@ def main():
     if p.returncode or state["log"] != before:
         fail(f"second payload run: {p.returncode} {p.stdout}\n{p.stderr}")
     executable = os.path.join(app, "Contents/MacOS/OmarchyRecovery")
-    stale = os.path.join(app, "Contents/MacOS/.aurora-fresh-interrupted")
+    stale = os.path.join(app, "Contents/MacOS", f".aurora-fresh-{uuid.uuid4()}")
     # Killed before rename: a stray temporary in the Recovery app must not
     # break the strict signature check on retry.
     os.unlink(executable)

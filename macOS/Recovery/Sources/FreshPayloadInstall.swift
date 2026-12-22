@@ -167,17 +167,30 @@ enum FreshPayloadInstall {
       }
     }
 
-    private func removeStaleTemporaries(in directory: URL) throws {
+    private static let temporaryPrefix = ".aurora-fresh-"
+
+    private func removeStaleTemporaries(in directory: URL, excluding leaf: String) throws {
       let names: [String]
       do {
         names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
       } catch {
         throw refuse("The destination directory \(directory.path) can’t be inspected.")
       }
-      for name in names where name.hasPrefix(".aurora-fresh-") {
+      for name in names where name.hasPrefix(Self.temporaryPrefix) {
+        // Only the lowercase, random UUIDs created by write. A shared prefix
+        // alone does not identify an interrupted write, even on the ESP.
+        let suffix = String(name.dropFirst(Self.temporaryPrefix.count))
+        guard name.caseInsensitiveCompare(leaf) != .orderedSame,
+          let id = UUID(uuidString: suffix), id.uuidString.lowercased() == suffix,
+          id.uuid.6 & 0xf0 == 0x40, id.uuid.8 & 0xc0 == 0x80
+        else { continue }
         let stale = directory.appendingPathComponent(name)
         var info = stat()
+        // A stop can leave the initial private mode or a finalized payload mode.
         guard lstat(stale.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+          !keepsOwnership
+            || (info.st_uid == owner && info.st_nlink == 1
+              && [0o600, 0o644, 0o755].contains(info.st_mode & 0o7777)),
           unlink(stale.path) == 0
         else {
           throw refuse("An interrupted write in \(directory.path) can’t be removed.")
@@ -192,7 +205,6 @@ enum FreshPayloadInstall {
       let leaf = parts.removeLast()
       if !parts.isEmpty { try makeDirectory(parts.joined(separator: "/")) }
       let parent = root.appendingPathComponent(parts.joined(separator: "/"), isDirectory: true)
-      try removeStaleTemporaries(in: parent)
       let destination = parent.appendingPathComponent(leaf)
       var info = stat()
       if lstat(destination.path, &info) == 0 {
@@ -204,6 +216,8 @@ enum FreshPayloadInstall {
         else {
           throw refuse("The destination \(path) already holds other data.")
         }
+        // A conflicting destination must leave the directory untouched.
+        try removeStaleTemporaries(in: parent, excluding: leaf)
         if keepsOwnership, info.st_mode & 0o777 != mode {
           guard chmod(destination.path, mode) == 0 else {
             throw refuse("The destination \(path) couldn’t be finalized.")
@@ -214,8 +228,9 @@ enum FreshPayloadInstall {
       } else if errno != ENOENT {
         throw refuse("The destination \(path) can’t be inspected.")
       }
+      try removeStaleTemporaries(in: parent, excluding: leaf)
       let temporary = parent.appendingPathComponent(
-        ".aurora-fresh-\(UUID().uuidString.lowercased())")
+        Self.temporaryPrefix + UUID().uuidString.lowercased())
       let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
       guard fd >= 0 else { throw refuse("The destination \(path) can’t be written.") }
       var published = false
