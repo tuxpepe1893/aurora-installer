@@ -17,7 +17,7 @@ final class RecoveryStatusTests: XCTestCase {
     var unavailable: Set<String> = []
     var changed = false
     var different = false
-    var permissions = true
+    var permissions = NSNumber(value: true)
     var unreadableToken = false
 
     init() {
@@ -58,7 +58,7 @@ final class RecoveryStatusTests: XCTestCase {
           return try JSONEncoder().encode(pointer)
         }
         XCTAssertFalse(unavailable.contains(target.dataUUID))
-        XCTAssertTrue(permissions)
+        XCTAssertTrue(permissions.boolValue)
         if path.path == data + "/" + RecoveryAccountInstaller.stateRelativePath {
           XCTAssertEqual(limit, 65536)
           return try JSONEncoder().encode(saved)
@@ -104,6 +104,10 @@ final class RecoveryStatusTests: XCTestCase {
 
   func testUnavailableMountsAndChangedBinding() {
     var f = Fixture()
+    f.permissions = NSNumber(value: 1)
+    XCTAssertEqual(f.inspect().account, .unavailable)
+    XCTAssertEqual(f.inspect().token, .unavailable)
+    f.permissions = NSNumber(value: true)
     f.unavailable.insert(f.target.prebootUUID)
     XCTAssertEqual(f.inspect().account, .confirmed)
     XCTAssertEqual(f.inspect().token, .unavailable)
@@ -111,7 +115,7 @@ final class RecoveryStatusTests: XCTestCase {
     XCTAssertEqual(f.inspect().account, .unavailable)
     XCTAssertEqual(f.inspect().owner, .confirmed)
     f.unavailable.removeAll()
-    f.permissions = false
+    f.permissions = NSNumber(value: false)
     XCTAssertEqual(f.inspect().token, .unavailable)
     f.permissions = true
     f.changed = true
@@ -147,6 +151,12 @@ final class RecoveryStatusTests: XCTestCase {
 
   func testKeysAndOwnerAreSeparate() {
     var f = Fixture()
+    f.users?[0]["VolumeOwner"] = NSNumber(value: 1)
+    XCTAssertEqual(f.inspect().owner, .unavailable)
+    f.users?[0]["VolumeOwner"] = false
+    XCTAssertEqual(f.inspect().owner, .unconfirmed)
+    f.users?[0]["VolumeOwner"] = true
+    XCTAssertEqual(f.inspect().owner, .confirmed)
     func user(_ type: String) -> [String: Any] {
       ["APFSCryptoUserUUID": UUID().uuidString, "APFSCryptoUserType": type]
     }

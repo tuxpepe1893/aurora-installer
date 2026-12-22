@@ -210,6 +210,7 @@ again=$(/usr/sbin/bless --getBoot --plist)
 info "$root" "$system" >/dev/null
 paired
 printf '%s\n' 'OBSERVED  Finalized account matches a local APFS Data volume owner.' \
+  'UNTESTED  Data account record and agreement between Data and Preboot tokens.' \
   'UNTESTED  Owner login, app launch, independent Recovery, Fedora unlock and restore.' \
   'KEEP  All startup and Recovery volumes. This check cannot authorize migration or policy changes.'
 step='No recognized FileVault recovery-key record on the startup Data volume.'

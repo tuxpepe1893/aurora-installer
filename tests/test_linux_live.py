@@ -49,6 +49,14 @@ class LiveTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 live._bindings(PART, digest)
 
+    def test_live_overlay_includes_current_recovery_and_security_checks(self):
+        with tempfile.TemporaryDirectory() as folder:
+            live._embed(Path(folder), ROOT)
+            for name in ("security.py", "recovery.py", "check-recovery.sh"):
+                relative = Path("tools/linux-installer") / name
+                embedded = Path(folder) / "opt/aurora" / relative
+                self.assertEqual(embedded.read_bytes(), (ROOT / relative).read_bytes())
+
     def test_allowlisted_inputs(self):
         with tempfile.TemporaryDirectory() as folder:
             src, dst = Path(folder) / "src", Path(folder) / "ram"

@@ -94,7 +94,13 @@ The default request is 48 GiB with a minimum of 32 GiB. Free space inside a file
 
 A reviewed `install` requires the matching plan hash and confirmation at the local console. It stages a second ESP, boot filesystem and encrypted Fedora root in unused space. Retrying an incomplete stage can replace those three staging filesystems. Keep the original OS and its default boot selection. If interrupted, preserve the original disk and review a fresh plan before proceeding.
 
-Complete Fedora first-boot setup privately and verify an independent disk passphrase before relying on the second system. Keep Recovery and the primary boot path available through subsequent power cycles. Shared U-Boot selects the primary Apple startup identity before the secondary menu. The secondary system keeps SEP-dependent services disabled. It uses manual disk unlock. A second Apple identity, verified boot, automatic SEP unlock and Touch ID enrollment require separate work. The installed `/usr/libexec/aurora/installer-security --json` check is observational.
+### Recovery and disk unlock
+
+Complete Fedora first-boot setup privately. Save its recovery key offline and verify that its own disk passphrase unlocks Fedora on a later boot. Preserve the primary boot path and both Apple Recovery paths. A legacy startup receives no native Recovery installation. The Fedora EFI partition holds a template. Linux can inspect existing System and Preboot records. Neither that inspection nor the included Recovery checker verifies the Data account record, agreement between Data and Preboot tokens, or interactive owner login.
+
+[Apple supports separate startup policies](https://support.apple.com/en-euro/guide/security/secc745a0845/web). With this layout U-Boot already uses the primary Apple startup volume when Limine offers Fedora. Another EFI partition cannot establish a distinct [SEP identity](https://github.com/aurora-silicon/linux/blob/main/tools/aurora-sep/OS-IDENTITY.md). Enrolling on a shared identity can invalidate the primary system’s enrollments. Leave the primary unchanged and use manual Fedora disk unlock.
+
+The installed `/usr/libexec/aurora/installer-security --json` check is observational. The `blocked` fields describe installer policy for Touch ID, automatic unlock and strict SEP. Only a `secondary` result with `sep` set to `driver-blocked` confirms the expected isolation checks passed on this boot. If the result is `inconclusive`, stop and investigate the reported reason. Verified boot for the second system remains unproven.
 
 ## Tests and limits
 

@@ -253,6 +253,8 @@ class Recovery(unittest.TestCase):
     def test_observation_only(self):
         output = self.run_check(True, "A separate FileVault")
         self.assertIn("UNTESTED", output)
+        self.assertIn("UNTESTED  Data account record", output)
+        self.assertIn("agreement between Data and Preboot tokens", output)
         self.assertIn("cannot authorize", output)
         self.assertIn("matching Developer ID", output)
 

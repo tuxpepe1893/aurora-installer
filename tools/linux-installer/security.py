@@ -305,20 +305,20 @@ def main(argv=None):
     report = assess()
     if args.json:
         print(json.dumps(report, sort_keys=True))
+    elif report["status"] != "secondary":
+        print("Could not confirm secondary isolation or disk setup.", report["reason"])
+        print("Stop here. Keep the original installation intact. Do not enroll SEP or rely on automatic unlock.")
     else:
-        if report["status"] == "secondary":
-            print("Fedora shares the original startup volume. The SEP driver is blocked.")
-            print("The root is mapped through LUKS2. Firmware support for SEP is unconfirmed.")
-            print({
-                "completion-not-observed": "The disk setup or recovery handoff is still unconfirmed.",
-                "manual-confirmation-required": "The first-boot records are private. Verify the recovery handoff yourself.",
-                "rekey-and-recovery-handoff-recorded": "Fedora recorded a disk password change and recovery key handoff.",
-            }[report["firstboot"]])
-        else:
-            print("Could not confirm secondary isolation or disk setup.", report["reason"])
+        print("Fedora shares the original startup volume. The SEP driver is blocked.")
+        print("The root is mapped through LUKS2. Firmware support for SEP is unconfirmed.")
+        print({
+            "completion-not-observed": "The disk setup or recovery handoff is still unconfirmed.",
+            "manual-confirmation-required": "The first-boot records are private. Verify the recovery handoff yourself.",
+            "rekey-and-recovery-handoff-recorded": "Fedora recorded a disk password change and recovery key handoff.",
+        }[report["firstboot"]])
         print("Finish Fedora account setup and save the recovery key offline when offered.")
         print("Verify independent manual disk unlock before relying on recovery.")
-        print("Touch ID, automatic unlock and strict SEP remain blocked. Verified boot is unproven.")
+        print("The installer policy blocks Touch ID, automatic unlock and strict SEP. Verified boot is unproven.")
         print("They require a separately authorized native Aurora startup in Apple Recovery,")
         print("a supported firmware and signing stack, and tested recovery. Keep the primary intact.")
     return 0 if report["status"] == "secondary" else 1

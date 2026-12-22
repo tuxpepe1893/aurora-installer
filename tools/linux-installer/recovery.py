@@ -505,12 +505,14 @@ def instructions(status):
              "Verify the owner login there before relying on it for recovery.",
              "Do not erase, re-enroll or change the original boot policy from this copy.", ""]
     if status["native"] == "owner-records-present":
-        lines.append("Existing Aurora Recovery owner records matched. A physical login is still required.")
+        lines.append("Linux checked the System account record and required Preboot files.")
     elif status["native"] == "legacy-startup":
-        lines.append("Legacy startup detected. Native Aurora Recovery needs the supported Apple installer.")
+        lines.append("Legacy startup detected. Fedora stages a template only.")
+        lines.append("Native Aurora Recovery still requires the supported Apple installer.")
     else:
-        lines.append("Confirm or finish the original Aurora Recovery account in paired Recovery.")
-    lines += ["The signed distribution supplied a Recovery template on Fedora's EFI partition.",
+        lines.append("Check the original Aurora Recovery account in paired Recovery.")
+    lines += ["Owner login, the Data account record and agreement between Data and Preboot tokens are untested.",
+              "The signed distribution supplied a Recovery template on Fedora's EFI partition.",
               "The template does not authorize another startup volume or a second SEP identity.",
               "Unlock the new encrypted Fedora system using its own passphrase.",
               "Keep its separate recovery key away from this computer."]

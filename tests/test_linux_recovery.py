@@ -214,6 +214,17 @@ class Paired(unittest.TestCase):
         self.assertEqual(self.recovery.reads, [])
         self.assertEqual(self.data.reads, [])
 
+    def test_instructions_distinguish_metadata_from_login(self):
+        for status in ("owner-records-present", "owner-check-needed", "owner-needed", "legacy-startup"):
+            with self.subTest(status=status):
+                message = r.instructions({"native": status}).decode()
+                self.assertIn("Data account record", message)
+                self.assertIn("Data and Preboot tokens", message)
+                self.assertIn("untested", message)
+                self.assertIn("own passphrase", message)
+                self.assertEqual("System account record" in message, status == "owner-records-present")
+                self.assertEqual("template only" in message, status == "legacy-startup")
+
     def test_old_raw(self):
         self.config["bootMode"] = self.receipt["mode"] = self.manifest["defaultMode"] = "raw"
         self.manifest["modes"] = {"raw": {"espPath": r.STAGE2}}

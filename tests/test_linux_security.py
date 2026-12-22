@@ -141,6 +141,12 @@ class SecurityTests(unittest.TestCase):
         with patch.object(security, "_read", private):
             self.assertEqual(self.check()["firstboot"], "manual-confirmation-required")
 
+    def text_report(self, expected):
+        stream = StringIO()
+        with patch.object(security, "assess", return_value=expected), redirect_stdout(stream):
+            self.assertEqual(security.main([]), 0 if expected["status"] == "secondary" else 1)
+        return stream.getvalue()
+
     def test_no_cli_override_and_status_only(self):
         for valid in (True, False):
             if not valid:
@@ -150,9 +156,15 @@ class SecurityTests(unittest.TestCase):
             with patch.object(security, "assess", return_value=expected), redirect_stdout(stream):
                 self.assertEqual(security.main(["--json"]), 0 if valid else 1)
             self.assertEqual(json.loads(stream.getvalue()), expected)
-            with patch.object(security, "assess", return_value=expected), redirect_stdout(stream):
-                security.main([])
-            self.assertIn("remain blocked", stream.getvalue())
+            message = self.text_report(expected)
+            if valid:
+                self.assertIn("The SEP driver is blocked.", message)
+                self.assertIn("installer policy", message)
+                self.assertIn("manual disk unlock", message)
+            else:
+                self.assertIn("evidence-unavailable", message)
+                self.assertNotIn("driver is blocked", message)
+                self.assertNotIn("Finish Fedora account setup", message)
         with patch("sys.stderr", StringIO()), patch.object(security, "assess") as observe:
             with self.assertRaises(SystemExit):
                 security.main(["--root", "/tmp"])
@@ -213,6 +225,15 @@ class SecurityTests(unittest.TestCase):
             self.where(path).unlink()
         self.write("/etc/systemd/system/aurora-sep.service", "changed")
         self.check("isolation-files-changed")
+
+    def test_inconclusive_is_not_inactive(self):
+        self.write("sys/module/apple_sep", "private-device")
+        message = self.text_report(self.check("sep-active-on-secondary"))
+        self.assertIn("sep-active-on-secondary", message)
+        self.assertIn("Stop", message)
+        self.assertNotIn("blocked", message)
+        self.assertNotIn("Finish Fedora account setup", message)
+        self.assertNotIn("private-device", message)
 
     def test_wrong_esp_or_stale_serial(self):
         self.write("proc/self/mountinfo", MOUNTS.replace("259:5", "259:3"))

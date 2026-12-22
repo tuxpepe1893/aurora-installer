@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 /// Observations only. Neither a valid login nor recovery after removal can be inferred.
@@ -12,6 +13,14 @@ struct RecoveryStatus {
   private(set) var owner = Finding.unavailable
   private(set) var token = RecoveryDiskToken.Comparison.unavailable
   private(set) var keys = Keys.unavailable
+
+  // NSNumber(1) can bridge to Bool. Only accept actual plist booleans.
+  private static func flag(_ field: Any?) -> Bool? {
+    guard let number = field as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+      return nil
+    }
+    return number.boolValue
+  }
 
   /// Require the selected group in both bputil's heading and the policy itself.
   static func paired(policy: String, group: String) -> Bool {
@@ -71,7 +80,7 @@ struct RecoveryStatus {
       else { return nil }
       if id == target.dataUUID {
         guard (info["APFSVolumeGroupID"] as? String)?.uppercased() == target.groupUUID,
-          info["GlobalPermissionsEnabled"] as? Bool == true
+          flag(info["GlobalPermissionsEnabled"]) == true
         else { return nil }
       }
       return URL(fileURLWithPath: path, isDirectory: true)
@@ -133,12 +142,16 @@ struct RecoveryStatus {
     }
     keys = personal ? (cloud ? .both : .personal) : (cloud ? .iCloud : .noneRecognized)
     guard let pointer else { return }
-    let matched = users.contains { entry in
+    let local = users.first { entry in
       (entry["APFSCryptoUserUUID"] as? String)?.uppercased() == pointer.generatedUID
         && ["LocalOpenDirectory", "Local Open Directory User"]
           .contains(entry["APFSCryptoUserType"] as? String ?? "")
-        && entry["VolumeOwner"] as? Bool == true
     }
-    owner = matched ? .confirmed : .unconfirmed
+    guard let local else {
+      owner = .unconfirmed
+      return
+    }
+    guard let owns = Self.flag(local["VolumeOwner"]) else { return }
+    owner = owns ? .confirmed : .unconfirmed
   }
 }
