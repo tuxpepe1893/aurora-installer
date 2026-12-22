@@ -8,6 +8,8 @@ For encrypted Btrfs, the gated Linux `plan` checks space before printing any Rec
 
 When the current filesystem needs to shrink, the planner also queries `btrfs inspect-internal min-dev-size` for the mounted device. A timeout, an unreadable result or a minimum above the target stops the plan. The mover checks the shrink bound before starting and the claim service checks it before a resize. The code rechecks allocation before resizing and again under freeze before copying. Passing these checks cannot guarantee a successful resize, authorize deletion or establish Recovery access.
 
+When allocation already exceeds the limit, the planner also reports occupied physical bytes where it can verify the profile totals against the device allocation. It counts both copies of DUP blocks and excludes GlobalReserve because Btrfs already includes that space in Metadata. This shows whether packing the same blocks more tightly could fit the limit. A separate minimum device size estimate still matters because of where the blocks sit. The shortfalls overlap. None of these figures predicts how much file deletion would free. Missing, inconsistent or unsupported usage data leaves the allocation refusal in force.
+
 The Linux half of removing macOS so Aurora gets the whole internal disk. The deletion itself runs in the installation's paired Recovery (`aura remove-macos`), after its recovery account is proven to be a working owner. Design: [macOS/docs/whole-disk.md](../../macOS/docs/whole-disk.md).
 
 ```sh

@@ -636,8 +636,14 @@ class V2Planner(unittest.TestCase):
             self.assertIn(f"shrink btrfs to {(6144 - 16) * MIB:,} bytes", out.getvalue())
             self.assertIn(f"{limit:,} bytes", out.getvalue())
             fs["used"] += 1
-            with self.assertRaisesRegex(wd.Refusal, "Allocation exceeds this by 1 byte"):
+            inspect.reset_mock()
+            with self.assertRaisesRegex(wd.Refusal, "Allocation exceeds this by 1 byte") as refused:
                 wd.check_removal_space(gpt, self.chosen, layout, "/fixture")
+            self.assertIn("occupied physical space could not be confirmed", str(refused.exception))
+            self.assertIn("minimum device size is 4,294,967,296 bytes", str(refused.exception))
+            self.assertEqual([c.args[0] for c in inspect.call_args_list], [
+                ["btrfs", "--format", "json", "filesystem", "df", "--raw", "/fixture"],
+                ["btrfs", "inspect-internal", "min-dev-size", "--id", "3", "/fixture"]])
             stale.return_value = ["/dev/d6"]
             with self.assertRaisesRegex(wd.Refusal, "kernel partition geometry"):
                 wd.check_removal_space(gpt, self.chosen, layout, "/fixture")
@@ -2674,6 +2680,57 @@ class EncryptedRoot(unittest.TestCase):
             wd.crypt_copy_space(crypt, part, wd.MIN_CLAIM, [fs])
         with self.assertRaisesRegex(wd.Refusal, "1,048,576 bytes"):
             wd.crypt_copy_space(crypt, part, hole - 4096, [fs])
+
+    def test_physical_usage_excludes_reserve_and_counts_both_dup_copies(self):
+        rows = [
+            {"bg-type": "Data", "bg-profile": "single", "total": 32 * MIB, "used": 24 * MIB},
+            {"bg-type": "Metadata", "bg-profile": "DUP", "total": 8 * MIB, "used": 5 * MIB},
+            {"bg-type": "System", "bg-profile": "DUP", "total": 2 * MIB, "used": MIB},
+            {"bg-type": "GlobalReserve", "bg-profile": "single", "total": MIB, "used": MIB},
+        ]
+
+        def usage(items, allocated=52 * MIB):
+            return wd.btrfs_physical_used(json.dumps({"filesystem-df": items}), allocated)
+
+        self.assertEqual(usage(rows), 36 * MIB)
+        self.assertEqual(usage(rows[:3][::-1]), 36 * MIB)
+        self.assertIsNone(usage(rows, 52 * MIB + 4096))
+        self.assertIsNone(usage([dict(row, used=0) for row in rows]))
+        for items in (None, {}, rows[1:], rows + [rows[0]], rows + [None], rows + [{}]):
+            with self.subTest(items=items):
+                self.assertIsNone(usage(items))
+        for bad in ({"used": -1}, {"total": 0}, {"used": 33 * MIB}, {"used": True},
+                    {"total": "0"}, {"bg-profile": "RAID1"}, {"bg-type": "Data+Metadata"}):
+            with self.subTest(field=bad):
+                self.assertIsNone(usage([dict(rows[0], **bad)] + rows[1:]))
+
+    def test_occupied_and_shrink_limits_are_separate_and_diagnostic_only(self):
+        target = 3 << 30
+        fs = dict(size=6 << 30, used=4 << 30, devid="5")
+        df = json.dumps({"filesystem-df": [
+            {"bg-type": "Data", "bg-profile": "single", "total": 3 << 30, "used": 2 << 30},
+            {"bg-type": "Metadata", "bg-profile": "DUP", "total": 504 * MIB, "used": 99 * MIB},
+            {"bg-type": "System", "bg-profile": "DUP", "total": 8 * MIB, "used": MIB}]})
+        minimum = subprocess.CompletedProcess([], 0, "4294967296 bytes (4.00GiB)\n", "")
+        with mock.patch.object(wd.subprocess, "run") as read:
+            read.side_effect = [subprocess.CompletedProcess([], 0, df, ""), minimum]
+            note = wd.allocation_diagnostics("/fixture", fs, target)
+            self.assertIn(f"exceed the allocation limit by {200 * MIB:,} bytes", note)
+            self.assertIn("exceeds the temporary shrink target", note)
+            self.assertIn("limits overlap", note)
+            for reply in (subprocess.CompletedProcess([], 1, df, ""),
+                          subprocess.CompletedProcess([], 0, df, "warning"),
+                          FileNotFoundError(), subprocess.TimeoutExpired("btrfs", 15)):
+                with self.subTest(reply=reply):
+                    read.side_effect = [reply, subprocess.TimeoutExpired("btrfs", 15)]
+                    note = wd.allocation_diagnostics("/fixture", fs, target)
+                    self.assertIn("occupied physical space could not be confirmed", note)
+                    self.assertIn("couldn't query the minimum", note)
+            read.reset_mock()
+            read.side_effect = [subprocess.CompletedProcess([], 0, df, "")]
+            note = wd.allocation_diagnostics("/fixture", dict(fs, size=fs["used"]), fs["used"])
+            self.assertIn("Unused space inside allocated chunks", note)
+            self.assertEqual(read.call_count, 1)
 
     def test_minimum_shrink_bound_is_required_only_for_shrink(self):
         target = 2 << 30
