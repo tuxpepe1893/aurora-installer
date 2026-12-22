@@ -144,24 +144,21 @@ extension RecoveryActions {
     let hasSystemVersion = try entryExists(core.appendingPathComponent("SystemVersion.plist"))
     let hasDisabledSystemVersion = try entryExists(
       core.appendingPathComponent("SystemVersion-disabled.plist"))
-    var prebootInfo = try disk(owner.target.prebootUUID)
-    if (prebootInfo["MountPoint"] as? String)?.isEmpty != false {
-      try run("/usr/sbin/diskutil", ["mount", "readOnly", owner.target.prebootUUID], timeout: 30)
-      prebootInfo = try disk(owner.target.prebootUUID)
-    }
-    guard
-      (prebootInfo["VolumeUUID"] as? String)?.uppercased() == owner.target.prebootUUID,
-      let prebootMount = prebootInfo["MountPoint"] as? String, prebootMount.hasPrefix("/")
-    else {
-      throw RecoveryFailure(
-        message: "This installation’s Preboot volume couldn’t be read. macOS was not removed.")
-    }
-    let metadataDir = URL(fileURLWithPath: prebootMount, isDirectory: true)
-      .appendingPathComponent(owner.target.groupUUID + "/var/db", isDirectory: true)
+    // Use the same group, Data and Preboot bindings used by finalization.
+    let context = try RecoveryAccountInstaller.context(owner.target, writable: false)
     let expectedUUID = owner.generatedUID.uppercased()
     var missing = [String]()
     for name in MacOSRemoval.requiredPrebootFiles {
-      let path = metadataDir.appendingPathComponent(name)
+      if name == RecoveryDiskToken.fileName {
+        if !RecoveryDiskToken.matches(
+          database: context.database, metadata: context.metadata,
+          read: RecoveryAccountInstaller.readDiskToken)
+        {
+          missing.append(name)
+        }
+        continue
+      }
+      let path = context.metadata.appendingPathComponent(name)
       guard let bytes = try? RecoveryAccountInstaller.protectedRead(path, limit: 4 << 20),
         let plist = try? PropertyListSerialization.propertyList(from: bytes, format: nil)
       else {
@@ -177,10 +174,6 @@ extension RecoveryActions {
         }
       case "AllUsersInfo.plist", "CryptoUserInfo.plist":
         if !plistContainsUUID(plist, expectedUUID) { missing.append(name) }
-      case "secureaccesstoken.plist":
-        let dict = plist as? [String: Any]
-        let token = dict?["SecureAccessToken"] as? Data
-        if token?.isEmpty != false { missing.append(name) }
       default:
         break
       }

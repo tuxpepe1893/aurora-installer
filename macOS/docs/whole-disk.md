@@ -18,7 +18,8 @@ With macOS gone, every later startup-security change for Aurora (Stage 1 updates
 
 - `finalized` in its record,
 - promoted out of the installing state (`.IAPhysicalMedia` absent, `System/Library/CoreServices/SystemVersion.plist` present and `SystemVersion-disabled.plist` absent),
-- complete Preboot recovery metadata under `Preboot/<group>/var/db/` (`AdminUserRecoveryInfo.plist`, `AllUsersInfo.plist`, `CryptoUserInfo.plist`, and `secureaccesstoken.plist`) matching the owner,
+- owner records in `AdminUserRecoveryInfo.plist`, `AllUsersInfo.plist` and `CryptoUserInfo.plist` under `Preboot/<group>/var/db/`,
+- a nonempty `SecureAccessToken` in that directory’s `secureaccesstoken.plist` matching the native value in the paired Data volume’s `private/var/db/dslocal/nodes/Default/secureaccesstoken.plist`,
 - an APFS volume owner of the startup container's Data volume now (`diskutil apfs listUsers`, `RecoveryAccountInstaller.requireOwnership`),
 - a FileVault recovery key (`PersonalRecovery` or `iCloudRecovery` in `diskutil apfs listUsers -plist`) on the startup container's Data volume,
 - and the password typed at the confirmation must verify against its APFS credential (`diskutil apfs unlockVolume <data> -user <uuid> -verify`).
