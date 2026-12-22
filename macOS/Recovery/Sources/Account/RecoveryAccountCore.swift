@@ -301,7 +301,16 @@ public enum RecoveryAccountInstaller {
   }
 
   public static func protectedRead(_ path: URL, limit: Int) throws -> Data {
-    let fd = open(path.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+    try protectedRead(path, limit: limit, flags: O_NOFOLLOW)
+  }
+
+  /// A token on another volume must not be reached through a linked directory.
+  static func readDiskToken(_ path: URL, limit: Int) throws -> Data {
+    try protectedRead(path, limit: limit, flags: O_NOFOLLOW_ANY | O_NONBLOCK)
+  }
+
+  private static func protectedRead(_ path: URL, limit: Int, flags: Int32) throws -> Data {
+    let fd = open(path.path, O_RDONLY | flags | O_CLOEXEC)
     guard fd >= 0 else {
       throw AccountSetupFailure("A protected account record could not be read.")
     }
@@ -720,7 +729,7 @@ public enum RecoveryAccountInstaller {
   private static func finalizationFiles(_ ctx: Context, username: String) -> [URL] {
     [
       "AdminUserRecoveryInfo.plist", "AllUsersInfo.plist", "CryptoUserInfo.plist",
-      "secureaccesstoken.plist",
+      RecoveryDiskToken.fileName,
     ].map { ctx.metadata.appendingPathComponent($0) }
       + [
         ctx.database.appendingPathComponent("users/\(username).plist"), ctx.state,
@@ -846,7 +855,7 @@ public enum RecoveryAccountInstaller {
         try directory(backup)
         for name in [
           "AdminUserRecoveryInfo.plist", "AllUsersInfo.plist", "CryptoUserInfo.plist",
-          "secureaccesstoken.plist",
+          RecoveryDiskToken.fileName,
         ] {
           let file = ctx.metadata.appendingPathComponent(name)
           if FileManager.default.fileExists(atPath: file.path) {
@@ -878,21 +887,17 @@ public enum RecoveryAccountInstaller {
           throw AccountSetupFailure("Recovery’s \(name) is missing the new owner.")
         }
       }
-      let source = ctx.database.appendingPathComponent("secureaccesstoken.plist")
-      let token = try protectedRead(source, limit: 1 << 20)
-      guard
-        let values = try PropertyListSerialization.propertyList(from: token, format: nil)
-          as? [String: Any],
-        let wrapped = values["SecureAccessToken"] as? Data, !wrapped.isEmpty
-      else {
+      let source = ctx.database.appendingPathComponent(RecoveryDiskToken.fileName)
+      let token = try protectedRead(source, limit: RecoveryDiskToken.maximumBytes)
+      guard RecoveryDiskToken.value(in: token) != nil else {
         throw AccountSetupFailure("The target’s native Recovery disk token is not available yet.")
       }
-      let destination = ctx.metadata.appendingPathComponent("secureaccesstoken.plist")
+      let destination = ctx.metadata.appendingPathComponent(RecoveryDiskToken.fileName)
       try token.write(to: destination, options: .atomic)
       try FileManager.default.setAttributes(
         [.posixPermissions: 0o600], ofItemAtPath: destination.path)
       guard chown(destination.path, 0, 0) == 0,
-        try protectedRead(destination, limit: 1 << 20) == token
+        try protectedRead(destination, limit: RecoveryDiskToken.maximumBytes) == token
       else { throw AccountSetupFailure("Recovery’s native disk token did not verify.") }
       guard
         try users(target).contains(where: {
