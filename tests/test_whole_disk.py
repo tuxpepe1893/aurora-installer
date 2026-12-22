@@ -885,6 +885,7 @@ class Initramfs(unittest.TestCase):
 
         patches = mock.patch.multiple(
             wd, read_chosen=lambda path: fixture.chosen, read_gpt=lambda disk: self.gpt,
+            RUN_DIR=os.path.join(self.temp.name, "run"),
             container_info=fixture.inspect, esp_mounted=esp_mount,
             disk_locked=lambda disk: contextlib.nullcontext(),
             exclusive=lambda *args: contextlib.nullcontext(), gpt_edit=edit, Direct=direct,
@@ -2064,8 +2065,8 @@ class InitramfsHelpers(unittest.TestCase):
         err = io.StringIO()
         with mock.patch.object(wd, "REMOVE_MACOS_ENABLED", True), \
                 mock.patch.object(wd, "cmd_initramfs", side_effect=wd.NotReady("not visible")), \
-                contextlib.redirect_stderr(err):
-            self.assertEqual(wd.main(["initramfs"]), 5)
+                tempfile.TemporaryDirectory() as run_dir, contextlib.redirect_stderr(err):
+            self.assertEqual(wd.main(["--run-dir", run_dir, "initramfs"]), 5)
         self.assertIn("not visible", err.getvalue())
 
     def test_root_format_refusals_are_explicitly_fallback_eligible(self):

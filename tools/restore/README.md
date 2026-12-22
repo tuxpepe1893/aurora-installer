@@ -25,7 +25,11 @@ The tool never writes APFS, the startup security policy, NVRAM or the boot loade
 
 A gap on the disk can still belong to a whole-disk migration. Before reusing space, `apply` (including `--dry-run`) and `cancel --regrow` check both the mounted EFI partition and this installation’s startup System volume. Recovery writes its removal journal before deleting macOS. A power loss can leave that journal pending even when Linux has no record yet.
 
-An unfinished or unreadable removal journal, a pending `removed.json` or `grow-luks.json` under `aurora/whole-disk/`, or an ambiguous `claimed.json` stops the request. Leave the migration records intact. You can still inspect the layout with `plan` and withdraw the restore request with plain `cancel`.
+An unfinished or unreadable removal journal, a pending `removed.json` or `grow-luks.json` under `aurora/whole-disk/`, or an ambiguous `claimed.json` stops the request. Leave those records in place. You can still inspect the layout with `plan` and withdraw the restore request with plain `cancel`.
+
+If an older installer already removed macOS and Linux could never start the migration, you can choose to give up the Linux claim. Review `sudo aurora-restore retire-removal --dry-run`. It requires the completed Recovery journal to match the EFI record and every retained partition. The original area must still be free, or a single recognized macOS container must have returned there. An outstanding claim, grow, restore request, changed layout or incomplete record stops the operation.
+
+Only if that is your intent, run `sudo aurora-restore retire-removal` and type the confirmation shown for this record. This saves a verified copy as `aurora/whole-disk/retired-<partition UUID>.json` on the EFI partition before withdrawing `removed.json`. A retry can use an identical saved copy. Leave both files in place if the saved copy differs. The operation leaves the partition table, System journal, any reinstalled macOS and all Linux filesystems as they are. It cannot undo deletion, recover files or repair Recovery login. Review a fresh plan afterward. A separate `cancel --regrow --dry-run` can check for free space immediately after the Linux root.
 
 Space: the installer package size twice (package and installed app) plus 35 GB for macOS, about 66 GiB for 27.2.1. With `--replace`, Aurora's small startup container stays until macOS is installed, because its recovery account is the owner that approves the new macOS. Remove it afterwards from macOS with Aurora Installer.
 

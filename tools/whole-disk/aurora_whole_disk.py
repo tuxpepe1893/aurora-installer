@@ -1304,6 +1304,26 @@ def kernel_node(disk, nr):
 
 
 @contextlib.contextmanager
+def reservation_locked(run_dir):
+    """Serialize consuming an EFI reservation with retiring it in aurora-restore.
+
+    The GPT lock alone leaves a window between reading removed.json and the
+    first edit. Keep this lock for the operation, including any confirmation.
+    It stays on tmpfs when the EFI partition or root moves.
+    """
+    os.makedirs(run_dir, mode=0o700, exist_ok=True)
+    fd = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refusal("Another whole-disk operation is running. Wait for it to finish.") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
 def disk_locked(disk):
     """The whole disk locked the way systemd-udevd honours (BSD flock,
     systemd.io/BLOCK_DEVICE_LOCKING), so udev doesn't probe partitions
@@ -3248,11 +3268,14 @@ def main(argv=None):
     a = ap.parse_args(argv)
     try:
         require_enabled()
-        if a.cmd == "initramfs":
-            return cmd_initramfs(a)
-        if a.cmd == "claim" and a.grow_luks:
-            return cmd_claim(a)
-        return {"plan": cmd_plan, "move": cmd_move, "claim": cmd_claim, "thaw": cmd_thaw}[a.cmd](a)
+        if a.cmd in ("plan", "thaw"):
+            return {"plan": cmd_plan, "thaw": cmd_thaw}[a.cmd](a)
+        # Finishing a LUKS grow is already serialized under disk_locked and
+        # requires the grow record, which always prevents retirement.
+        lock = contextlib.nullcontext() if a.dry_run or (a.cmd == "claim" and a.grow_luks) \
+            else reservation_locked(a.run_dir)
+        with lock:
+            return {"initramfs": cmd_initramfs, "move": cmd_move, "claim": cmd_claim}[a.cmd](a)
     except NotReady as e:
         print(f"aurora-whole-disk: {e}", file=sys.stderr)
         return 5 if a.cmd == "initramfs" else 2
