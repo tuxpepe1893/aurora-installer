@@ -101,33 +101,31 @@ import Foundation
         ] as [String: Any]
       }
     }
-    var containers = [[String: Any]]()
-    for (container, part) in [
-      (iscContainer, isc), (macOS, macOSPart), (sfrContainer, sfr),
-    ] {
-      let object: [String: Any] = [
-        "APFSContainerUUID": container.uuid, "ContainerReference": container.reference,
-        "PhysicalStores": [["DeviceIdentifier": part.identifier] as [String: Any]],
-        "Volumes": volumes(container),
+    let containers: [[String: Any]] = layout.containers.map { c in
+      guard let store = layout.partitions.first(where: { $0.uuid == c.storeUUID }) else {
+        fatalError("fixture has no physical store for \(c.reference)")
+      }
+      let physicalStore: [String: Any] = [
+        "DeviceIdentifier": store.identifier, "DiskUUID": store.uuid,
+        "Size": NSNumber(value: store.size),
       ]
-      containers.append(object)
+      return [
+        "APFSContainerUUID": c.uuid, "ContainerReference": c.reference,
+        "DesignatedPhysicalStore": store.identifier, "PhysicalStores": [physicalStore],
+        "Volumes": volumes(c),
+      ]
     }
     let apfsObject: [String: Any] = ["Containers": containers]
     let apfs = try plist("apfs.plist", apfsObject)
-    let groupVolumes: [[String: Any]] = [
-      ["DiskUUID": macOS.volumes[0].uuid], ["DiskUUID": macOS.volumes[1].uuid],
-    ]
-    let groupObject: [String: Any] = [
-      "VolumeGroups": [
-        [
-          "APFSVolumeGroupUUID": macGroup, "Volumes": groupVolumes,
-        ] as [String: Any]
-      ] as [[String: Any]]
-    ]
-    let groupsObject: [String: Any] = [
-      "Containers": [groupObject] as [[String: Any]]
-    ]
-    let groups = try plist("groups.plist", groupsObject)
+    let listings: [[String: Any]] = layout.containers.map { c in
+      let members = c.volumes.filter { $0.group == macGroup }.map { ["DiskUUID": $0.uuid] }
+      let groups: [[String: Any]] =
+        members.isEmpty ? [] : [["APFSVolumeGroupUUID": macGroup, "Volumes": members]]
+      return [
+        "APFSContainerUUID": c.uuid, "ContainerReference": c.reference, "VolumeGroups": groups,
+      ]
+    }
+    let groups = try plist("groups.plist", ["Containers": listings])
     let calls = work.appendingPathComponent("calls.log").path
     let script = work.appendingPathComponent("diskutil")
     let scriptText = """
@@ -149,6 +147,8 @@ import Foundation
       [.posixPermissions: 0o755], ofItemAtPath: script.path)
     var tools = FreshWholeDiskTools()
     tools.diskutil = script.path
+    let observed = try FreshWholeDiskInstall.read(layout.disk, tools: tools)
+    precondition(observed == layout, "stand-in diskutil must reproduce the planned layout")
     let journal = work.appendingPathComponent("journal.json")
     do {
       _ = try FreshWholeDiskInstall.install(
