@@ -606,23 +606,28 @@ enum FreshWholeDiskInstall {
       )
     }
     if !image.source.hasPrefix("https://") {
-      let fd = open(image.source, O_RDONLY | O_CLOEXEC)
-      guard fd >= 0 else {
-        throw failure("\(image.source) can’t be read.")
-      }
-      defer { close(fd) }
-      var info = stat()
-      guard fstat(fd, &info) == 0 else {
-        throw failure("\(image.source) can’t be examined.")
-      }
-      if info.st_mode & S_IFMT == S_IFREG {
-        guard info.st_size >= 0, UInt64(info.st_size) == image.size else {
-          throw failure(
-            "The \(role.rawValue) image at \(image.source) doesn’t match its release size (\(image.size) bytes)."
-          )
-        }
-      }
+      try openLocalImage(image).closeFile()
     }
+  }
+
+  /// A fresh install opens each local image several times. A pipe can't
+  /// be replayed and may block forever, even before its first byte. Open
+  /// nonblocking and check the actual descriptor each time, including
+  /// when reopening an already verified source for the partition write.
+  private static func openLocalImage(_ image: FreshWholeDiskImage) throws -> FileHandle {
+    let fd = open(image.source, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+    guard fd >= 0 else { throw failure("\(image.source) can’t be read.") }
+    var info = stat()
+    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+      close(fd)
+      throw failure("The local image at \(image.source) must be a regular file.")
+    }
+    guard info.st_size >= 0, UInt64(info.st_size) == image.size else {
+      close(fd)
+      throw failure(
+        "The image at \(image.source) doesn’t match its release size (\(image.size) bytes).")
+    }
+    return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
   }
 
   /// Opens the local file or https curl stream an image comes from.
@@ -642,10 +647,7 @@ enum FreshWholeDiskInstall {
       try p.run()
       return (pipe.fileHandleForReading, p)
     }
-    guard let file = FileHandle(forReadingAtPath: image.source) else {
-      throw failure("\(image.source) can’t be read.")
-    }
-    return (file, nil)
+    return (try openLocalImage(image), nil)
   }
 
   private static func closeImageInput(_ input: FileHandle, process: Process?) {
@@ -983,8 +985,12 @@ enum FreshWholeDiskInstall {
       // planned by the alignment slack of the rows before it.
       let slack = role == .root ? FreshWholeDisk.alignmentSlack * UInt64(index + 1) : 0
       let planned = plan.rows[index].size
-      try validateImage(
-        image, partitionSize: planned > slack ? planned - slack : 0, role: role)
+      do {
+        try validateImage(
+          image, partitionSize: planned > slack ? planned - slack : 0, role: role)
+      } catch let error as FreshWholeDiskInstallFailure where plan.macOS != nil {
+        throw FreshWholeDiskRefusal(message: error.message + " Nothing was changed.")
+      }
     }
     if plan.macOS != nil {
       try refuseFromMacOSRecovery(plan, tools: tools)

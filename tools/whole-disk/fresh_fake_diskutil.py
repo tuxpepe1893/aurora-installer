@@ -239,7 +239,8 @@ def main():
     elif args[:2] == ["info", "-plist"]:
         ident = args[2]
         if ident == "disk0":
-            out({"DeviceIdentifier": "disk0", "Size": table(image)[1], "Internal": True})
+            out({"DeviceIdentifier": "disk0", "Size": table(image)[1], "Internal": True,
+                 "DeviceBlockSize": state.get("deviceBlockSize", SS)})
         elif ident in all_volumes:
             v = all_volumes[ident]
             info = {"VolumeUUID": ident, "DiskUUID": ident, "VolumeName": v["Name"],

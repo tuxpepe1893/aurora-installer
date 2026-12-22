@@ -141,7 +141,16 @@ import Foundation
                 "The startup-container or payload request is unreadable, incomplete or for another disk. Nothing was changed."
             )
           }
+          // Keep both the invocation path (possibly a link) and its executable
+          // available if this command needs to be resumed after removal.
+          guard let executable = Bundle.main.executableURL, executable.isFileURL,
+            !executable.path.isEmpty
+          else {
+            throw FreshWholeDiskRefusal(
+              message: "The running installer’s location is unknown. Nothing was changed.")
+          }
           var paths = [
+            executable.path, CommandLine.arguments[0],
             requestPath, journal, tools.diskutil, tools.newfsMSDOS, tools.curl, tools.nvram,
             tools.bputil, tools.systemProfiler, tools.mount,
           ]

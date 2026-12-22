@@ -229,7 +229,7 @@ def check_preflight(disk_stage, d, disk, req, startup_req, payload_path, meta_pa
 
     def run(label, needle, startup=startup_req, payload=payload_req, hw=hardware,
             sfr_version="27.2", give=True, vendor=True, disk_request=None,
-            vendor_dir=None, request_dir=None, extra_args=()):
+            vendor_dir=None, request_dir=None, extra_args=(), tool=disk_stage, stop=False):
         firmware(sfr_version)
         paths = {}
         for name, value in (("startup", startup), ("payload", payload), ("hardware", hw)):
@@ -250,12 +250,16 @@ def check_preflight(disk_stage, d, disk, req, startup_req, payload_path, meta_pa
             json.dump(disk_request, open(req_path, "w"))
         try:
             before = disk.pread(0, 8 * fsi.SS)
-            p = fsi.install(disk_stage, d, disk, phrase=fst.PHRASE, preflight=extra)
+            p = fsi.install(tool, d, disk, phrase="" if stop else fst.PHRASE, preflight=extra)
+            if stop:
+                if "Preflight passed" not in p.stdout:
+                    fail(f"{label}: {p.returncode}: {p.stdout}\n{p.stderr}")
+                needle = "confirmation wasn’t given"
             if needle is None:
                 if p.returncode or "Preflight passed" not in p.stdout:
                     fail(f"{label}: {p.returncode}: {p.stdout}\n{p.stderr}")
                 return
-            if p.returncode != 2 or needle not in p.stderr or fst.state(d).get("log") \
+            if p.returncode != (1 if stop else 2) or needle not in p.stderr or fst.state(d).get("log") \
                     or disk.pread(0, 8 * fsi.SS) != before \
                     or "Nothing was changed" not in p.stderr:
                 fail(f"{label}: {p.returncode}: {p.stdout}\n{p.stderr}")
@@ -288,6 +292,20 @@ def check_preflight(disk_stage, d, disk, req, startup_req, payload_path, meta_pa
     run("local root image with the wrong bytes", "SHA-256",
         disk_request=dict(req, root=dict(req["root"], source=bad_root)))
     dead_root = dict(req["root"], source="https://updates.cdn-apple.com/example/root.img")
+    run("reject a different chip before download", "chip",
+        hw=dict(hardware, chipID=hardware["chipID"] + 1), disk_request=dict(req, root=dead_root))
+    run("reject a different board before download", "board",
+        hw=dict(hardware, boardID=hardware["boardID"] + 1), disk_request=dict(req, root=dead_root))
+    run("reject different firmware before download", "system firmware",
+        sfr_version="26.0", disk_request=dict(req, root=dead_root))
+    fifo = os.path.join(d, "image.fifo")
+    os.mkfifo(fifo)
+    try:
+        for role in ("boot", "root"):
+            run(f"{role} image from a pipe without a writer", "regular file",
+                disk_request={**req, role: dict(req[role], source=fifo)})
+    finally:
+        os.unlink(fifo)
     run("dead https root image", "download", disk_request=dict(req, root=dead_root))
 
     # Inputs, requests and keys on the macOS container would be deleted with it.
@@ -301,6 +319,16 @@ def check_preflight(disk_stage, d, disk, req, startup_req, payload_path, meta_pa
     state = fsi.state(d)
     state.setdefault("mounted", []).append(data_uuid)
     json.dump(state, open(os.path.join(d, "state.json"), "w"))
+    local_tool = os.path.join(data_root, "disk-stage")
+    link = os.path.join(d, "linked-disk-stage")
+    shutil.copy2(disk_stage, local_tool)
+    os.symlink(local_tool, link)
+    try:
+        run("running tool on macOS Data", "macOS container", tool=local_tool)
+        run("link to running tool on macOS Data", "macOS container", tool=link)
+    finally:
+        os.unlink(link)
+        os.unlink(local_tool)
     data_root_image = os.path.join(data_root, "root.img")
     shutil.copyfile(req["root"]["source"], data_root_image)
     run("root image on the macOS Data volume", "macOS container",
@@ -326,10 +354,38 @@ def check_preflight(disk_stage, d, disk, req, startup_req, payload_path, meta_pa
     run("1 MiB startup container", "startup container", disk_request=small_stub,
         startup=dict(startup_req, stubBytes=1 << 20),
         payload=dict(payload_req, stubBytes=1 << 20))
-    small_esp = dict(req, espBytes=1 << 20)
-    run("1 MiB EFI partition", "EFI partition", disk_request=small_esp,
-        startup=dict(startup_req, espBytes=1 << 20),
-        payload=dict(payload_req, espBytes=1 << 20))
+
+    def esp_case(mib, sector, needle, release=payload_req):
+        size = mib << 20
+        state = fsi.state(d)
+        state["deviceBlockSize"] = sector
+        json.dump(state, open(os.path.join(d, "state.json"), "w"))
+        try:
+            run(f"{mib} MiB EFI partition, {sector} B sectors", needle,
+                disk_request=dict(req, espBytes=size), startup=dict(startup_req, espBytes=size),
+                payload=dict(release, espBytes=size), stop=needle is None)
+        finally:
+            del state["deviceBlockSize"]
+            json.dump(state, open(os.path.join(d, "state.json"), "w"))
+
+    # With 4 KiB sectors 257 MiB must remain after the EFI row's 2 MiB tolerance.
+    for mib in (1, 256, 257, 258):
+        esp_case(mib, 4096, "EFI partition")
+    esp_case(259, 4096, None)
+    esp_case(256, 512, None)
+    # These files total under 34 MiB, but the FATs and reserved sectors
+    # do not fit in the 34 MiB guaranteed by a 36 MiB request.
+    tight_dir = os.path.join(d, "tight")
+    os.mkdir(tight_dir)
+    tight = os.path.join(tight_dir, "payload.zip")
+    shutil.copyfile(payload_path, tight)
+    with zipfile.ZipFile(tight, "a", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("esp/extra.bin", b"x" * (32 * 1024 + 768) * 1024)
+    release = dict(payload_req, payload=pin(tight))
+    esp_case(36, 512, "FAT32 metadata", release)
+    esp_case(37, 512, None, release)
+    for sector in (0, -1, 513, 8192, "4096"):
+        esp_case(500, sector, "sector size")
 
     run("another chip", "chip", hw=dict(hardware, chipID=hardware["chipID"] + 1))
     run("another board", "board", hw=dict(hardware, boardID=hardware["boardID"] + 1))

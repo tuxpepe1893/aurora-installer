@@ -87,12 +87,59 @@ enum FreshPreflight {
     }
   }
 
+  /// Conservative space available after newfs_msdos -F 32. Follow Apple's
+  /// lib_newfs_msdos/format.c cluster sizes, two FATs and reserved sectors.
+  /// Count whole clusters and allow for diskutil's alignment tolerance.
+  private static func espCapacity(
+    plan: FreshWholeDiskPlan, tools: FreshWholeDiskTools
+  ) throws -> (cluster: UInt64, available: UInt64) {
+    guard
+      let index = plan.rows.firstIndex(where: { $0.role == .esp }),
+      let data = try? FreshWholeDiskInstall.run(
+        tools.diskutil, ["info", "-plist", plan.disk], timeout: 30),
+      let disk = try? FreshWholeDiskInstall.plist(data),
+      disk["DeviceIdentifier"] as? String == plan.disk, disk["Internal"] as? Bool == true,
+      let sector = disk["DeviceBlockSize"] as? UInt64, [512, 1024, 2048, 4096].contains(sector)
+    else {
+      throw refuse("The EFI partition’s sector size couldn’t be verified. Nothing was changed.")
+    }
+    let slack = FreshWholeDisk.alignmentSlack * UInt64(index + 1)
+    let size = plan.rows[index].size
+    let invalid = refuse(
+      "The EFI partition can’t safely be formatted as FAT32 on this disk. Nothing was changed.")
+    guard size > slack + 33_300 * 1024, size <= UInt64(UInt32.max) * sector - slack else {
+      throw invalid
+    }
+    // If rounding crosses a cluster-size boundary, count the largest
+    // possible FAT and round file allocations to the largest cluster.
+    func clusterSize(_ bytes: UInt64) -> UInt64 {
+      switch bytes / 1024 {
+      case ...266_240: return sector
+      case ...8_388_608: return 4096
+      case ...16_777_216: return 8192
+      case ...33_554_432: return 16384
+      default: return 32768
+      }
+    }
+    let smallest = size - slack
+    let largest = size + slack
+    let cluster = clusterSize(largest)
+    // Four bytes per entry, including two reserved entries. Bound the
+    // tables from above and round each to a full physical 4 KiB block.
+    let entries = largest / clusterSize(smallest) + 2
+    let table = (entries * 4 + 4095) / 4096 * 4096
+    let dataBytes = smallest - 32 * sector - 2 * table
+    guard dataBytes / cluster >= 65_525, entries - 2 <= 0x0FFF_FFF5 else { throw invalid }
+    return (cluster, dataBytes / cluster)
+  }
+
   /// Checks that the restore image, Recovery app and InstallData fit the
   /// planned startup container and that the selected ESP files fit the EFI
   /// partition before macOS is deleted.
   private static func checkCapacity(
     request: FreshWholeDiskRequest, startup: FreshStartupInstall.Preflight,
-    payload: FreshPayloadInstall.Preflight, allowCustomBootArguments: Bool
+    payload: FreshPayloadInstall.Preflight, allowCustomBootArguments: Bool,
+    esp: (cluster: UInt64, available: UInt64)
   ) throws {
     let entries = Dictionary(
       uniqueKeysWithValues: payload.directory.entries.map { ($0.name, $0) })
@@ -168,14 +215,27 @@ enum FreshPreflight {
         "The startup container (\(request.stubBytes) bytes) is too small for the restore image, Recovery app and InstallData (\(startupNeed) bytes). Nothing was changed."
       )
     }
-    var espParts = try plan.espFiles.map { try memberBytes($0.member) }
-    espParts += plan.vendorFiles.filter { $0.sourcePath != nil }.map {
-      UInt64(max(0, $0.size))
+    // Reserve the root directory and round every file separately. Allow
+    // each component its own directory allocation, including long names,
+    // dot entries and the temporary name used when publishing a file.
+    var needed: [UInt64] = [1]
+    func charge(_ path: String, _ bytes: UInt64) throws {
+      guard bytes <= UInt64(UInt32.max) else {
+        throw refuse("An EFI partition file exceeds FAT32’s size limit. Nothing was changed.")
+      }
+      needed.append((bytes + esp.cluster - 1) / esp.cluster)
+      for component in path.split(separator: "/") {
+        let slots = 1 + (UInt64(component.utf16.count) + 12) / 13
+        needed.append(((slots + 8) * 32 + esp.cluster - 1) / esp.cluster)
+      }
     }
-    let espNeed = try sum(espParts, "EFI partition")
-    guard espNeed <= request.espBytes else {
+    for file in plan.espFiles { try charge(file.path, memberBytes(file.member)) }
+    for vendor in plan.vendorFiles where vendor.sourcePath != nil {
+      try charge(vendor.path, UInt64(max(0, vendor.size)))
+    }
+    guard try sum(needed, "EFI partition") <= esp.available else {
       throw refuse(
-        "The EFI partition (\(request.espBytes) bytes) is too small for the ESP payload files (\(espNeed) bytes). Nothing was changed."
+        "The EFI partition is too small for the ESP payload files and FAT32 metadata. Nothing was changed."
       )
     }
   }
@@ -215,12 +275,7 @@ enum FreshPreflight {
     }
     if let vendor = stages.payload.vendorFirmwareDirectory { protectedPaths.append(vendor) }
     try refusePathsOnMacOS(protectedPaths, plan: plan, tools: tools)
-    do {
-      try FreshWholeDiskInstall.verifyImageSource(boot, role: .boot, tools: tools)
-      try FreshWholeDiskInstall.verifyImageSource(root, role: .root, tools: tools)
-    } catch let failure as FreshWholeDiskInstallFailure {
-      throw refuse(failure.message)
-    }
+    let esp = try espCapacity(plan: plan, tools: tools)
     do {
       try FreshHardware.require(
         hardware, chipID: stages.startup.chipID, boardID: stages.startup.boardID)
@@ -243,6 +298,12 @@ enum FreshPreflight {
       throw refuse(
         "The payload request is for system firmware \(stages.payload.firmware), but this Mac runs \(systemFirmware). Nothing was changed."
       )
+    }
+    do {
+      try FreshWholeDiskInstall.verifyImageSource(boot, role: .boot, tools: tools)
+      try FreshWholeDiskInstall.verifyImageSource(root, role: .root, tools: tools)
+    } catch let failure as FreshWholeDiskInstallFailure {
+      throw refuse(failure.message)
     }
     let startup: FreshStartupInstall.Preflight
     let payload: FreshPayloadInstall.Preflight
@@ -267,6 +328,6 @@ enum FreshPreflight {
     }
     try checkCapacity(
       request: request, startup: startup, payload: payload,
-      allowCustomBootArguments: stages.payload.allowCustomBootArguments)
+      allowCustomBootArguments: stages.payload.allowCustomBootArguments, esp: esp)
   }
 }
