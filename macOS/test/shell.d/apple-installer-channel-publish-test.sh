@@ -156,16 +156,12 @@ SHIM
 # The publisher is a macOS tool and digests with shasum. Provide it where only
 # coreutils is present, so this stays runnable on the Linux test hosts.
 if ! command -v shasum >/dev/null; then
+  require_command sha256sum
   cat >"$BIN_DIR/shasum" <<'SHIM'
 #!/bin/bash
-file=""
-while (( $# > 0 )); do
-  case $1 in
-    -a) shift 2 ;;
-    *) file=$1; shift ;;
-  esac
-done
-sha256sum "$file"
+[[ ${1:-} == -a && ${2:-} == 256 ]] || exit 64
+shift 2
+exec sha256sum -- "$@"
 SHIM
 fi
 
@@ -282,11 +278,30 @@ printf '{"schema_version":1,"channel":"stable","os_tag":"%s"}\n' "$mx_tag" >"$BU
 head -c 64 /dev/zero >"$BUCKET_DIR/releases/$mx_tag/payload.zip"
 printf '{"version":"2.0.10"}\n' >"$BUCKET_DIR/installer/stable/installer.json"
 head -c 64 /dev/zero >"$BUCKET_DIR/installer/2.0.10/$INSTALLER_FILE_STEM-2.0.10.pkg"
-root_digest() {
-  ( cd "$BUCKET_DIR" && find . -type f -not -path "./$INSTALLER_STREAM_PATH/*" -print0 | sort -z |
-    xargs -0 shasum -a 256 ) | shasum | cut -d" " -f1
+
+# Include names and contents. A failed pipeline must never compare two empty strings.
+object_digest() {
+  local -n result=$1
+  shift
+  local line
+  line=$(
+    set -o pipefail
+    find "$@" -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256 | shasum -a 256
+  ) || fail "hash every protected object"
+  result=${line%% *}
+  [[ $result =~ ^[0-9a-f]{64}$ ]] || fail "object snapshot has a SHA-256 digest"
 }
-MX_ROOT_DIGEST=$(root_digest)
+
+# Exercise stdin and multiple operands. Only the first file changes.
+declare before after MX_ROOT_DIGEST
+printf a >"$WORK/first object"
+printf b >"$WORK/last object"
+object_digest before "$WORK/first object" "$WORK/last object"
+printf c >"$WORK/first object"
+object_digest after "$WORK/first object" "$WORK/last object"
+[[ $before != "$after" ]] || fail "a changed first object changes the snapshot"
+
+object_digest MX_ROOT_DIGEST "$BUCKET_DIR" -not -path "$STREAM_DIR/*"
 
 # --- the envelope carries the catalog and its signature together ------------
 stage_payload "os-v4.0.2-mac.1.20260902" 128
@@ -809,7 +824,7 @@ rm -f "$BUCKET_LOCKED"
 rm -rf "$STREAM_DIR/releases/v4.0.2-mac.1.10.090226"
 pass "prune stops at a bucket lock with one message and no partial deletion"
 
-before=$(find "$STREAM_DIR/channels" "$STREAM_DIR/installer/stable" -type f | sort | shasum | cut -d" " -f1)
+object_digest before "$STREAM_DIR/channels" "$STREAM_DIR/installer/stable"
 AURORA_PUBLISH_ASSUME_YES=prune "$PUBLISHER" prune --confirm >"$WORK/prune.log" 2>&1 ||
   fail "prune --confirm succeeds" "$(cat "$WORK/prune.log")"
 [[ ! -d $STREAM_DIR/installer/1.9.0 ]] || fail "prune removes the unreferenced installer version"
@@ -817,7 +832,7 @@ AURORA_PUBLISH_ASSUME_YES=prune "$PUBLISHER" prune --confirm >"$WORK/prune.log" 
 [[ -d $STREAM_DIR/releases/os-v4.0.2-mac.1.20260907 ]] || fail "prune keeps the rc release set"
 [[ -d $STREAM_DIR/installer/2.0.0 ]] || fail "prune keeps the referenced installer version"
 [[ -d $STREAM_DIR/releases/4.0.1.m.1 ]] || fail "prune leaves other lanes alone"
-after=$(find "$STREAM_DIR/channels" "$STREAM_DIR/installer/stable" -type f | sort | shasum | cut -d" " -f1)
+object_digest after "$STREAM_DIR/channels" "$STREAM_DIR/installer/stable"
 [[ $before == "$after" ]] || fail "prune never touches channel or download objects"
 pass "prune deletes only unreferenced immutable sets and never a channel object"
 
@@ -854,7 +869,7 @@ pass "testing stays development and cannot be promoted or relabelled as Edge"
 stage_payload "os-v4.0.2-mac.1.20260914" 128
 publish_candidate "os-v4.0.2-mac.1.20260914" 950 "$BASE/releases/os-v4.0.2-mac.1.20260914/payload.zip" 128 undeclared
 before_calls=$(grep -c '^aws ' "$CALLS" || true)
-before=$(find "$STREAM_DIR/channels" -type f | sort | xargs shasum | shasum | cut -d" " -f1)
+object_digest before "$STREAM_DIR/channels"
 for target in stable rc testing; do
   if AURORA_PUBLISH_ASSUME_YES=os-v4.0.2-mac.1.20260914 "$PUBLISHER" os-promote \
     --tag os-v4.0.2-mac.1.20260914 --to "$target" >"$WORK/undeclared-$target.log" 2>&1; then
@@ -864,7 +879,7 @@ for target in stable rc testing; do
     fail "the $target refusal names the missing channel" "$(cat "$WORK/undeclared-$target.log")"
 done
 [[ $(grep -c '^aws ' "$CALLS" || true) == "$before_calls" ]] || fail "an undeclared catalog reaches no publication"
-after=$(find "$STREAM_DIR/channels" -type f | sort | xargs shasum | shasum | cut -d" " -f1)
+object_digest after "$STREAM_DIR/channels"
 [[ $before == "$after" ]] || fail "an undeclared catalog changes no channel"
 rm -rf "$STREAM_DIR/releases/os-v4.0.2-mac.1.20260914"
 pass "a catalog that declares no channel is refused on stable, rc and testing"
@@ -877,7 +892,7 @@ fallback_tag=os-v4.0.2-mac.1.20260915
 stage_payload "$fallback_tag" 128
 publish_candidate "$fallback_tag" 960 "$BASE/releases/$fallback_tag/payload.zip" 128 testing
 publish_candidate "$fallback_tag" 960 "$BASE/releases/$fallback_tag/payload.zip" 128 testing catalog.signed.json
-before=$(find "$STREAM_DIR/channels" -type f | sort | xargs shasum | shasum | cut -d" " -f1)
+object_digest before "$STREAM_DIR/channels"
 for failure in CURL_UNAVAILABLE CURL_TRUNCATED; do
   if env "$failure=releases/$fallback_tag/catalog.testing.signed.json" \
     AURORA_PUBLISH_ASSUME_YES=$fallback_tag "$PUBLISHER" os-promote \
@@ -889,7 +904,7 @@ for failure in CURL_UNAVAILABLE CURL_TRUNCATED; do
   grep -q "Reading releases/$fallback_tag/catalog.signed.json" "$WORK/fallback-$failure.log" &&
     fail "a $failure read never falls back to catalog.signed.json" "$(cat "$WORK/fallback-$failure.log")"
 done
-after=$(find "$STREAM_DIR/channels" -type f | sort | xargs shasum | shasum | cut -d" " -f1)
+object_digest after "$STREAM_DIR/channels"
 [[ $before == "$after" ]] || fail "a failed read of the channel's catalog changes no channel"
 rm "$STREAM_DIR/releases/$fallback_tag/catalog.testing.signed.json"
 AURORA_PUBLISH_ASSUME_YES=$fallback_tag "$PUBLISHER" os-promote \
@@ -1015,7 +1030,8 @@ AURORA_PUBLISH_ASSUME_YES=prune "$PUBLISHER" prune --confirm >"$WORK/legacy-prun
 pass "prune preserves payloads referenced by old clients' development alias"
 
 # --- the MX Mac feeds at the bucket root are never touched ---------------------
-[[ $(root_digest) == "$MX_ROOT_DIGEST" ]] || fail "the MX Mac feeds are unchanged" "$(cd "$BUCKET_DIR" && find . -type f -not -path "./$INSTALLER_STREAM_PATH/*")"
+object_digest after "$BUCKET_DIR" -not -path "$STREAM_DIR/*"
+[[ $after == "$MX_ROOT_DIGEST" ]] || fail "the MX Mac feeds are unchanged" "$(cd "$BUCKET_DIR" && find . -type f -not -path "./$INSTALLER_STREAM_PATH/*")"
 grep -E "^aws s3 (rm|cp) " "$CALLS" | grep -vE "s3://test-bucket/$INSTALLER_STREAM_PATH/" | grep -q . &&
   fail "no write or delete leaves the stream" "$(grep -E "^aws s3 (rm|cp) " "$CALLS" | grep -vE "s3://test-bucket/$INSTALLER_STREAM_PATH/")"
 pass "publishing, promoting and pruning never touch the MX Mac feeds at the bucket root"
