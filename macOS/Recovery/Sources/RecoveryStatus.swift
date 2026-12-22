@@ -11,6 +11,8 @@ struct RecoveryStatus {
 
   private(set) var account = Finding.unavailable
   private(set) var owner = Finding.unavailable
+  private(set) var dataAdmin = Finding.unavailable
+  private(set) var prebootAdmin = Finding.unavailable
   private(set) var token = RecoveryDiskToken.Comparison.unavailable
   private(set) var keys = Keys.unavailable
 
@@ -20,6 +22,16 @@ struct RecoveryStatus {
       return nil
     }
     return number.boolValue
+  }
+
+  private static func listedInPreboot(
+    _ account: RecoveryAccountRecord, admins: [String: Any]
+  ) -> Finding {
+    guard let value = admins[account.username] else { return .unconfirmed }
+    guard let entry = value as? [String: Any], let raw = entry["GeneratedUID"] as? String,
+      let id = UUID(uuidString: raw)
+    else { return .unavailable }
+    return id.uuidString == account.generatedUID ? .confirmed : .unconfirmed
   }
 
   /// Require the selected group in both bputil's heading and the policy itself.
@@ -57,9 +69,11 @@ struct RecoveryStatus {
     """
     Finalized System and Data account records  \(account.rawValue)
     System account listed as a local Data volume owner  \(owner.rawValue)
+    Finalized account listed in the Data admin group  \(dataAdmin.rawValue)
+    Finalized account listed as an administrator in Preboot  \(prebootAdmin.rawValue)
     Data and Preboot disk tokens  \(token.rawValue)
     FileVault recovery records on this installation’s Data volume  \(keys.rawValue)
-    Keep macOS. This does not test login, recovery key usability or independent Recovery.
+    Keep macOS. This does not test login, administrator privileges, recovery key usability or independent Recovery.
     """
   }
 
@@ -95,6 +109,11 @@ struct RecoveryStatus {
       return saved
     }
 
+    func plist(_ path: URL, limit: Int) -> [String: Any]? {
+      guard let bytes = try? read(path, limit), bytes.count <= limit else { return nil }
+      return try? PropertyListSerialization.propertyList(from: bytes, format: nil) as? [String: Any]
+    }
+
     let pointer = record(
       system.appendingPathComponent(RecoveryAccountInstaller.pointerRelativePath))
     result.checkUsers(users, pointer: pointer)
@@ -107,12 +126,33 @@ struct RecoveryStatus {
           && pointer.username == saved.username && pointer.generatedUID == saved.generatedUID
         ? .confirmed : .unconfirmed
     }
+    // Compare the same name and generated ID used in account setup. An APFS
+    // volume owner need not be an administrator.
+    let adminGroup = data.appendingPathComponent(
+      "private/var/db/dslocal/nodes/Default/groups/admin.plist")
+    if result.account == .confirmed, let pointer,
+      let group = plist(adminGroup, limit: 1 << 20),
+      let names = group["users"] as? [String], let members = group["groupmembers"] as? [String]
+    {
+      result.dataAdmin =
+        names.contains(pointer.username) && members.contains(pointer.generatedUID)
+        ? .confirmed : .unconfirmed
+    }
     if let preboot = mounted(target.prebootUUID) {
       let context = RecoveryAccountInstaller.Context(
         target: target, system: system, data: data, preboot: preboot)
+      let recoveryAdmins = context.metadata.appendingPathComponent("AdminUserRecoveryInfo.plist")
+      if result.account == .confirmed, let pointer,
+        let admins = plist(recoveryAdmins, limit: 4 << 20)
+      {
+        result.prebootAdmin = listedInPreboot(pointer, admins: admins)
+      }
       result.token = RecoveryDiskToken.compare(
         database: context.database, metadata: context.metadata, read: read)
-      if mounted(target.prebootUUID) != preboot { result.token = .unavailable }
+      if mounted(target.prebootUUID) != preboot {
+        result.prebootAdmin = .unavailable
+        result.token = .unavailable
+      }
     }
     // A missing mount at entry still permits the APFS user query. A changed
     // binding invalidates the observation, including its earlier user query.
