@@ -156,9 +156,19 @@ func syntheticStage1() -> Data {
     let parent = tempRoot.appendingPathComponent(
       "Aurora Installer.app/Contents/MacOS", isDirectory: true)
     try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-    let stale = parent.appendingPathComponent(".aurora-fresh-interrupted")
-    try Data("partial".utf8).write(to: stale)
-    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stale.path)
+    let original = Data("partial".utf8)
+    func temporary(_ mode: Int) throws -> URL {
+      let url = parent.appendingPathComponent(".aurora-fresh-" + UUID().uuidString.lowercased())
+      try original.write(to: url)
+      try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
+      return url
+    }
+    let unrelated = [
+      "notes", "b0d4e237-0a53-4205-ba32-4ede23fbf302.bak",
+      "28B710C6-A42E-4A65-B5C8-3717A868E269", "714b2b7e-b589-11ef-b97d-acde48001122",
+    ].map { parent.appendingPathComponent(".aurora-fresh-" + $0) }
+    for file in unrelated { try original.write(to: file) }
+    let stale = try temporary(0o600)
     _ = try writer.write(relative, data: Data("recovery".utf8), mode: 0o755)
     precondition(!FileManager.default.fileExists(atPath: stale.path), "stale temporary left")
     let output = tempRoot.appendingPathComponent(relative)
@@ -168,9 +178,42 @@ func syntheticStage1() -> Data {
       return info.st_mode & 0o777
     }
     precondition(permissions(output.path) == 0o755)
+    let finalized = try temporary(0o755)
     try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: output.path)
     _ = try writer.write(relative, data: Data("recovery".utf8), mode: 0o755)
     precondition(permissions(output.path) == 0o755, "existing file mode was not repaired")
+    precondition(!FileManager.default.fileExists(atPath: finalized.path))
+    let esp = try FreshPayloadInstall.Writer(
+      root: tempRoot, owner: geteuid() &+ 1, keepsOwnership: false)
+    let fatTemporary = try temporary(0o777)
+    _ = try esp.write(relative, data: Data("recovery".utf8))
+    precondition(!FileManager.default.fileExists(atPath: fatTemporary.path))
+    for target in [writer, esp] {
+      let pending = try temporary(0o644)
+      refuses("conflicting retry") { _ = try target.write(relative, data: original) }
+      precondition(
+        FileManager.default.contents(atPath: pending.path) == original,
+        "conflicting destination must stop before cleanup")
+      _ = try target.write(relative, data: Data("recovery".utf8), mode: 0o755)
+      precondition(!FileManager.default.fileExists(atPath: pending.path))
+      for file in unrelated {
+        precondition(FileManager.default.contents(atPath: file.path) == original)
+      }
+    }
+    let protected = try temporary(0o600)
+    let protectedPath = "Aurora Installer.app/Contents/MacOS/" + protected.lastPathComponent
+    refuses("destination mistaken for temporary") {
+      _ = try writer.write(protectedPath, data: Data("different".utf8))
+    }
+    let other = try FreshPayloadInstall.Writer(root: tempRoot, owner: geteuid() &+ 1)
+    let newFile = relative + ".new"
+    refuses("foreign owner") { _ = try other.write(newFile, data: original) }
+    try FileManager.default.setAttributes([.posixPermissions: 0o666], ofItemAtPath: protected.path)
+    refuses("unexpected mode") { _ = try writer.write(newFile, data: original) }
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: protected.path)
+    try FileManager.default.linkItem(at: protected, to: tempRoot.appendingPathComponent("alias"))
+    refuses("multiple links") { _ = try writer.write(newFile, data: original) }
+    precondition(FileManager.default.contents(atPath: protected.path) == original)
     print("fresh-payload: all checks passed")
   }
 }
