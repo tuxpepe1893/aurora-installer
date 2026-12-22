@@ -1,5 +1,11 @@
 import Foundation
 
+#if canImport(Darwin)
+  import Darwin
+#else
+  import Glibc
+#endif
+
 // Pure checks for the fresh payload contract and Stage 1 fill, runnable on
 // Linux and macOS without a Mac or a disk image.
 
@@ -141,6 +147,30 @@ func syntheticStage1() -> Data {
       _ = try FreshStage1.fill(
         raw.dropLast() + Data("BAD".utf8), uuid: uuid, path: "m1n1/boot.bin", windowMilliseconds: 0)
     }
+    let tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "aurora-fresh-writer-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempRoot) }
+    let writer = try FreshPayloadInstall.Writer(root: tempRoot, owner: geteuid())
+    let relative = "Aurora Installer.app/Contents/MacOS/OmarchyRecovery"
+    let parent = tempRoot.appendingPathComponent(
+      "Aurora Installer.app/Contents/MacOS", isDirectory: true)
+    try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+    let stale = parent.appendingPathComponent(".aurora-fresh-interrupted")
+    try Data("partial".utf8).write(to: stale)
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stale.path)
+    _ = try writer.write(relative, data: Data("recovery".utf8), mode: 0o755)
+    precondition(!FileManager.default.fileExists(atPath: stale.path), "stale temporary left")
+    let output = tempRoot.appendingPathComponent(relative)
+    func permissions(_ path: String) -> mode_t {
+      var info = stat()
+      precondition(lstat(path, &info) == 0)
+      return info.st_mode & 0o777
+    }
+    precondition(permissions(output.path) == 0o755)
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: output.path)
+    _ = try writer.write(relative, data: Data("recovery".utf8), mode: 0o755)
+    precondition(permissions(output.path) == 0o755, "existing file mode was not repaired")
     print("fresh-payload: all checks passed")
   }
 }

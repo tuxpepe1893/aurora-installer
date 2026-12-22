@@ -59,13 +59,17 @@ Tests/RestoreImageKeyTool.sh "$out/aurora-restore-key"
 compile_run fresh-whole-disk Sources/InstallBootMode.swift Sources/MacOSRemovalFeature.swift Sources/MacOSRemoval.swift Sources/FreshWholeDisk.swift Tests/FreshWholeDiskCheck.swift
 compile_run fresh-whole-disk-gate Sources/InstallBootMode.swift Sources/MacOSRemovalFeature.swift Sources/MacOSRemoval.swift Sources/FreshWholeDisk.swift Sources/EnrollmentGate.swift Sources/FreshWholeDiskInstall.swift Tests/FreshWholeDiskGateCheck.swift
 compile_run fresh-first-owner Sources/InstallBootMode.swift Sources/MacOSRemovalFeature.swift Sources/MacOSRemoval.swift Sources/FreshWholeDisk.swift Sources/FreshStartupContainer.swift Sources/FreshFirstOwner.swift Tests/FreshFirstOwnerCheck.swift
-xcrun swiftc -target "$(uname -m)-apple-macos13.0" -parse-as-library Sources/InstallBootMode.swift Sources/MacOSRemovalFeature.swift Sources/MacOSRemoval.swift \
+compile_run fresh-payload-check -target "$(uname -m)-apple-macos13.0" -parse-as-library -I Compression/include \
+  Sources/InstallBootMode.swift Sources/MacOSRemovalFeature.swift Sources/MacOSRemoval.swift \
   Sources/FreshWholeDisk.swift Sources/EnrollmentGate.swift Sources/FreshWholeDiskInstall.swift \
-  Sources/Account/RecoveryDigest.swift Sources/Account/AuraStage1.swift \
-  Sources/RestoreImageMember.swift Sources/RestoreImageDirectory.swift \
-  Sources/RestoreImageStream.swift Sources/FreshPayload.swift Tests/FreshPayloadCheck.swift \
-  -o "$out/fresh-payload-check"
-"$out/fresh-payload-check"
+  Sources/FreshStartupContainer.swift Sources/FreshStartupFiles.swift Sources/RestoreImageSource.swift \
+  Sources/FreshStartupInstall.swift Sources/FreshFirstOwner.swift \
+  Sources/Account/RecoveryDigest.swift Sources/Account/AuraStage1.swift Sources/RestoreImageKey.swift \
+  Sources/RestoreImageKeyAgreement.swift Sources/RestoreImageMember.swift \
+  Sources/RestoreImageDirectory.swift Sources/RestoreImageStream.swift Sources/RestoreImageArchive.swift \
+  Sources/RestoreImageResourceFork.swift Sources/RestoreImageStubPlan.swift \
+  Sources/RestoreImageStubFiles.swift Sources/FreshPayload.swift Sources/FreshPayloadInstall.swift \
+  Tests/FreshPayloadCheck.swift "$out/recovery-compression.o" -lcompression
 compile_run fresh-startup -target "$(uname -m)-apple-macos13.0" -parse-as-library -I Compression/include \
   Sources/InstallBootMode.swift Sources/MacOSRemovalFeature.swift Sources/MacOSRemoval.swift Sources/FreshWholeDisk.swift Sources/FreshStartupContainer.swift \
   Sources/FreshStartupFiles.swift Sources/Account/RecoveryDigest.swift Sources/RestoreImageKey.swift \
