@@ -1038,6 +1038,7 @@ class Cancel(unittest.TestCase):
     def setUp(self):
         self.esp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.esp)
+        self.enterContext(mock.patch.object(wd, "RUN_DIR", os.path.join(self.esp, "test-run")))
         self.d = os.path.join(self.esp, ar.REQUEST_DIR)
         os.makedirs(self.d)
         for n in ("request.json", "restore.sh"):
@@ -1083,6 +1084,7 @@ class WholeDiskReservations(unittest.TestCase):
     def setUp(self):
         self.esp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.esp)
+        self.enterContext(mock.patch.object(wd, "RUN_DIR", os.path.join(self.esp, "test-run")))
         self.chosen = {"esp": self.ESP, "group": fx.STUB_GROUP.upper()}
         self.own = {"uuid": self.CLAIM["installationStoreUUID"], "node": os.path.join(self.esp, "stub"),
                     "start": GIB, "size": GIB}
@@ -1219,6 +1221,50 @@ class WholeDiskReservations(unittest.TestCase):
         self.assertFalse(os.path.exists(request))
         self.assertNotIn("--regrow", self.out.getvalue())
 
+    def test_interrupted_restore_can_be_withdrawn_before_retirement(self):
+        done = self.retirement_fixture()
+        other = self.write(ar.REQUEST_DIR + "/unrelated.tmp", "keep")
+        with self.journal(json.dumps(done).encode()):
+            for names in (("request.json.tmp",), ("request.json", "restore.sh.tmp"),
+                          ("restore.sh", "request.json", "request.json.tmp", "restore.sh.tmp")):
+                with self.subTest(names=names):
+                    files = [self.write(os.path.join(ar.REQUEST_DIR, name), "unfinished") for name in names]
+                    self.assertEqual(ar.main(["retire-removal", "--dry-run"]), 2)
+                    self.assertEqual(self.cli("cancel", "--regrow"), 2)
+                    self.assertEqual(self.cli("cancel", "--dry-run"), 0)
+                    for name, path in zip(names, files):
+                        self.assertIn(name, self.out.getvalue())
+                        self.assertTrue(os.path.isfile(path))
+                    self.assertEqual(self.cli("cancel"), 0)
+                    self.assertFalse(any(os.path.exists(p) for p in files))
+                    self.assertTrue(os.path.isfile(other))
+                    self.assertEqual(ar.read_small_record(self.path), self.raw.encode())
+                    self.assertEqual(ar.main(["retire-removal", "--dry-run"]), 0, self.err.getvalue())
+
+    def test_cancel_cannot_take_a_request_while_it_is_being_published(self):
+        self.plan["shrink"] = None
+        path = self.write(ar.REQUEST_DIR + "/request.json.tmp", "pending")
+        with wd.reservation_locked(wd.RUN_DIR):
+            self.assertEqual(self.cli("cancel"), 2)
+            self.assertEqual(self.cli("apply", "27", "--yes"), 2)
+            self.assertEqual(self.cli("cancel", "--dry-run"), 0)
+        self.assertEqual(ar.read_small_record(path), b"pending")
+
+    def test_cancel_checks_all_request_files_before_removing_any(self):
+        self.write(wd.RECORD, "{}")
+        script = self.write(ar.REQUEST_DIR + "/restore.sh", "keep")
+        temp = os.path.join(self.esp, ar.REQUEST_DIR, "request.json.tmp")
+        os.symlink(script, temp)
+        for args in (("cancel", "--dry-run"), ("cancel",)):
+            self.assertEqual(self.cli(*args), 2)
+            self.assertTrue(os.path.islink(temp))
+            self.assertTrue(os.path.isfile(script))
+        os.unlink(temp)
+        with mock.patch.object(os, "unlink", side_effect=OSError("write failed")):
+            self.assertEqual(self.cli("cancel"), 2)
+            self.assertNotIn("Removed the request.", self.out.getvalue())
+        self.assertEqual(ar.read_small_record(script), b"keep")
+
     @contextlib.contextmanager
     def journal(self, raw):
         info = {"mode": 0o100600, "size": len(raw)}
@@ -1250,7 +1296,6 @@ class WholeDiskReservations(unittest.TestCase):
         self.enterContext(mock.patch.object(wd, "disk_locked", side_effect=contextlib.nullcontext))
         self.enterContext(mock.patch.object(wd, "esp_mount", return_value=self.esp))
         self.enterContext(mock.patch.object(ar, "check_retirement_mount"))
-        self.enterContext(mock.patch.object(wd, "RUN_DIR", os.path.join(self.esp, "test-run")))
         self.enterContext(mock.patch.object(wd, "run", side_effect=AssertionError("no tool calls")))
         self.saved = os.path.join(self.esp, os.path.dirname(wd.RECORD),
                                   f"retired-{record['removedPartitionUUID']}.json")
@@ -1297,6 +1342,29 @@ class WholeDiskReservations(unittest.TestCase):
         done["kept"][1]["offset"] -= GIB  # both kept lists agree but the extent is smaller
         with self.journal(json.dumps(done).encode()):
             self.assertEqual(ar.main(["retire-removal", "--dry-run"]), 2)
+        self.assertEqual(ar.read_small_record(self.path), self.raw.encode())
+
+    def test_retirement_with_other_retained_partition_types(self):
+        done = self.retirement_fixture()
+        boot = self.gpt["parts"][3]
+        saved = done["kept"][3]
+        swap = "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F"
+        extra = "AD23E231-5924-4D51-B48C-FC3F3C777316"
+        for guid, label in ((wd.XBOOTLDR, "XBOOTLDR"), (wd.XBOOTLDR, wd.XBOOTLDR.lower()),
+                            (swap, "Linux Swap"), (swap, swap), (extra, "Other data")):
+            boot["type"] = guid
+            saved["type"] = label
+            with self.subTest(guid=guid, label=label), self.journal(json.dumps(done).encode()):
+                self.assertEqual(ar.main(["retire-removal", "--dry-run"]), 0, self.err.getvalue())
+                self.assertEqual("manually" in self.out.getvalue(), guid == extra)
+                self.out.seek(0)
+                self.out.truncate()
+            for change in ({"offset": 0}, {"size": 1}, {"uuid": self.ESP}, {"type": "EFI"},
+                           {"type": wd.LINUX}, {"type": None}, {"type": " "}, {"extra": 1},
+                           {"type": "Linux Swap" if guid != swap else "XBOOTLDR"}):
+                with self.subTest(label=label, change=change), mock.patch.dict(saved, change), \
+                        self.journal(json.dumps(done).encode()):
+                    self.assertEqual(ar.main(["retire-removal", "--dry-run"]), 2)
         self.assertEqual(ar.read_small_record(self.path), self.raw.encode())
 
     def test_retirement_checks_newer_boot_fields_and_rejects_ambiguous_records(self):
