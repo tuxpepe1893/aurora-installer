@@ -884,20 +884,15 @@ extension WholeDiskLayout {
         WholeDiskPartition(identifier: id, uuid: partUUID, type: type, offset: offset, size: size))
     }
     guard Set(parts.map(\.uuid)).count == parts.count else { throw bad("partition UUIDs") }
-    var groupOf = [String: String]()
-    for c in groups["Containers"] as? [[String: Any]] ?? [] {
-      for g in c["VolumeGroups"] as? [[String: Any]] ?? [] {
-        guard let gid = uuid(g["APFSVolumeGroupUUID"]), let vols = g["Volumes"] as? [[String: Any]]
-        else { throw bad("volume groups") }
-        for v in vols {
-          guard let vid = uuid(v["DiskUUID"]), groupOf.updateValue(gid, forKey: vid) == nil else {
-            throw bad("volume groups")
-          }
-        }
-      }
-    }
+    guard let grouped = groups["Containers"] as? [[String: Any]] else { throw bad("volume groups") }
     guard let raw = apfs["Containers"] as? [[String: Any]] else { throw bad("APFS containers") }
     var containers = [WholeDiskContainer]()
+    var storeIDs = Set<String>()
+    var containerIDs = Set<String>()
+    var references = Set<String>()
+    var assigned = Set<String>()
+    var groupIDs = Set<String>()
+    var volumeIDs = Set<String>()
     for c in raw {
       guard let stores = c["PhysicalStores"] as? [[String: Any]] else {
         throw bad("APFS containers")
@@ -905,13 +900,69 @@ extension WholeDiskLayout {
       let onDisk = stores.compactMap { s in
         parts.first { $0.identifier == s["DeviceIdentifier"] as? String }
       }
-      if onDisk.isEmpty { continue }  // another disk, e.g. an external drive
-      guard onDisk.count == 1, stores.count == 1, let cid = uuid(c["APFSContainerUUID"]),
-        let reference = c["ContainerReference"] as? String,
-        let volumes = c["Volumes"] as? [[String: Any]]
+      if onDisk.isEmpty {
+        // Only ignore unrelated drives. A stale or missing BSD name must
+        // not hide a store that also identifies itself as our partition.
+        let designated = c["DesignatedPhysicalStore"] as? String
+        let ids = stores.compactMap { uuid($0["DiskUUID"]) }
+        guard !parts.contains(where: { $0.identifier == designated || ids.contains($0.uuid) })
+        else { throw bad("APFS container stores") }
+        continue
+      }
+      // The listings are separate diskutil calls. A reused BSD name alone
+      // cannot bind an APFS container to a reviewed physical partition.
+      guard onDisk.count == 1, let store = onDisk.first, stores.count == 1,
+        ["Apple_APFS", "Apple_APFS_ISC", "Apple_APFS_Recovery"].contains(store.type),
+        uuid(stores[0]["DiskUUID"]) == store.uuid, diskInteger(stores[0]["Size"]) == store.size,
+        c["DesignatedPhysicalStore"] as? String == store.identifier,
+        storeIDs.insert(store.uuid).inserted,
+        let cid = uuid(c["APFSContainerUUID"]), containerIDs.insert(cid).inserted,
+        let reference = c["ContainerReference"] as? String, !reference.isEmpty,
+        references.insert(reference).inserted, let volumes = c["Volumes"] as? [[String: Any]]
       else { throw bad("APFS container \(c["ContainerReference"] as? String ?? "?")") }
+      if let reported = infos[store.identifier]?["APFSContainerReference"] {
+        guard reported as? String == reference else { throw bad("APFS container \(reference)") }
+      }
+
+      // Require a single row matching both identifiers, even when the store
+      // has no groups. A missing or malformed list cannot prove absence.
+      let matches = grouped.filter {
+        uuid($0["APFSContainerUUID"]) == cid || $0["ContainerReference"] as? String == reference
+      }
+      guard matches.count == 1, let listing = matches.first,
+        uuid(listing["APFSContainerUUID"]) == cid,
+        listing["ContainerReference"] as? String == reference,
+        let volumeGroups = listing["VolumeGroups"] as? [[String: Any]]
+      else { throw bad("volume groups in \(reference)") }
+      var groupOf = [String: String]()
+      for group in volumeGroups {
+        guard let gid = uuid(group["APFSVolumeGroupUUID"]), groupIDs.insert(gid).inserted,
+          let members = group["Volumes"] as? [[String: Any]], !members.isEmpty
+        else { throw bad("volume groups in \(reference)") }
+        for member in members {
+          guard let vid = uuid(member["DiskUUID"]), assigned.insert(vid).inserted else {
+            throw bad("volume groups in \(reference)")
+          }
+          let found = volumes.filter { uuid($0["APFSVolumeUUID"]) == vid }
+          guard found.count == 1, let volume = found.first else {
+            throw bad("volume groups in \(reference)")
+          }
+          if let id = member["DeviceIdentifier"] {
+            guard let name = id as? String, volume["DeviceIdentifier"] as? String == name else {
+              throw bad("volume groups in \(reference)")
+            }
+          }
+          if let role = member["Role"] {
+            guard let name = role as? String, (volume["Roles"] as? [String])?.contains(name) == true
+            else { throw bad("volume groups in \(reference)") }
+          }
+          groupOf[vid] = gid
+        }
+      }
       let parsed = try volumes.map { v -> WholeDiskVolume in
-        guard let vid = uuid(v["APFSVolumeUUID"]), let roles = v["Roles"] as? [String] else {
+        guard let vid = uuid(v["APFSVolumeUUID"]), volumeIDs.insert(vid).inserted,
+          let roles = v["Roles"] as? [String]
+        else {
           throw bad("APFS volumes in \(reference)")
         }
         return WholeDiskVolume(
@@ -927,7 +978,7 @@ extension WholeDiskLayout {
       }
       containers.append(
         WholeDiskContainer(
-          uuid: cid, reference: reference, storeUUID: onDisk[0].uuid, volumes: parsed,
+          uuid: cid, reference: reference, storeUUID: store.uuid, volumes: parsed,
           isStartupContainer: isStartup))
     }
     return WholeDiskLayout(

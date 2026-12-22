@@ -75,9 +75,23 @@ import Foundation
         vol("58AEF347-E91A-497D-A223-AB0966493904", "Update", "Update"),
       ])
   }
+
+  static var defaultGroups: [[String: Any]] {
+    [
+      [
+        "APFSVolumeGroupUUID": macGroup,
+        "Volumes": [["DiskUUID": macSystem], ["DiskUUID": macGroup]],
+      ],
+      [
+        "APFSVolumeGroupUUID": stubGroup,
+        "Volumes": [["DiskUUID": stubSystem], ["DiskUUID": stubGroup]],
+      ],
+    ]
+  }
   static func layout(
     partitions: [(String, [String: Any])] = basePartitions,
     containers: [[String: Any]]? = nil, groups: [[String: Any]]? = nil,
+    mutate: ((inout [[String: Any]], inout [[String: Any]]) -> Void)? = nil,
     checkStartupVolume: (String, String) throws -> Bool = { _, _ in false }
   ) throws -> WholeDiskLayout {
     let list: [String: Any] = [
@@ -88,8 +102,8 @@ import Foundation
         ]
       ]
     ]
-    let apfs: [String: Any] = [
-      "Containers": containers ?? [
+    var raw =
+      containers ?? [
         container(
           1, "11111111-1111-4111-8111-111111111111", "disk0s1",
           [
@@ -104,26 +118,32 @@ import Foundation
         // An external drive's container is ignored.
         container(9, "55555555-5555-4555-8555-555555555555", "disk8s2", macVolumes),
       ]
-    ]
-    let vg: [String: Any] = [
-      "Containers": [
-        [
-          "VolumeGroups": groups ?? [
-            [
-              "APFSVolumeGroupUUID": macGroup,
-              "Volumes": [["DiskUUID": macSystem], ["DiskUUID": macGroup]],
-            ],
-            [
-              "APFSVolumeGroupUUID": stubGroup,
-              "Volumes": [["DiskUUID": stubSystem], ["DiskUUID": stubGroup]],
-            ],
-          ]
-        ]
+    let infos = Dictionary(uniqueKeysWithValues: partitions)
+    var listings = [[String: Any]]()
+    for index in raw.indices {
+      let stores = raw[index]["PhysicalStores"] as! [[String: Any]]
+      let name = stores[0]["DeviceIdentifier"] as! String
+      guard let part = infos[name] else { continue }
+      raw[index]["DesignatedPhysicalStore"] = name
+      raw[index]["PhysicalStores"] = [
+        ["DeviceIdentifier": name, "DiskUUID": part["DiskUUID"]!, "Size": part["Size"]!]
       ]
-    ]
+      let vols = raw[index]["Volumes"] as! [[String: Any]]
+      let ids = Set(vols.compactMap { $0["APFSVolumeUUID"] as? String })
+      let local = (groups ?? defaultGroups).filter { group in
+        let members = group["Volumes"] as! [[String: Any]]
+        return members.contains { ids.contains($0["DiskUUID"] as! String) }
+      }
+      listings.append([
+        "APFSContainerUUID": raw[index]["APFSContainerUUID"]!,
+        "ContainerReference": raw[index]["ContainerReference"]!,
+        "VolumeGroups": local,
+      ])
+    }
+    mutate?(&raw, &listings)
     return try WholeDiskLayout.parse(
-      disk: "disk0", diskSize: 251_000_193_024, list: list,
-      infos: Dictionary(uniqueKeysWithValues: partitions), apfs: apfs, groups: vg,
+      disk: "disk0", diskSize: 251_000_193_024, list: list, infos: infos,
+      apfs: ["Containers": raw], groups: ["Containers": listings],
       checkStartupVolume: checkStartupVolume)
   }
   static func refused(_ text: String, _ body: () throws -> Void) {
@@ -280,20 +300,83 @@ import Foundation
     }
   }
 
+  static func checkListingBindings() throws {
+    // Real diskutil reports UUID and size alongside each physical store.
+    // Matching BSD names alone must never be enough.
+    for (field, value) in [
+      ("DiskUUID", macStore as Any), ("DiskUUID", NSNull() as Any), ("Size", 1 as Any),
+      ("Size", true as Any), ("Size", 2.0 as Any), ("DeviceIdentifier", "disk9s3" as Any),
+    ] {
+      refused("APFS container") {
+        _ = try layout(mutate: { apfs, _ in
+          var stores = apfs[2]["PhysicalStores"] as! [[String: Any]]
+          stores[0][field] = value
+          apfs[2]["PhysicalStores"] = stores
+        })
+      }
+    }
+    refused("APFS container") {
+      _ = try layout(mutate: { apfs, _ in apfs[2]["DesignatedPhysicalStore"] = "disk0s2" })
+    }
+    refused("APFS volumes") {
+      _ = try layout(mutate: { apfs, _ in
+        var volumes = apfs[3]["Volumes"] as! [[String: Any]]
+        volumes[0]["APFSVolumeUUID"] = stubSystem
+        apfs[3]["Volumes"] = volumes
+      })
+    }
+    refused("APFS container") {
+      var stale = basePartitions
+      stale[2].1["APFSContainerReference"] = "disk99"
+      _ = try layout(partitions: stale)
+    }
+    // No groups is an explicit empty array. Missing rows, stale references
+    // and cross-container members cannot stand in for a matching inventory.
+    for change: (inout [[String: Any]]) -> Void in [
+      { $0.removeLast() },
+      { $0[3].removeValue(forKey: "VolumeGroups") },
+      { $0[3]["VolumeGroups"] = "malformed" },
+      { $0[3]["APFSContainerUUID"] = stubStore },
+      { $0[3]["ContainerReference"] = "disk99" },
+      { $0.append($0[3]) },
+      { $0[2]["VolumeGroups"] = $0[1]["VolumeGroups"] },
+      { $0[2]["VolumeGroups"] = [defaultGroups[1], defaultGroups[1]] },
+    ] {
+      refused("volume groups") { _ = try layout(mutate: { _, listings in change(&listings) }) }
+    }
+    for extra in [["DiskUUID": macSystem], ["DeviceIdentifier": "disk99s1"], ["Role": "Recovery"]] {
+      refused("volume groups") {
+        _ = try layout(mutate: { _, listings in
+          var group = defaultGroups[1]
+          var members = group["Volumes"] as! [[String: String]]
+          members[0].merge(extra) { _, replacement in replacement }
+          group["Volumes"] = members
+          listings[2]["VolumeGroups"] = [group]
+        })
+      }
+    }
+    let reordered = try layout(mutate: { _, listings in listings.reverse() })
+    let canonical = try layout()
+    precondition(reordered == canonical)
+  }
+
   static func main() throws {
+    try checkListingBindings()
     // The normal case: exactly macOS goes; six partitions stay.
     var probes = [String]()
-    let before = try layout { id, reference in
+    let before = try layout(checkStartupVolume: { id, reference in
       precondition(id == macSystem)
       probes.append(reference)
       return false
-    }
+    })
     precondition(probes == ["disk3"])  // No external disk, no unrelated volume.
     refused("couldn’t check System") {
-      _ = try layout { _, _ in throw MacOSRemovalRefusal(message: "couldn’t check System") }
+      _ = try layout(checkStartupVolume: { _, _ in
+        throw MacOSRemovalRefusal(message: "couldn’t check System")
+      })
     }
     refused("no macOS") {
-      let startup = try layout { _, _ in true }
+      let startup = try layout(checkStartupVolume: { _, _ in true })
       _ = try MacOSRemoval.plan(startup, installation: installation)
     }
     let plan = try MacOSRemoval.plan(before, installation: installation)
@@ -391,6 +474,12 @@ import Foundation
     }
     // Two macOS installations: ambiguous.
     let second = "77777777-7777-4777-8777-777777777777"
+    let secondSystem = "DDDDDDDD-DDDD-4DDD-8DDD-DDDDDDDDDDDD"
+    let secondData = "EEEEEEEE-EEEE-4EEE-8EEE-EEEEEEEEEEEE"
+    let otherMac = [
+      vol(secondSystem, "Second macOS", "System"), vol(secondData, "Second Data", "Data"),
+      vol("D1099523-D30A-421C-B7BC-CDCF98BF434B", "Update", "Update"),
+    ]
     let twoMac =
       basePartitions.prefix(6) + [
         part(8, second, "Apple_APFS", 59_968_554, 76),
@@ -403,7 +492,13 @@ import Foundation
           containers: [
             container(3, "22222222-2222-4222-8222-222222222222", "disk0s2", macVolumes),
             container(4, "33333333-3333-4333-8333-333333333333", "disk0s3", stubVolumes),
-            container(5, "88888888-8888-4888-8888-888888888888", "disk0s8", macVolumes),
+            container(5, "88888888-8888-4888-8888-888888888888", "disk0s8", otherMac),
+          ],
+          groups: defaultGroups + [
+            [
+              "APFSVolumeGroupUUID": secondData,
+              "Volumes": [["DiskUUID": secondSystem], ["DiskUUID": secondData]],
+            ]
           ]), installation: installation)
     }
     // A startup slot (System volume, no Update volume) is kept and named.
@@ -463,8 +558,6 @@ import Foundation
           container(4, "33333333-3333-4333-8333-333333333333", "disk0s3", stubVolumes),
         ]), installation: installation)
     }
-    let secondSystem = "DDDDDDDD-DDDD-4DDD-8DDD-DDDDDDDDDDDD"
-    let secondData = "EEEEEEEE-EEEE-4EEE-8EEE-EEEEEEEEEEEE"
     let dualMac =
       macVolumes + [
         vol(secondSystem, "Macintosh HD 2", "System"), vol(secondData, "Data 2", "Data"),
