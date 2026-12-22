@@ -100,7 +100,9 @@ Use only an existing launcher on the intended startup volume with a Recovery bui
 '/Volumes/<Aurora startup volume>/aura' recovery-status
 ```
 
-The command reports whether the finalized System and Data account records agree, whether that System account is listed as a local APFS owner, whether the Data and Preboot disk tokens match, and which FileVault recovery record types appear on the installation’s Data volume. Each observation is independent. The command never requests credentials, prints identifiers or token values, enrolls a key, mounts or unlocks a volume, or changes the disk or boot policy.
+The command reports whether the finalized System and Data account records agree, whether that System account is listed as a local APFS owner, whether the Data and Preboot disk tokens match, and which FileVault recovery record types appear on the installation’s Data volume. The command never requests credentials, prints identifiers or token values, enrolls a key, mounts or unlocks a volume, or changes the disk or boot policy.
+
+When the finalized account records agree, two additional lines check the administrator records. The Data admin group must list both the account name and its generated ID. The Preboot administrator entry for that name must identify the same account. A readable list that does not match is reported as `unconfirmed`. The command only checks these records on already mounted volumes. Even a confirmed match does not test whether Apple accepts this account for an administrator action.
 
 An unavailable observation means the relevant input could not be checked. For example, an unmounted Preboot volume prevents a token comparison. Leave the volumes and settings alone. Record separately whether Apple requested an account password or opened Utilities automatically. Even a complete set of observations cannot prove that a key works or that Recovery would remain usable after removal.
 
