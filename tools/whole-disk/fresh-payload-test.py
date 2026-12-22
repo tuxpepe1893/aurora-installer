@@ -296,7 +296,11 @@ def main():
         fail(f"startup fill: {p.returncode}: {p.stdout}\n{p.stderr}")
     tools = os.path.join(d, "tools")
     codesign = os.path.join(tools, "codesign")
-    open(codesign, "w").write("#!/bin/sh\nexit 0\n")
+    open(codesign, "w").write(
+        "#!/bin/sh\n"
+        "for arg in \"$@\"; do app=\"$arg\"; done\n"
+        "if find \"$app\" -name '.aurora-fresh-*' -print -quit | grep -q .; then exit 1; fi\n"
+        "exit 0\n")
     os.chmod(codesign, 0o700)
     payload_pin = pin(payload_path)
     meta_pin = pin(meta_path)
@@ -408,6 +412,22 @@ def main():
     p = run_payload(payload_tool, d, request, vendorfw_dir=vendorfw_dir)
     if p.returncode or state["log"] != before:
         fail(f"second payload run: {p.returncode} {p.stdout}\n{p.stderr}")
+    executable = os.path.join(app, "Contents/MacOS/OmarchyRecovery")
+    stale = os.path.join(app, "Contents/MacOS/.aurora-fresh-interrupted")
+    # Killed before rename: a stray temporary in the Recovery app must not
+    # break the strict signature check on retry.
+    os.unlink(executable)
+    open(stale, "wb").write(b"partial")
+    os.chmod(stale, 0o600)
+    p = run_payload(payload_tool, d, request, vendorfw_dir=vendorfw_dir)
+    if p.returncode or os.path.exists(stale) \
+            or os.stat(executable).st_mode & 0o777 != 0o755:
+        fail(f"retry after interrupted write: {p.returncode} {p.stdout}\n{p.stderr}")
+    # Killed after rename before the mode was set: a retry repairs the mode.
+    os.chmod(executable, 0o600)
+    p = run_payload(payload_tool, d, request, vendorfw_dir=vendorfw_dir)
+    if p.returncode or os.stat(executable).st_mode & 0o777 != 0o755:
+        fail(f"retry after mode loss: {p.returncode} {p.stdout}\n{p.stderr}")
     bad = dict(request, payload=dict(payload_pin, sha256="0" * 64))
     p = run_payload(payload_tool, d, bad, vendorfw_dir=vendorfw_dir)
     if p.returncode != 2 or "pinned SHA-256" not in p.stderr:

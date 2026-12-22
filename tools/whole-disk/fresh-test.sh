@@ -12,13 +12,13 @@ root=$here/../..
 rec=$root/macOS/Recovery
 out=$(mkdir -p "$1" && cd "$1" && pwd)
 gpt=${2:-j473}
-runner=aurora-fresh-test-runner:ubuntu-26.04-v1
+runner=aurora-fresh-test-runner:ubuntu-26.04-v2
 if ! docker image inspect "$runner" >/dev/null 2>&1; then
   build=$(mktemp -d)
   trap 'rm -rf "$build"' EXIT
   cat > "$build/Dockerfile" <<'DOCKERFILE'
 FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 fdisk dosfstools libcurl4 && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 fdisk dosfstools libcurl4 make && rm -rf /var/lib/apt/lists/*
 DOCKERFILE
   docker build -t "$runner" "$build"
 fi

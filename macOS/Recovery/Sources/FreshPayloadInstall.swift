@@ -167,6 +167,24 @@ enum FreshPayloadInstall {
       }
     }
 
+    private func removeStaleTemporaries(in directory: URL) throws {
+      let names: [String]
+      do {
+        names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+      } catch {
+        throw refuse("The destination directory \(directory.path) can’t be inspected.")
+      }
+      for name in names where name.hasPrefix(".aurora-fresh-") {
+        let stale = directory.appendingPathComponent(name)
+        var info = stat()
+        guard lstat(stale.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+          unlink(stale.path) == 0
+        else {
+          throw refuse("An interrupted write in \(directory.path) can’t be removed.")
+        }
+      }
+    }
+
     func write(_ path: String, data: Data, mode: mode_t = 0o644) throws
       -> RestoreImageStubFiles.Identity
     {
@@ -174,6 +192,7 @@ enum FreshPayloadInstall {
       let leaf = parts.removeLast()
       if !parts.isEmpty { try makeDirectory(parts.joined(separator: "/")) }
       let parent = root.appendingPathComponent(parts.joined(separator: "/"), isDirectory: true)
+      try removeStaleTemporaries(in: parent)
       let destination = parent.appendingPathComponent(leaf)
       var info = stat()
       if lstat(destination.path, &info) == 0 {
@@ -185,6 +204,11 @@ enum FreshPayloadInstall {
         else {
           throw refuse("The destination \(path) already holds other data.")
         }
+        if keepsOwnership, info.st_mode & 0o777 != mode {
+          guard chmod(destination.path, mode) == 0 else {
+            throw refuse("The destination \(path) couldn’t be finalized.")
+          }
+        }
         return RestoreImageStubFiles.Identity(
           bytes: data.count, sha256: RecoveryDigest.sha256(data))
       } else if errno != ENOENT {
@@ -194,7 +218,11 @@ enum FreshPayloadInstall {
         ".aurora-fresh-\(UUID().uuidString.lowercased())")
       let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
       guard fd >= 0 else { throw refuse("The destination \(path) can’t be written.") }
-      defer { close(fd) }
+      var published = false
+      defer {
+        close(fd)
+        if !published { unlink(temporary.path) }
+      }
       var done = 0
       try data.withUnsafeBytes { raw in
         while done < raw.count {
@@ -204,15 +232,17 @@ enum FreshPayloadInstall {
           done += count
         }
       }
+      guard fchmod(fd, mode) == 0 || !keepsOwnership else {
+        throw refuse("The destination \(path) couldn’t be finalized.")
+      }
       guard fsync(fd) == 0 else {
-        unlink(temporary.path)
         throw refuse("The destination \(path) couldn’t be flushed.")
       }
       guard rename(temporary.path, destination.path) == 0 else {
-        unlink(temporary.path)
         throw refuse("The destination \(path) couldn’t be published.")
       }
-      guard chmod(destination.path, mode) == 0 || !keepsOwnership, fsyncDirectory(parent) else {
+      published = true
+      guard fsyncDirectory(parent) else {
         throw refuse("The destination \(path) couldn’t be finalized.")
       }
       let identity = try verify(path)
