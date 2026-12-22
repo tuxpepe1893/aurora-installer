@@ -2,8 +2,8 @@
 """A stand-in for diskutil, newfs_msdos, nvram and bputil on one disk image,
 for fresh-install-test.py. Only what aurora-fresh-install calls:
 
-  diskutil list -plist disk0 | info -plist (ID | VOLUME-UUID) | apfs list -plist
-           apfs listVolumeGroups -plist | apfs deleteContainer REF | mount VOLUME-UUID
+  diskutil list -plist disk0 | info -plist (ID | VOLUME-UUID | MOUNTPOINT) | apfs list -plist
+           apfs listVolumeGroups -plist | apfs deleteContainer REF | mount [readOnly] VOLUME-UUID
            addPartition PREDECESSOR (apfs LABEL | %EFI% %noformat% | %Linux% %noformat%) BYTES
            apfs changeVolumeRole DEVICE D | rename DEVICE NAME
            apfs addVolume REF apfs NAME -role S|B|R [-groupWith DEVICE]
@@ -230,19 +230,25 @@ def main():
                 return ident, x
         return None
 
-    all_volumes = {v["APFSVolumeUUID"]: v for ident, x in by_id.items() if kinds.get(x["uuid"])
-                   for v in volumes(ident, x)}
+    all_volumes = {v["APFSVolumeUUID"]: dict(v, APFSContainerReference=container_ref(ident))
+                   for ident, x in by_id.items() if kinds.get(x["uuid"]) for v in volumes(ident, x)}
     if args[:2] == ["list", "-plist"] and args[2:] == ["disk0"]:
         out({"AllDisksAndPartitions": [{
             "DeviceIdentifier": "disk0", "Content": "GUID_partition_scheme",
             "Partitions": [{"DeviceIdentifier": k} for k in sorted(by_id, key=lambda k: by_id[k]["first"])]}]})
     elif args[:2] == ["info", "-plist"]:
         ident = args[2]
+        if os.path.isabs(ident):
+            matches = [vid for vid in mounted if vid in all_volumes and files(vid) == ident]
+            if len(matches) != 1 or not os.path.isdir(ident):
+                die(f"Could not identify a mounted volume at {ident}")
+            ident = matches[0]
         if ident == "disk0":
             out({"DeviceIdentifier": "disk0", "Size": table(image)[1], "Internal": True})
         elif ident in all_volumes:
             v = all_volumes[ident]
             info = {"VolumeUUID": ident, "DiskUUID": ident, "VolumeName": v["Name"],
+                    "APFSContainerReference": v["APFSContainerReference"],
                     "MountPoint": files(ident) if ident in mounted else "",
                     "DeviceIdentifier": v.get("DeviceIdentifier") or ""}
             for _, x in by_id.items():

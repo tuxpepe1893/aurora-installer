@@ -319,7 +319,26 @@ enum FreshWholeDiskInstall {
     return try WholeDiskLayout.parse(
       disk: disk, diskSize: size, list: list, infos: infos,
       apfs: plist(run(tools.diskutil, ["apfs", "list", "-plist"])),
-      groups: plist(run(tools.diskutil, ["apfs", "listVolumeGroups", "-plist"])))
+      groups: plist(run(tools.diskutil, ["apfs", "listVolumeGroups", "-plist"])),
+      checkStartupVolume: { id, container in
+        do {
+          return try WholeDiskLayout.isAuroraStartupVolume(
+            id, container: container,
+            disk: { try plist(run(tools.diskutil, ["info", "-plist", $0], timeout: 30)) },
+            mountReadOnly: { _ = try run(tools.diskutil, ["mount", "readOnly", $0], timeout: 30) },
+            entryExists: { url in
+              var info = stat()
+              if lstat(url.path, &info) == 0 { return true }
+              if errno == ENOENT { return false }
+              throw failure("Couldn’t inspect \(url.lastPathComponent).")
+            })
+        } catch {
+          throw FreshWholeDiskRefusal(
+            message:
+              "The System volume couldn’t be checked for Aurora startup files. Nothing was changed."
+          )
+        }
+      })
   }
 
   // MARK: Journal
@@ -782,9 +801,7 @@ enum FreshWholeDiskInstall {
   /// (`MacOSRemovalActions.findMyEnabled`): refuse when the firmware
   /// variables can't be read, while NVRAM holds a Find My token, or when
   /// `system_profiler` reports Activation Lock as anything but disabled. A
-  /// recoveryOS without `system_profiler`, or whose hardware profile has no
-  /// Activation Lock entry, is decided by NVRAM alone; a `system_profiler`
-  /// that is there but fails, hangs or prints something unreadable refuses.
+  /// recoveryOS without an explicit disabled status also refuses.
   static func refuseWithFindMy(tools: FreshWholeDiskTools) throws {
     guard let data = try? run(tools.nvram, ["-x", "-p"]),
       let values = try? PropertyListSerialization.propertyList(from: data, format: nil)
@@ -812,7 +829,7 @@ enum FreshWholeDiskInstall {
     if MacOSRemoval.activationLockBlocked(nvram: values, hardwareProfile: hardwareProfile) {
       throw FreshWholeDiskRefusal(
         message:
-          "Find My is on for this Mac. Turn it off in macOS (System Settings → your name → iCloud → Find My Mac) or remove this Mac at icloud.com/find first: once macOS is gone, restoring this Mac would need that Apple Account. Nothing was changed."
+          "Find My is on or Activation Lock couldn’t be confirmed off. Check Find My in macOS (System Settings → your name → iCloud → Find My Mac) before trying again. Nothing was changed."
       )
     }
   }

@@ -126,6 +126,16 @@ import Foundation
       ]
     }
     let groups = try plist("groups.plist", ["Containers": listings])
+    let system = macOS.volumes[0].uuid
+    let root = work.appendingPathComponent("Test System", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    func volumeInfo(_ name: String, _ mount: String, _ container: String) throws -> String {
+      try plist(
+        name, ["VolumeUUID": system, "APFSContainerReference": container, "MountPoint": mount])
+    }
+    let unmounted = try volumeInfo("unmounted.plist", "", macOS.reference)
+    let mounted = try volumeInfo("mounted.plist", root.path, macOS.reference)
+    let changed = try volumeInfo("changed.plist", root.path, sfrContainer.reference)
     let calls = work.appendingPathComponent("calls.log").path
     let script = work.appendingPathComponent("diskutil")
     let scriptText = """
@@ -137,6 +147,12 @@ import Foundation
         'info -plist disk0s1') cat '\(info1)' ;;
         'info -plist disk0s2') cat '\(info2)' ;;
         'info -plist disk0s3') cat '\(info3)' ;;
+        'info -plist \(system)')
+          if [ -f '\(work.path)/mounted' ]; then cat '\(mounted)'; else cat '\(unmounted)'; fi ;;
+        'mount readOnly \(system)') : > '\(work.path)/mounted' ;;
+        'info -plist \(root.path)')
+          if [ -f '\(work.path)/changed' ]; then cat '\(changed)'; else cat '\(mounted)'; fi
+          if [ -f '\(work.path)/drift' ]; then : > '\(work.path)/changed'; fi ;;
         'apfs list -plist') cat '\(apfs)' ;;
         'apfs listVolumeGroups -plist') cat '\(groups)' ;;
         *) echo "unexpected diskutil $*" >&2; exit 1 ;;
@@ -149,6 +165,9 @@ import Foundation
     tools.diskutil = script.path
     let observed = try FreshWholeDiskInstall.read(layout.disk, tools: tools)
     precondition(observed == layout, "stand-in diskutil must reproduce the planned layout")
+    let probes = (try String(contentsOfFile: calls, encoding: .utf8)).split(separator: "\n")
+    precondition(probes.filter { $0 == "mount readOnly \(system)" }.count == 1)
+    precondition(probes.filter { $0 == "info -plist \(root.path)" }.count == 2)
     let journal = work.appendingPathComponent("journal.json")
     do {
       _ = try FreshWholeDiskInstall.install(
@@ -162,6 +181,38 @@ import Foundation
     } catch let refusal as FreshWholeDiskRefusal {
       precondition(refusal.message == MacOSRemoval.disabledMessage)
     }
+    // Neither kind of Aurora marker may be mistaken for a clean macOS installation.
+    for name in ["Finish Installation.app", "Aurora/Recovery/State/installation.json"] {
+      let marker = root.appendingPathComponent(name)
+      try FileManager.default.createDirectory(
+        at: marker.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try Data().write(to: marker)
+      let marked = try FreshWholeDiskInstall.read(layout.disk, tools: tools)
+      precondition(marked.containers.contains { $0.uuid == macOS.uuid && $0.isStartupContainer })
+      do {
+        _ = try FreshWholeDisk.plan(marked, request: request)
+        fatalError("an Aurora startup container must not be offered for removal")
+      } catch is FreshWholeDiskRefusal {}
+      try FileManager.default.removeItem(at: marker)
+    }
+
+    func expectProbeRefusal() throws {
+      do {
+        _ = try FreshWholeDiskInstall.read(layout.disk, tools: tools)
+        fatalError("a failed marker check must stop the fresh installer")
+      } catch is FreshWholeDiskRefusal {}
+    }
+    // A path component that is a file returns ENOTDIR, not ENOENT.
+    let aurora = root.appendingPathComponent("Aurora")
+    try FileManager.default.removeItem(at: aurora)
+    try Data().write(to: aurora)
+    try expectProbeRefusal()
+    try FileManager.default.removeItem(at: aurora)
+    // The same mount path reports a different container after the marker reads.
+    try Data().write(to: work.appendingPathComponent("drift"))
+    try expectProbeRefusal()
+    precondition(
+      FileManager.default.fileExists(atPath: work.appendingPathComponent("changed").path))
     precondition(!FileManager.default.fileExists(atPath: journal.path))
     let ran = (try String(contentsOfFile: calls, encoding: .utf8)).split(separator: "\n")
     precondition(!ran.contains { $0.contains("deleteContainer") })

@@ -73,28 +73,10 @@ extension RecoveryActions {
   /// A mount disappearing halfway through a probe would also give ENOENT.
   private static func isAuroraStartupVolume(_ id: String, container: String) throws -> Bool {
     if id == systemUUID { return true }
-    func verify(_ info: [String: Any]) throws {
-      try check(
-        (info["VolumeUUID"] as? String)?.uppercased() == id
-          && info["APFSContainerReference"] as? String == container,
-        "The System volume being checked doesn’t match its APFS container.")
-    }
-    var info = try disk(id)
-    try verify(info)
-    if (info["MountPoint"] as? String)?.isEmpty != false {
-      try run("/usr/sbin/diskutil", ["mount", "readOnly", id], timeout: 30)
-      info = try disk(id)
-      try verify(info)
-    }
-    guard let mount = info["MountPoint"] as? String, mount.hasPrefix("/") else {
-      throw RecoveryFailure(message: "The System volume couldn’t be mounted for review.")
-    }
-    try verify(disk(mount))
-    let root = URL(fileURLWithPath: mount, isDirectory: true)
-    let markers = ["Aurora/Recovery/State/installation.json", "Finish Installation.app"]
-    let marked = try markers.contains { try entryExists(root.appendingPathComponent($0)) }
-    try verify(disk(mount))
-    return marked
+    return try WholeDiskLayout.isAuroraStartupVolume(
+      id, container: container, disk: disk,
+      mountReadOnly: { _ = try run("/usr/sbin/diskutil", ["mount", "readOnly", $0], timeout: 30) },
+      entryExists: entryExists)
   }
 
   /// Find My / Activation Lock keeps Activation Lock on this Mac after macOS

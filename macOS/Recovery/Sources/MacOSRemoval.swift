@@ -758,6 +758,38 @@ enum MacOSRemoval {
 }
 
 extension WholeDiskLayout {
+  /// Bind both marker checks to the expected System volume and container.
+  /// A disappearing mount could otherwise turn an unreadable marker into ENOENT.
+  static func isAuroraStartupVolume(
+    _ id: String, container: String, disk: (String) throws -> [String: Any],
+    mountReadOnly: (String) throws -> Void, entryExists: (URL) throws -> Bool
+  ) throws -> Bool {
+    func verify(_ info: [String: Any]) throws {
+      guard (info["VolumeUUID"] as? String)?.uppercased() == id,
+        info["APFSContainerReference"] as? String == container
+      else {
+        throw MacOSRemovalRefusal(
+          message: "The System volume being checked doesn’t match its APFS container.")
+      }
+    }
+    var info = try disk(id)
+    try verify(info)
+    if (info["MountPoint"] as? String)?.isEmpty != false {
+      try mountReadOnly(id)
+      info = try disk(id)
+      try verify(info)
+    }
+    guard let mount = info["MountPoint"] as? String, mount.hasPrefix("/") else {
+      throw MacOSRemovalRefusal(message: "The System volume couldn’t be mounted for review.")
+    }
+    try verify(disk(mount))
+    let root = URL(fileURLWithPath: mount, isDirectory: true)
+    let markers = ["Aurora/Recovery/State/installation.json", "Finish Installation.app"]
+    let marked = try markers.contains { try entryExists(root.appendingPathComponent($0)) }
+    try verify(disk(mount))
+    return marked
+  }
+
   /// Builds the layout from diskutil's own listings: `list -plist internal
   /// physical`, `info -plist` of every partition of `disk`, `apfs list -plist`
   /// and `apfs listVolumeGroups -plist`. Any missing or contradictory field

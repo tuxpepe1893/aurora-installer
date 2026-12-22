@@ -354,18 +354,19 @@ def main():
         lines.append(f"{label}: refused before the phrase (exit 2), no command run")
         cleanup_case(d)
 
-    # A recoveryOS whose hardware profile has no Activation Lock entry, or that
-    # has no system_profiler at all, is decided by its firmware variables.
+    # Clean NVRAM alone cannot establish that Activation Lock is disabled.
     for label in ("Activation Lock status missing", "no system_profiler"):
         d, disk = setup(workdir, "nvram-only-" + label.replace(" ", "-"), lba)
         if label == "no system_profiler":
             os.unlink(os.path.join(d, "tools", "system_profiler"))
         else:
             set_state(d, "activationLock", "")
+        before = disk.pread(0, 8 * SS)
         p = install(binary, d, disk)
-        if p.returncode:
+        if p.returncode != 2 or disk.pread(0, 8 * SS) != before or state(d).get("log") \
+                or "Activation Lock" not in p.stderr or "to continue" in p.stdout:
             fail(f"{label}: {p.returncode} {p.stdout} {p.stderr}")
-        lines.append(f"{label}: decided by NVRAM, installs")
+        lines.append(f"{label}: refused before the phrase (exit 2), no command run")
         cleanup_case(d)
 
     # A wrong digest stops before the journal marks root as written.
