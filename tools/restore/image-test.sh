@@ -50,7 +50,7 @@ sys.path.insert(0, sys.argv[2])
 import whole_disk_fixtures as fx
 for n, name in [(1, "isc"), (2, "macos"), (3, "stub"), (7, "recovery")]:
     with open(f"{sys.argv[1]}p{n}", "r+b") as f:
-        f.write(fx.container(fx.CONTENTS[name]))
+        f.write(fx.container(fx.CONTENTS[name], empty_system_tree=name == "stub"))
 PY
 mkfs.vfat -F 32 -S 4096 "${loop}p4" >/dev/null
 mkfs.ext4 -q -F "${loop}p5"

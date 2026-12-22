@@ -61,12 +61,12 @@ def _system_tree(base, xid, marker):
     return [_seal(b) for b in (om, node, root)]
 
 
-def container(volumes, xid=1, *, startup_marker=False):
+def container(volumes, xid=1, *, startup_marker=False, empty_system_tree=False):
     """volumes: [(name, role, group-uuid-or-None, encrypted)]. Returns the
     container's first blocks as bytes."""
     n = len(volumes)
     blocks = []
-    inspect_system = any(role == "Update" for _, role, _, _ in volumes)
+    inspect_system = empty_system_tree or any(role == "Update" for _, role, _, _ in volumes)
     nx = _obj(1, xid, OBJ_PHYSICAL | T_NX)
     nx[32:36] = NX_MAGIC
     struct.pack_into("<I", nx, 36, BS)
