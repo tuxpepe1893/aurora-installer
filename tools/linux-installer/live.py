@@ -267,33 +267,58 @@ def export_runtime(output, kernel_release=None):
     return pin
 
 
+def check_runtime(path, pin, kernel_release):
+    """Check the creator's inputs before downloading or copying a distribution."""
+    if path is not None:
+        if kernel_release is not None:
+            raise ValueError("the runtime pins its kernel release")
+        _import_runtime(None, path, pin)
+        return
+    if pin is not None or os.uname().machine != "aarch64":
+        raise ValueError("a trusted ARM64 runtime and its independent SHA-256 are required")
+    release = _release(kernel_release or os.uname().release)
+    modules = Path("/usr/lib/modules") / release
+    if not all(p.is_file() for p in (modules / "vmlinuz", modules / "modules.dep", STUB, Path(INSTALL))):
+        raise ValueError("incomplete local Fedora Aurora build inputs. Supply a trusted ARM64 runtime ZIP")
+
+
 def _import_runtime(tmp, path, pin):
-    """Unpack a pinned ARM64 build without executing binaries from it on the creator."""
+    """Check the archive in place for preflight, then recheck a private copy before extracting."""
     if not re.fullmatch("[0-9a-f]{64}", pin or ""):
         raise ValueError("supply the SHA-256 printed by a trusted runtime build")
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 512 << 20:
         raise ValueError("invalid runtime package file")
-    copy = tmp / "runtime.zip"
-    with path.open("rb") as src, copy.open("xb") as dst:
-        shutil.copyfileobj(src, dst)
-    with copy.open("rb") as src:
+    if tmp is not None:
+        copy = tmp / "runtime.zip"
+        with path.open("rb") as src, copy.open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+        path = copy
+    with path.open("rb") as src:
         if hashlib.file_digest(src, "sha256").hexdigest() != pin:
             raise ValueError("ARM64 runtime package digest mismatch")
-    with zipfile.ZipFile(copy) as kit:
-        names = ("runtime.json", "vmlinuz", "linuxaa64.efi.stub", "runtime.zst")
-        if tuple(kit.namelist()) != names or any(
-                entry.compress_type != zipfile.ZIP_STORED or not 0 < entry.file_size <= limit
-                for entry, limit in zip(kit.infolist(), (65536, 160 << 20, 16 << 20, 320 << 20))):
-            raise ValueError("unexpected ARM64 runtime inventory")
-        manifest = json.loads(kit.read("runtime.json"))
-        modules = manifest["modules"]
-        if manifest.get("version") != 2 or not isinstance(modules, list) or not modules or any(
-                name not in DRIVERS for name in modules):
-            raise ValueError("invalid runtime driver inventory")
+        src.seek(0)
+        with zipfile.ZipFile(src) as kit:
+            return _runtime_contents(kit, tmp)
+
+
+def _runtime_contents(kit, tmp):
+    names = ("runtime.json", "vmlinuz", "linuxaa64.efi.stub", "runtime.zst")
+    if tuple(kit.namelist()) != names or any(
+            entry.compress_type != zipfile.ZIP_STORED or not 0 < entry.file_size <= limit
+            for entry, limit in zip(kit.infolist(), (65536, 160 << 20, 16 << 20, 320 << 20))):
+        raise ValueError("unexpected ARM64 runtime inventory")
+    manifest = json.loads(kit.read("runtime.json"))
+    if not isinstance(manifest, dict) or manifest.get("version") != 2:
+        raise ValueError("invalid runtime manifest")
+    modules = manifest.get("modules")
+    if not isinstance(modules, list) or not modules or any(name not in DRIVERS for name in modules):
+        raise ValueError("invalid runtime driver inventory")
+    release = _release(manifest.get("kernel"))
+    if tmp is not None:
         for name in names[1:]:
             with kit.open(name) as src, (tmp / name).open("xb") as out:
                 shutil.copyfileobj(src, out)
-    return _release(manifest["kernel"]), modules
+    return release, modules
 
 
 def build_uki(output, data_partuuid, *, manifest_sha256, kernel_release=None, source_root=None,

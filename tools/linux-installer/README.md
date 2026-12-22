@@ -35,7 +35,9 @@ On a trusted ARM64 Fedora Aurora builder with the selected kernel, its modules, 
 ./aurora-linux export-runtime --output "$HOME/aurora-runtime.zip"
 ```
 
-On the creator, put the runtime in the indicated location and set `RUNTIME_SHA` to the digest from the trusted builder. Never accept a replacement digest from an untrusted download. This example creates a regular file only.
+On the creator, put the runtime in the indicated location and set `RUNTIME_SHA` to the digest from the trusted builder. Never accept a replacement digest from an untrusted download. The creator checks the archive and digest before downloading Fedora and verifies a private copy again before extracting it.
+
+In the menu on Omarchy or another Apple silicon Linux desktop, choose **Use a trusted ARM64 runtime ZIP** unless you have the Fedora Aurora builder inputs installed. This command creates a regular file only.
 
 ```sh
 ./aurora-linux build --model j313 --profile fedora-kde --channel rc \

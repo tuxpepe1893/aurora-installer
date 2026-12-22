@@ -110,11 +110,21 @@ def menu():
         if not output:
             return
         argv += ["--output", output]
-        if not board:
+        runtime = "archive"
+        if board:
+            runtime = prompt_choice("Installer runtime", {
+                "archive": "Use a trusted ARM64 runtime ZIP",
+                "local": "Use the Fedora Aurora kernel and tools installed on this Mac",
+            })
+            if not runtime:
+                return
+        if runtime == "archive":
             path = input("Trusted ARM64 runtime ZIP (Enter cancels) ").strip()
             if not path:
                 return
-            pin = input("SHA-256 provided by the trusted runtime builder ").strip()
+            pin = input("SHA-256 provided by the trusted runtime builder (Enter cancels) ").strip()
+            if not pin:
+                return
             argv += ["--runtime", path, "--runtime-sha256", pin]
         if input("Type BUILD to download and create a file. No USB will be erased. ") != "BUILD":
             return
@@ -244,9 +254,8 @@ def execute(args):
     if name in ("image", "build"):
         if os.geteuid() == 0 or os.path.lexists(args.output):
             raise ValueError("choose a new image file and run as an ordinary user")
-        if (args.runtime is None) != (args.runtime_sha256 is None) or (
-                platform.machine() != "aarch64" and args.runtime is None):
-            raise ValueError("a trusted ARM64 runtime and its independent SHA-256 are required")
+        import live
+        live.check_runtime(args.runtime, args.runtime_sha256, args.kernel_release)
         if name == "image":
             return image(args, args.source, args.manifest_sha256)
         import tempfile

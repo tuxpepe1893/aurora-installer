@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: MIT
 """Exercise add-only GPT publication on a sparse regular file and simulated U-Boot handoffs."""
 import contextlib
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "tools/linux-installer")]
@@ -16,6 +19,7 @@ try:
     import aurora_linux as cli
     import catalog
     import linux_target as target
+    import live
     import media
     import secondary
     from test_linux_space import fixture, uid
@@ -212,6 +216,70 @@ class LinuxMenuTests(unittest.TestCase):
         self.assertEqual((args.action, args.profile, args.model), ("build", "fedora-kde", "j313"))
         self.assertEqual(args.runtime_sha256, MANIFEST)
         self.assertIsNone(self.menu(None, ["1", "1", "1", "2", ""]))
+
+    def test_apple_linux_creator_can_use_a_trusted_runtime(self):
+        answers = ["1", "1", "1", "2", "installer.img"]
+        self.assertIsNone(self.menu("j313", answers + [""]))
+        self.assertIsNone(self.menu("j313", answers + ["1", "runtime.zip", ""]))
+        archive = self.menu("j313", answers + ["1", "runtime.zip", MANIFEST, "BUILD"])
+        self.assertEqual(archive, self.menu(None, answers + ["runtime.zip", MANIFEST, "BUILD"]))
+        native = cli.arguments().parse_args(self.menu("j715", answers + ["2", "BUILD"]))
+        self.assertEqual((native.action, native.runtime, native.runtime_sha256), ("build", None, None))
+
+    @patch.object(os, "geteuid", return_value=1000)
+    def test_invalid_runtime_stops_before_os_download(self, _uid):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cli, "prepare") as prepare:
+            folder = Path(tmp)
+            runtime = folder / "arm64.zip"
+            build = ["build", "--model", "j313", "--output", str(folder / "disk.img")]
+            archive = ["--runtime", str(runtime), "--runtime-sha256"]
+            with zipfile.ZipFile(runtime, "x") as kit:
+                kit.writestr("unrelated", b"x")
+            pin = hashlib.sha256(runtime.read_bytes()).hexdigest()
+            for opts, reason in ((archive + [MANIFEST], "digest mismatch"),
+                                 (archive + [pin], "runtime inventory"),
+                                 (archive + [pin, "--kernel-release", "custom"], "pins its kernel")):
+                with self.subTest(reason), self.assertRaisesRegex(ValueError, reason):
+                    cli.execute(cli.arguments().parse_args(build + opts))
+                prepare.assert_not_called()
+            self.assertEqual(list(folder.iterdir()), [runtime])
+
+    def test_local_runtime_requires_fedora_builder(self):
+        host = SimpleNamespace(machine="aarch64", release="6.19.0-arch")
+        with patch.object(os, "uname", return_value=host):
+            with self.assertRaisesRegex(ValueError, "Fedora Aurora"):
+                live.check_runtime(None, None, None)
+            release = "6.19.0.aurora.aarch64"
+            with patch.object(Path, "is_file", return_value=True):
+                live.check_runtime(None, None, release)
+            with patch.object(Path, "is_file", return_value=False):
+                with self.assertRaisesRegex(ValueError, "incomplete local"):
+                    live.check_runtime(None, None, release)
+        with patch.object(os, "uname", return_value=SimpleNamespace(machine="x86_64")):
+            with self.assertRaisesRegex(ValueError, "trusted ARM64"):
+                live.check_runtime(None, None, release)
+
+    @patch.object(os, "geteuid", return_value=1000)
+    def test_runtime_is_checked_again_when_imported(self, _uid):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            runtime = folder / "arm64.zip"
+            manifest = {"kernel": "6.19.0.aurora.aarch64", "version": 2, "modules": ["vfat"]}
+            with zipfile.ZipFile(runtime, "x") as kit:
+                kit.writestr("runtime.json", json.dumps(manifest))
+                for name in ("vmlinuz", "linuxaa64.efi.stub", "runtime.zst"):
+                    kit.writestr(name, b"fixture")
+            pin = hashlib.sha256(runtime.read_bytes()).hexdigest()
+            args = cli.arguments().parse_args(["build", "--model", "j313", "--output", str(folder / "disk.img"),
+                                               "--runtime", str(runtime), "--runtime-sha256", pin])
+            with patch.object(cli, "prepare", return_value={"manifest_sha256": MANIFEST}), \
+                    patch.object(cli, "image", return_value={"image": "built"}):
+                self.assertEqual(cli.execute(args)["image"], "built")
+            self.assertEqual(list(folder.iterdir()), [runtime])
+            runtime.write_bytes(b"different after preflight")
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                live._import_runtime(folder, runtime, pin)
+            self.assertFalse((folder / "vmlinuz").exists())
 
     def test_non_apple_cannot_request_local_install(self):
         with patch.object(cli, "host_board", return_value=None):
