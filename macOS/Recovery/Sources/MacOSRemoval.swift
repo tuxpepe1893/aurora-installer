@@ -191,15 +191,6 @@ enum MacOSRemoval {
     "secureaccesstoken.plist",
   ]
 
-  /// APFS cryptographic user types accepted by Recovery Assistant when FileVault
-  /// recovery-key authentication is required.
-  static let recoveryKeyUserTypes: Set<String> = [
-    "PersonalRecovery",
-    "Personal Recovery Key",
-    "iCloudRecovery",
-    "iCloud Recovery",
-  ]
-
   /// Typed in full to confirm. Lower case, so caps lock can't make it differ.
   static let phrase = "remove macos and all its data"
 
@@ -269,35 +260,55 @@ enum MacOSRemoval {
     """
   }
 
-  /// True when `diskutil apfs listUsers -plist` lists `generatedUID` as a
-  /// VolumeOwner on the startup Data volume.
-  static func hasVolumeOwner(generatedUID: String, usersPlist: [String: Any]) -> Bool {
-    let want = generatedUID.uppercased()
-    guard let users = usersPlist["Users"] as? [[String: Any]] else { return false }
-    let matches = users.filter { ($0["APFSCryptoUserUUID"] as? String)?.uppercased() == want }
-    guard matches.count == 1, let owner = matches[0]["VolumeOwner"] as? NSNumber,
-      CFGetTypeID(owner) == CFBooleanGetTypeID()
-    else { return false }
-    return owner.boolValue
-  }
+  /// Read the owner and recovery records from the same Data volume inventory.
+  /// A recovery user can itself have VolumeOwner set, but it cannot stand in
+  /// for the finalized local account. Record presence does not prove that
+  /// Recovery Assistant will authenticate the owner after removal.
+  struct RecoveryUsers {
+    let hasLocalOwner: Bool
+    let hasRecoveryRecord: Bool
 
-  /// True when `diskutil apfs listUsers -plist` lists a FileVault recovery key
-  /// (Personal Recovery Key or iCloud Recovery Key) on the startup Data volume.
-  static func hasRecoveryKey(usersPlist: [String: Any]) -> Bool {
-    guard let users = usersPlist["Users"] as? [[String: Any]] else { return false }
-    return users.contains {
-      guard let kind = $0["APFSCryptoUserType"] as? String,
-        let raw = $0["APFSCryptoUserUUID"] as? String, UUID(uuidString: raw) != nil
-      else { return false }
-      return recoveryKeyUserTypes.contains(kind)
+    init?(generatedUID: String, usersPlist: [String: Any]) {
+      func identity(_ value: Any?) -> UUID? {
+        guard let raw = value as? String, let id = UUID(uuidString: raw),
+          raw.utf8.count == 36, id.uuidString == raw.uppercased(),
+          id.uuidString != "00000000-0000-0000-0000-000000000000"
+        else { return nil }
+        return id
+      }
+      guard let owner = identity(generatedUID), let users = usersPlist["Users"] as? [[String: Any]],
+        !users.isEmpty
+      else { return nil }
+
+      var seen = Set<UUID>()
+      var localOwner = false
+      var recoveryRecord = false
+      for user in users {
+        guard let id = identity(user["APFSCryptoUserUUID"]), seen.insert(id).inserted,
+          let type = user["APFSCryptoUserType"] as? String, !type.isEmpty
+        else { return nil }
+        if id == owner {
+          guard type == "LocalOpenDirectory" || type == "Local Open Directory User",
+            let flag = user["VolumeOwner"] as? NSNumber,
+            CFGetTypeID(flag) == CFBooleanGetTypeID()
+          else { return nil }
+          localOwner = flag.boolValue
+        } else {
+          switch type {
+          case "PersonalRecovery", "Personal Recovery Key", "iCloudRecovery", "iCloud Recovery":
+            recoveryRecord = true
+          default:
+            break
+          }
+        }
+      }
+      hasLocalOwner = localOwner
+      hasRecoveryRecord = recoveryRecord
     }
   }
 
-  /// Verifies that the startup container can stand alone for Recovery Assistant
-  /// authentication once macOS is gone: promoted out of the installing state,
-  /// complete Preboot recovery metadata for the owner, verified APFS volume
-  /// owner, and a FileVault recovery key so Boot Recovery Authentication cannot
-  /// hide the startup volume ("Your Mac has no volumes to recover").
+  /// Necessary metadata checks only. Keep the separate release gate in place
+  /// until standalone Recovery has been demonstrated on hardware.
   static func requireRecoveryReady(
     _ readiness: WholeDiskRecoveryReadiness, owner: String, generatedUID: String,
     usersPlist: [String: Any]
@@ -317,16 +328,22 @@ enum MacOSRemoval {
           "This installation’s Preboot recovery metadata is incomplete (missing or mismatched: \(names)). Finish recovery account setup in this Recovery first. macOS was not removed."
       )
     }
-    guard hasVolumeOwner(generatedUID: generatedUID, usersPlist: usersPlist) else {
+    guard let records = RecoveryUsers(generatedUID: generatedUID, usersPlist: usersPlist) else {
+      throw MacOSRemovalRefusal(
+        message:
+          "The APFS user records on this installation’s Data volume are incomplete or ambiguous. Keep macOS and ask for help. macOS was not removed."
+      )
+    }
+    guard records.hasLocalOwner else {
       throw MacOSRemovalRefusal(
         message:
           "\(owner) is not listed as an APFS volume owner of this installation’s Data volume. Authorize \(owner) in Startup Disk first. macOS was not removed."
       )
     }
-    guard hasRecoveryKey(usersPlist: usersPlist) else {
+    guard records.hasRecoveryRecord else {
       throw MacOSRemovalRefusal(
         message:
-          "This installation’s startup container has no FileVault recovery key (Personal Recovery Key) on its Data volume. Without one, macOS Recovery Assistant can reject the standalone startup container with “Your Mac has no volumes to recover” (leaving only Erase Mac), locking out Recovery and future startup security changes. macOS was not removed."
+          "This installation’s Data volume has no recognized personal or iCloud FileVault recovery record. Removing macOS could leave only Erase Mac in Recovery Assistant and prevent future startup security changes. macOS was not removed."
       )
     }
   }

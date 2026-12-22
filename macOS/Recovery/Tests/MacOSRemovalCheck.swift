@@ -440,18 +440,62 @@ import Foundation
     ]
     try MacOSRemoval.requireRecoveryReady(
       readyStub, owner: "aurora-owner", generatedUID: ownerGUID, usersPlist: ownerAndPRKUsers)
-    for fakeFlag in [0, 1, 2] {
-      let user: [String: Any] = ["APFSCryptoUserUUID": ownerGUID, "VolumeOwner": fakeFlag]
-      precondition(
-        !MacOSRemoval.hasVolumeOwner(generatedUID: ownerGUID, usersPlist: ["Users": [user]]))
+    let pair = ownerAndPRKUsers["Users"] as! [[String: Any]]
+    let local = pair[0]
+    let personal = pair[1]
+    func ambiguous(_ rows: [[String: Any]], uid: String = ownerGUID) {
+      refused("incomplete or ambiguous") {
+        try MacOSRemoval.requireRecoveryReady(
+          readyStub, owner: "aurora-owner", generatedUID: uid, usersPlist: ["Users": rows])
+      }
     }
-    let duplicate = ownerOnlyUsers["Users"] as! [[String: Any]]
-    precondition(
-      !MacOSRemoval.hasVolumeOwner(
-        generatedUID: ownerGUID, usersPlist: ["Users": duplicate + duplicate]))
-    precondition(
-      !MacOSRemoval.hasRecoveryKey(
-        usersPlist: ["Users": [["APFSCryptoUserType": "PersonalRecovery"]]]))
+    func with(_ row: [String: Any], _ key: String, _ value: Any?) -> [String: Any] {
+      var copy = row
+      copy[key] = value
+      return copy
+    }
+
+    // A record with both a recovery type and a true VolumeOwner flag must
+    // never satisfy both tests. Recovery records may carry that flag when
+    // they are distinct from the local owner.
+    let recoveryOwner = with(personal, "VolumeOwner", true)
+    ambiguous([recoveryOwner], uid: personal["APFSCryptoUserUUID"] as! String)
+    ambiguous([with(local, "APFSCryptoUserType", "PersonalRecovery"), personal])
+    ambiguous([with(local, "APFSCryptoUserType", nil), personal])
+    ambiguous([with(local, "VolumeOwner", nil), personal])
+    for fakeFlag in [0, 1, 2] {
+      ambiguous([with(local, "VolumeOwner", fakeFlag), personal])
+    }
+    ambiguous([])
+    ambiguous([local, local, personal])
+    ambiguous([local, personal, personal])
+    ambiguous([local, personal, with(personal, "APFSCryptoUserType", "iCloudRecovery")])
+    let prkID = personal["APFSCryptoUserUUID"] as! String
+    ambiguous([local, personal, with(personal, "APFSCryptoUserUUID", prkID.lowercased())])
+    ambiguous([local, with(personal, "APFSCryptoUserUUID", ownerGUID)])
+    ambiguous([local, with(personal, "APFSCryptoUserUUID", nil)])
+    ambiguous([local, with(personal, "APFSCryptoUserType", nil)])
+    for bad in ["", "invalid", "00000000-0000-0000-0000-000000000000", prkID + "\0hidden"] {
+      ambiguous([with(local, "APFSCryptoUserUUID", bad), personal], uid: bad)
+      ambiguous([local, with(personal, "APFSCryptoUserUUID", bad)])
+    }
+    for kind in ["PersonalRecovery", "Personal Recovery Key", "iCloudRecovery", "iCloud Recovery"] {
+      let accountID = "ABCDEF01-3456-4789-8ABC-DEF012345678"
+      let account = with(
+        with(local, "APFSCryptoUserUUID", accountID.lowercased()),
+        "APFSCryptoUserType", "Local Open Directory User")
+      let recovery = with(recoveryOwner, "APFSCryptoUserType", kind)
+      try MacOSRemoval.requireRecoveryReady(
+        readyStub, owner: "aurora-owner", generatedUID: accountID,
+        usersPlist: ["Users": [recovery, account]])
+    }
+    refused("no recognized personal or iCloud FileVault recovery record") {
+      try MacOSRemoval.requireRecoveryReady(
+        readyStub, owner: "aurora-owner", generatedUID: ownerGUID,
+        usersPlist: [
+          "Users": [local, with(personal, "APFSCryptoUserType", "InstitutionalRecovery")]
+        ])
+    }
     refused("still marked as installing") {
       try MacOSRemoval.requireRecoveryReady(
         WholeDiskRecoveryReadiness(
@@ -489,7 +533,7 @@ import Foundation
           ]
         ])
     }
-    refused("no FileVault recovery key") {
+    refused("no recognized personal or iCloud FileVault recovery record") {
       try MacOSRemoval.requireRecoveryReady(
         readyStub, owner: "aurora-owner", generatedUID: ownerGUID, usersPlist: ownerOnlyUsers)
     }
