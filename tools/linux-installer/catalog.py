@@ -11,6 +11,8 @@ from pathlib import Path
 import re
 import stat
 import tempfile
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -21,6 +23,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 MIB = 1 << 20
 GIB = 1024 * MIB
+RANGE_BYTES = 64 * MIB
 ROOT = Path(__file__).resolve().parents[2]
 KEY = ROOT / "macOS/Release/trust-root.ed25519.pub"
 KEY_HASH = "5e510a663c3765a9a6ffe78085f330f9ba83a11cbd4621385791ec4e98aee5ed"
@@ -173,21 +176,104 @@ class ReleaseRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def download(url, out, size, expected=None):
-    h = hashlib.sha256()
-    with urllib.request.build_opener(ReleaseRedirect).open(url, timeout=90) as src:
-        remaining = size
+class _Interrupted(Exception):
+    """A transient transport error, never a failure writing the local file."""
+
+
+def _transfer(url, out, size, expected, start=0, previous=None):
+    """Read one response. Commit its position and hash only after an exact read."""
+    def network(method, *args, **kwargs):
+        try:
+            return method(*args, **kwargs)
+        except OSError as exc:
+            cause = exc.reason if type(exc) is urllib.error.URLError else exc
+            # RemoteDisconnected is also a BadStatusLine and a ConnectionResetError.
+            if expected and type(cause) in (TimeoutError, ConnectionResetError, ConnectionAbortedError):
+                raise _Interrupted from exc
+            raise
+
+    end = size
+    request = url
+    if expected and size > RANGE_BYTES:
+        end = min(start + RANGE_BYTES, size)
+        request = urllib.request.Request(url, headers={
+            "Range": f"bytes={start}-{end-1}", "Accept-Encoding": "identity"})
+    h = previous.copy() if previous is not None else hashlib.sha256()
+    opener = urllib.request.build_opener(ReleaseRedirect)
+    with network(opener.open, request, timeout=90) as src:
+        if expected:
+            ranges = src.headers.get_all("Content-Range", [])
+            lengths = src.headers.get_all("Content-Length", [])
+            require(src.headers.get_all("Content-Encoding", []) in ([], ["identity"]),
+                    "unexpected download encoding")
+            if src.status == 206:
+                require(size > RANGE_BYTES and ranges == [f"bytes {start}-{end-1}/{size}"]
+                        and lengths == [str(end - start)], "incorrect download range")
+            else:
+                # A server can ignore Range. Only the first request can start over.
+                require(src.status == 200 and not start and not ranges, "expected a complete download")
+                require(not lengths or lengths == [str(size)], "incorrect download length")
+                end = size
+            require(not lengths or "Transfer-Encoding" not in src.headers, "ambiguous download length")
+        remaining = end - start
         while remaining:
-            buf = src.read(min(4 * MIB, remaining))
+            buf = network(src.read, min(4 * MIB, remaining))
             if not buf:
                 break
+            require(len(buf) <= remaining, "oversized download")
             remaining -= len(buf)
             h.update(buf)
-            out.write(buf)
-        require(not src.read(1), "oversized download")
-    if expected:
-        require(not remaining and "sha256:" + h.hexdigest() == expected,
-                "download length or digest differs from the signed catalog")
+            written = out.write(buf)
+            require(written is None or written == len(buf), "short download write")
+        if expected:
+            require(not remaining and (end < size or "sha256:" + h.hexdigest() == expected),
+                    "download length or digest differs from the signed catalog")
+        require(not network(src.read, 1), "oversized download")
+    return end, h
+
+
+@contextlib.contextmanager
+def _signed_part(url, size, expected, directory=None):
+    """Keep complete ranges only for this invocation. Share two retries across the file."""
+    check_hash(expected)
+    require(type(size) is int and 0 < size <= 16 * GIB, "invalid signed file size")
+    start, state = 0, None
+    with contextlib.ExitStack() as stage:
+        for attempt in range(3):
+            if start == 0:
+                stage.close()
+                folder = stage.enter_context(tempfile.TemporaryDirectory(dir=directory))
+                path = Path(folder) / "part"
+                out = stage.enter_context(path.open("xb"))
+                os.fchmod(out.fileno(), 0o600)
+            try:
+                while start < size:
+                    start, state = _transfer(url, out, size, expected, start, state)
+            except _Interrupted as exc:
+                if attempt == 2:
+                    raise exc.__cause__ from None
+                if start:
+                    out.seek(start)
+                    out.truncate()
+                time.sleep(1 << attempt)
+                continue
+            if directory is not None:
+                out.flush()
+                os.fsync(out.fileno())
+            out.close()
+            yield path
+            return
+
+
+def download(url, out, size, expected=None):
+    if expected is None:
+        _transfer(url, out, size, None)
+        return
+    # Keep write-only callers free of partial output from a failed attempt.
+    with _signed_part(url, size, expected) as path, path.open("rb") as src:
+        while buf := src.read(4 * MIB):
+            written = out.write(buf)
+            require(written is None or written == len(buf), "short download write")
 
 
 def fetch(directory, board, profile, channel, progress=print):
@@ -203,11 +289,8 @@ def fetch(directory, board, profile, channel, progress=print):
     meta = row["metadataArtifact"] | {"sha256": row["metadataDigest"]}
     for item in [meta, *components(row)]:
         progress(f"Downloading {item['fileName']} ({item['sizeBytes'] / MIB:.1f} MiB)")
-        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as tmp:
-            download(item["sourceURL"], tmp, item["sizeBytes"], item["sha256"])
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        os.rename(tmp.name, directory / item["fileName"])
+        with _signed_part(item["sourceURL"], item["sizeBytes"], item["sha256"], directory) as part:
+            os.rename(part, directory / item["fileName"])
     return row
 
 

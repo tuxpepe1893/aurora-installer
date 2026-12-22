@@ -57,6 +57,8 @@ To keep the verified inputs for a second build, use these three steps instead. S
 
 The catalog signature, release sequence floor, part lengths and hashes protect the OS download. The locally generated manifest binds the selected release, board and firmware files. Keep independent copies of the manifest digest, final `image_sha256` and `recovery_check_sha256` from a trusted build. These hashes do not sign the USB boot program.
 
+The installer requests signed files larger than 64 MiB in 64 MiB ranges. It accepts a whole file only at the first offset. A timeout, connection reset or abort retries the interrupted range, with two retries total per file. The installer keeps completed ranges only during that run and checks the full signed size and SHA-256 before publishing each file. Incorrect ranges, short responses and digest mismatches stop the download.
+
 ### Apple firmware
 
 The normal builder uses the installer’s reviewed restore-image inputs and checks the target identity. Hardware-specific calibration and authorization belong on the target Mac. Keep its existing firmware and boot setup. A newer IPSW can be evaluated separately without changing the selected install firmware.
