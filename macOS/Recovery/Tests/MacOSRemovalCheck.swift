@@ -67,6 +67,14 @@ import Foundation
       vol("51D0B9F1-98AA-422D-82A8-012CD1EBC306", "Recovery", "Recovery"),
     ]
   }
+  static var appleRecovery: [String: Any] {
+    container(
+      2, "44444444-4444-4444-8444-444444444444", "disk0s7",
+      [
+        vol("BEDC4AAE-2A98-4FD1-A663-55A8C9DD4321", "Recovery", "Recovery"),
+        vol("58AEF347-E91A-497D-A223-AB0966493904", "Update", "Update"),
+      ])
+  }
   static func layout(
     partitions: [(String, [String: Any])] = basePartitions,
     containers: [[String: Any]]? = nil, groups: [[String: Any]]? = nil,
@@ -88,14 +96,11 @@ import Foundation
             vol("08393B35-B9B9-4FC3-94C6-3D41B0F3F82C", "iSCPreboot", "Preboot"),
             vol("C3AB3355-5679-48DD-BE00-7A5B228D7CEE", "xART", "xART"),
             vol("6039D97A-18CD-4FDA-B6EA-C02650052F4D", "Hardware", "Hardware"),
+            vol("83DBF329-2D48-4E41-8DC3-F93CD6D34A27", "Recovery", "Recovery"),
           ]),
         container(3, "22222222-2222-4222-8222-222222222222", "disk0s2", macVolumes),
         container(4, "33333333-3333-4333-8333-333333333333", "disk0s3", stubVolumes),
-        container(
-          2, "44444444-4444-4444-8444-444444444444", "disk0s7",
-          [
-            vol("BEDC4AAE-2A98-4FD1-A663-55A8C9DD4321", "Recovery", "Recovery")
-          ]),
+        appleRecovery,
         // An external drive's container is ignored.
         container(9, "55555555-5555-4555-8555-555555555555", "disk8s2", macVolumes),
       ]
@@ -128,6 +133,151 @@ import Foundation
     } catch let error as MacOSRemovalRefusal {
       precondition(error.message.contains(text), "unexpected refusal: \(error.message)")
     } catch { fatalError("unexpected error \(error)") }
+  }
+
+  /// Keep all GPT bytes fixed while one retained APFS volume changes.
+  static func checkRetainedRecovery(
+    _ before: WholeDiskLayout, _ after: WholeDiskLayout, _ plan: MacOSRemovalPlan,
+    _ journal: [String: Any]
+  ) throws {
+    func replace(
+      _ disk: WholeDiskLayout, _ store: String, _ role: String = "Recovery",
+      _ change: (WholeDiskVolume) -> [WholeDiskVolume]
+    ) -> WholeDiskLayout {
+      let containers = disk.containers.map { c -> WholeDiskContainer in
+        guard c.storeUUID == store else { return c }
+        let volumes = c.volumes.flatMap { $0.roles == [role] ? change($0) : [$0] }
+        return WholeDiskContainer(
+          uuid: c.uuid, reference: c.reference, storeUUID: c.storeUUID, volumes: volumes)
+      }
+      return WholeDiskLayout(
+        disk: disk.disk, diskSize: disk.diskSize, partitions: disk.partitions,
+        containers: containers)
+    }
+    func changed(_ v: WholeDiskVolume) -> [WholeDiskVolume] {
+      [
+        WholeDiskVolume(
+          uuid: "62D665B2-8441-49C6-87F3-29883C05936F", name: v.name, roles: v.roles, group: v.group
+        )
+      ]
+    }
+    var complete = journal
+    complete["phase"] = "complete"
+    for (store, role) in [
+      (stubStore, "Recovery"), (recovery, "Recovery"), (stubStore, "Data"), (stubStore, "Preboot"),
+    ] {
+      let reviewed = replace(before, store, role, changed)
+      let swapped = replace(after, store, role, changed)
+      refused("disk changed") {
+        try MacOSRemoval.requireUnchanged(plan, now: reviewed, installation: installation)
+      }
+      refused("Recovery") { try MacOSRemoval.verifyRemoved(plan, after: swapped) }
+      for (record, now) in [(journal, reviewed), (journal, swapped), (complete, swapped)] {
+        refused("Recovery") {
+          _ = try MacOSRemoval.resume(journal: record, installation: installation, now: now)
+        }
+      }
+      let missing = replace(after, store, role) { _ in [] }
+      refused("Don’t restart") { try MacOSRemoval.verifyRemoved(plan, after: missing) }
+      refused("Recovery") {
+        _ = try MacOSRemoval.resume(journal: journal, installation: installation, now: missing)
+      }
+    }
+    for store in [stubStore, recovery] {
+      for invalid in [
+        replace(before, store) { _ in [] },
+        replace(before, store) { [$0] + changed($0) },
+        replace(before, store) {
+          [WholeDiskVolume(uuid: $0.uuid, name: $0.name, roles: $0.roles, group: stubGroup)]
+        },
+        replace(before, store) {
+          [
+            WholeDiskVolume(
+              uuid: "00000000-0000-0000-0000-000000000000", name: $0.name, roles: $0.roles,
+              group: nil)
+          ]
+        },
+        replace(before, store) {
+          [WholeDiskVolume(uuid: stubStore, name: $0.name, roles: $0.roles, group: nil)]
+        },
+        replace(before, store) {
+          [
+            WholeDiskVolume(
+              uuid: $0.uuid, name: $0.name, roles: ["Recovery", "Preboot"], group: nil)
+          ]
+        },
+      ] {
+        refused("Recovery") { _ = try MacOSRemoval.plan(invalid, installation: installation) }
+      }
+    }
+    let duplicated = replace(before, recovery) { _ in
+      before.containers.first(where: { $0.storeUUID == stubStore })!.volumes.filter {
+        $0.roles == ["Recovery"]
+      }
+    }
+    refused("Recovery") { _ = try MacOSRemoval.plan(duplicated, installation: installation) }
+    let conflicting = WholeDiskLayout(
+      disk: before.disk, diskSize: before.diskSize, partitions: before.partitions,
+      containers: before.containers + [before.containers.first { $0.storeUUID == recovery }!])
+    refused("Recovery") { _ = try MacOSRemoval.plan(conflicting, installation: installation) }
+    // Data/group may coincide, or be two different UUIDs. A third volume
+    // cannot borrow a distinct group UUID as its own identity.
+    let distinct = replace(before, stubStore, "Data", changed)
+    let second = try MacOSRemoval.plan(distinct, installation: installation)
+    precondition(second.retainedRecovery["auroraData"] != second.retainedRecovery["auroraGroup"])
+    let alias = replace(distinct, recovery) {
+      [WholeDiskVolume(uuid: stubGroup, name: $0.name, roles: $0.roles, group: nil)]
+    }
+    refused("Recovery") { _ = try MacOSRemoval.plan(alias, installation: installation) }
+    let renumbered = WholeDiskLayout(
+      disk: after.disk, diskSize: after.diskSize, partitions: after.partitions,
+      containers: after.containers.reversed().enumerated().map { i, c in
+        WholeDiskContainer(
+          uuid: c.uuid, reference: "disk\(i + 12)", storeUUID: c.storeUUID,
+          volumes: c.volumes.reversed())
+      })
+    try MacOSRemoval.verifyRemoved(plan, after: renumbered)
+    let resume = try MacOSRemoval.resume(
+      journal: journal, installation: installation, now: renumbered)
+    precondition(resume == .finish)
+    for (record, now) in [(journal, before), (journal, after), (complete, after)] {
+      var legacy = record
+      legacy.removeValue(forKey: "retainedRecovery")
+      refused("no retained Recovery") {
+        _ = try MacOSRemoval.resume(journal: legacy, installation: installation, now: now)
+      }
+      for key in plan.retainedRecovery.keys {
+        var tampered = record
+        var ids = plan.retainedRecovery
+        ids[key] = macStore
+        tampered["retainedRecovery"] = ids
+        refused("Recovery") {
+          _ = try MacOSRemoval.resume(journal: tampered, installation: installation, now: now)
+        }
+      }
+    }
+    for id in [isc, recovery, root] {
+      let resized = WholeDiskLayout(
+        disk: after.disk, diskSize: after.diskSize,
+        partitions: after.partitions.map { p in
+          p.uuid == id
+            ? WholeDiskPartition(
+              identifier: p.identifier, uuid: p.uuid, type: p.type, offset: p.offset,
+              size: p.size - 4096) : p
+        }, containers: after.containers)
+      if id == root {
+        let done = try MacOSRemoval.resume(
+          journal: complete, installation: installation, now: resized)
+        precondition(done == .complete)
+      } else {
+        refused("retained Apple") {
+          _ = try MacOSRemoval.resume(journal: complete, installation: installation, now: resized)
+        }
+      }
+    }
+    for mode: BootMode in [.singleBoot, .dualBoot] {
+      precondition(MacOSRemoval.linuxRecord(journal, bootMode: mode)["retainedRecovery"] == nil)
+    }
   }
 
   static func main() throws {
@@ -268,6 +418,7 @@ import Foundation
       try layout(
         partitions: Array(withSlot),
         containers: [
+          appleRecovery,
           container(3, "22222222-2222-4222-8222-222222222222", "disk0s2", macVolumes),
           container(4, "33333333-3333-4333-8333-333333333333", "disk0s3", stubVolumes),
           container(
@@ -392,6 +543,7 @@ import Foundation
           size: ($0.1["Size"] as! NSNumber).uint64Value)
       },
       containers: [
+        before.containers.first(where: { $0.storeUUID == recovery })!,
         WholeDiskContainer(
           uuid: "22222222-2222-4222-8222-222222222222", reference: "disk3", storeUUID: macStore,
           volumes: before.containers.first(where: { $0.storeUUID == macStore })!.volumes),
@@ -508,6 +660,7 @@ import Foundation
     complete["phase"] = "complete"
     let done = try MacOSRemoval.resume(journal: complete, installation: installation, now: after)
     precondition(done == .complete)
+    try checkRetainedRecovery(before, after, plan, roundTrip)
     for outcome in [notStarted, finish, done] {
       var writes = [String]()
       let preview = outcome.apply(

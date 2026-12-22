@@ -68,6 +68,10 @@ Recovery's record is on the ESP, which no unit condition can see before the ESP 
 
 ## Interruptions
 
+Recovery records the physical store, APFS container and Recovery volume UUIDs for Apple System Recovery and Aurora in its private removal journal. It also records Aurora’s System, Data, volume group and Preboot UUIDs. The check allows the synthesized disks to change numbers. The extra fields stay off the EFI partition.
+
+If any of those identities are missing or change, or an older journal lacks them, automatic resume stops for review. A completed move can relocate Aurora and change the Linux partitions, but it must preserve the Apple system and System Recovery partitions at their original locations. These checks establish identity continuity only. The owner still needs a working login to paired Recovery after removal.
+
 A dry run never requests a writable startup mount, removes a journal or publishes a claim on the ESP. Even a deletion already finished on disk needs a real run to publish its record.
 
 Recovery only resumes an interrupted deletion when the freed extent matches the complete gap between adjacent kept partitions and contains the original macOS partition. If it still exists, its location, size and APFS identity must also match. Linux checks that the record has integral sector-aligned byte counts and that the entire extent matches the gap on disk. Once the startup container has moved, Linux verifies the original gap against the saved move plan.
