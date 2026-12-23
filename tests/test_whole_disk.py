@@ -7,6 +7,8 @@ import contextlib
 import io
 import json
 import os
+import plistlib
+import re
 import shutil
 import signal
 import struct
@@ -1605,6 +1607,105 @@ install
             self.assertEqual(same.count(os.path.join(stdlib, "site.py")), 1)
             self.assertEqual(same.count(os.path.join(stdlib, "os.py")), 1)
 
+    def test_install_includes_experimental_flag_when_present_and_nls_ascii(self):
+        module = os.path.join(HERE, "..", "tools", "whole-disk", "dracut",
+                              "90aurora-whole-disk", "module-setup.sh")
+        with open(module) as f:
+            raw = f.read()
+        self.assertIn("nls_ascii", raw)
+        with tempfile.TemporaryDirectory() as d:
+            python = os.path.join(d, "python")
+            with open(python, "w") as f:
+                f.write("#!/bin/bash\nprintf '%s\\n' \"$STDLIB\"\n")
+            os.chmod(python, 0o755)
+            stdlib = os.path.join(d, "stdlib")
+            libdir = os.path.join(d, "lib")
+            prefix = os.path.join(d, "prefix")
+            os.makedirs(stdlib)
+            os.makedirs(libdir)
+            os.makedirs(prefix)
+            for name in ("aurora_whole_disk.py", "apfs_ro.py"):
+                with open(os.path.join(libdir, name), "w") as f:
+                    f.write("# tool\n")
+            script_path = os.path.join(d, "module-setup.sh")
+            with open(script_path, "w") as f:
+                f.write(raw.replace("@PYTHON@", python).replace("@LIBDIR@", libdir).replace("@PREFIX@", prefix))
+            installed = os.path.join(d, "installed.txt")
+            exp_file = os.path.join(d, "whole-disk-experimental")
+
+            def run_install():
+                with open(installed, "w"):
+                    pass
+                wrapper = """set -eu
+inst_multiple() { return 0; }
+inst_simple() { printf '%s -> %s\\n' "$1" "${2:-}" >> "$INSTALLED"; }
+inst_hook() { return 0; }
+source "$MODULE"
+install
+"""
+                env = dict(os.environ, STDLIB=stdlib, INSTALLED=installed, MODULE=script_path,
+                           moddir=os.path.join(d, "modules"), initdir=os.path.join(d, "initrd"),
+                           AURORA_WHOLE_DISK_EXPERIMENTAL_FILE=exp_file)
+                result = subprocess.run(["bash", "-c", wrapper], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                with open(installed) as f:
+                    return f.read().splitlines()
+
+            without_flag = run_install()
+            self.assertFalse(any("whole-disk-experimental" in line for line in without_flag))
+            with open(exp_file, "w") as f:
+                f.write("experimental\n")
+            with_flag = run_install()
+            self.assertIn(f"{exp_file} -> /etc/aurora/whole-disk-experimental", with_flag)
+
+    def test_fedora_dracut_builds_systemd_cryptsetup_image(self):
+        kver = os.uname().release
+        if not (shutil.which("dracut") and shutil.which("lsinitrd")
+                and os.path.exists("/usr/lib/dracut/dracut-install")
+                and os.path.exists(f"/usr/lib/modules/{kver}/modules.dep")):
+            self.skipTest("host lacks dracut or kernel modules")
+        with tempfile.TemporaryDirectory() as d:
+            prefix = os.path.join(d, "prefix")
+            sysconf = os.path.join(d, "etc")
+            subprocess.run(
+                ["make", "-s", "-C", os.path.join(HERE, "..", "tools", "whole-disk"),
+                 "install", f"PREFIX={prefix}", f"SYSCONFDIR={sysconf}",
+                 f"PYTHON={sys.executable}"],
+                check=True)
+            dracut_dir = os.path.join(d, "dracut")
+            os.makedirs(os.path.join(dracut_dir, "modules.d"))
+            for name in os.listdir("/usr/lib/dracut"):
+                src = os.path.join("/usr/lib/dracut", name)
+                if name == "modules.d":
+                    for mod in os.listdir(src):
+                        os.symlink(os.path.join(src, mod), os.path.join(dracut_dir, "modules.d", mod))
+                else:
+                    os.symlink(src, os.path.join(dracut_dir, name))
+            mod_dst = os.path.join(dracut_dir, "modules.d", "90aurora-whole-disk")
+            shutil.copytree(os.path.join(prefix, "lib", "dracut", "modules.d", "90aurora-whole-disk"),
+                            mod_dst)
+            exp_file = os.path.join(d, "whole-disk-experimental")
+            with open(exp_file, "w") as f:
+                f.write("1\n")
+            initrd = os.path.join(d, "initramfs.img")
+            env = dict(os.environ, AURORA_WHOLE_DISK_INCLUDE_INITRAMFS="1",
+                       AURORA_WHOLE_DISK_EXPERIMENTAL_FILE=exp_file, dracutbasedir=dracut_dir)
+            mods = ("systemd systemd-initrd dracut-systemd base rootfs-block kernel-modules "
+                    "dm crypt systemd-cryptsetup btrfs aurora-whole-disk")
+            build = subprocess.run(
+                ["dracut", "--force", "--nostrip", "--no-hostonly", "--no-kernel",
+                 "--modules", mods, initrd, kver],
+                env=env, capture_output=True, text=True)
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            listed = subprocess.run(["lsinitrd", initrd], check=True, capture_output=True,
+                                    text=True, errors="replace").stdout
+            for expected in ("usr/bin/aurora-whole-disk",
+                             "usr/lib/aurora-whole-disk/initramfs-runner",
+                             "aurora_whole_disk.py", "apfs_ro.py",
+                             "etc/aurora/whole-disk-experimental",
+                             "usr/bin/btrfs", "usr/bin/systemd-cryptsetup"):
+                self.assertIn(expected, listed)
+
     def hook_fixture(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -2662,15 +2763,68 @@ class SmallChecks(unittest.TestCase):
 
     def test_remove_macos_disabled_by_default(self):
         self.assertFalse(wd.REMOVE_MACOS_ENABLED)
-        with self.assertRaisesRegex(wd.Refusal, "temporarily disabled: see issue #423"):
-            wd.require_enabled()
-        for argv in (["plan"], ["move", "--dry-run"], ["claim", "--dry-run"], ["initramfs"],
-                     ["thaw"]):
-            err = io.StringIO()
-            with self.subTest(argv=argv), contextlib.redirect_stderr(err):
-                rc = wd.main(argv)
-            self.assertEqual(rc, 2)
-            self.assertIn("temporarily disabled: see issue #423", err.getvalue())
+        env = {k: v for k, v in os.environ.items() if k != wd.EXPERIMENTAL_ENV_VAR}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(wd, "EXPERIMENTAL_FLAG_FILE", "/nonexistent/whole-disk-experimental"):
+            self.assertFalse(wd.is_experimental_enabled())
+            with self.assertRaisesRegex(wd.Refusal, "temporarily disabled: see issue #423"):
+                wd.require_enabled()
+            for argv in (["plan"], ["move", "--dry-run"], ["claim", "--dry-run"], ["initramfs"],
+                         ["thaw"]):
+                err = io.StringIO()
+                with self.subTest(argv=argv), contextlib.redirect_stderr(err):
+                    rc = wd.main(argv)
+                self.assertEqual(rc, 2)
+                self.assertIn("temporarily disabled: see issue #423", err.getvalue())
+
+    def test_experimental_opt_in_enables_commands(self):
+        with tempfile.TemporaryDirectory() as d:
+            flag = os.path.join(d, "whole-disk-experimental")
+            env_clean = {k: v for k, v in os.environ.items() if k != wd.EXPERIMENTAL_ENV_VAR}
+            with mock.patch.dict(os.environ, env_clean, clear=True), \
+                    mock.patch.object(wd, "EXPERIMENTAL_FLAG_FILE", flag):
+                os.environ[wd.EXPERIMENTAL_ENV_VAR] = "0"
+                self.assertFalse(wd.is_experimental_enabled())
+                with self.assertRaisesRegex(wd.Refusal, "temporarily disabled: see issue #423"):
+                    wd.require_enabled()
+
+                os.environ[wd.EXPERIMENTAL_ENV_VAR] = "1"
+                self.assertTrue(wd.is_experimental_enabled())
+                wd.require_enabled()
+                for subcmd, handler in (("plan", "cmd_plan"), ("move", "cmd_move"),
+                                        ("claim", "cmd_claim"), ("initramfs", "cmd_initramfs")):
+                    err = io.StringIO()
+                    with mock.patch.object(wd, handler, return_value=0) as m, \
+                            mock.patch.object(wd, "reservation_locked",
+                                              return_value=contextlib.nullcontext()), \
+                            contextlib.redirect_stderr(err):
+                        argv = [subcmd] if subcmd == "plan" else [subcmd, "--dry-run"]
+                        self.assertEqual(wd.main(argv), 0)
+                        m.assert_called_once()
+                    self.assertIn("experimental whole-disk mode enabled (issue #423", err.getvalue())
+
+                del os.environ[wd.EXPERIMENTAL_ENV_VAR]
+                self.assertFalse(wd.is_experimental_enabled())
+                os.mkdir(flag)
+                self.assertFalse(wd.is_experimental_enabled())
+                os.rmdir(flag)
+                with open(flag, "w") as f:
+                    f.write("1\n")
+                self.assertTrue(wd.is_experimental_enabled())
+                wd.require_enabled()
+                for subcmd, handler in (("plan", "cmd_plan"), ("move", "cmd_move"),
+                                        ("claim", "cmd_claim"), ("initramfs", "cmd_initramfs")):
+                    err = io.StringIO()
+                    with mock.patch.object(wd, handler, return_value=0) as m, \
+                            mock.patch.object(wd, "reservation_locked",
+                                              return_value=contextlib.nullcontext()), \
+                            contextlib.redirect_stderr(err):
+                        argv = [subcmd] if subcmd == "plan" else [subcmd, "--dry-run"]
+                        self.assertEqual(wd.main(argv), 0)
+                        m.assert_called_once()
+                    self.assertIn("experimental whole-disk mode enabled (issue #423", err.getvalue())
+                os.unlink(flag)
+                self.assertFalse(wd.is_experimental_enabled())
 
 
 class EncryptedRoot(unittest.TestCase):
@@ -2967,6 +3121,203 @@ class EncryptedRoot(unittest.TestCase):
             self.assertNotIn("copied as it is", wd.plan_lines(plan)[-1])
         finally:
             wd.MOVED = saved
+
+
+class J715PreflightScript(unittest.TestCase):
+    SCRIPT = os.path.join(HERE, "..", "tools", "whole-disk", "j715-1tr-preflight.sh")
+
+    def test_bash_syntax_and_recovery_tool_constraints(self):
+        subprocess.run(["bash", "-n", self.SCRIPT], check=True)
+        with open(self.SCRIPT) as f:
+            lines = [line for line in f if not line.lstrip().startswith("#")]
+        code = "\n".join(lines)
+        for forbidden in ("declare -A", "mapfile", "readarray", "${", "shasum", "dirname"):
+            if forbidden == "${":
+                self.assertIsNone(re.search(r"\$\{[A-Za-z_][A-Za-z0-9_]*[,^]{2}", code))
+            else:
+                self.assertNotIn(forbidden, code)
+        for cmd in ("cat", "grep", "cmp", "mkdir", "tr"):
+            self.assertIsNone(re.search(rf"(?<![A-Za-z0-9_.-]){cmd}\s+", code),
+                              f"forbidden non-Recovery command {cmd!r}")
+
+    def run_preflight(self, *, paired=True, has_owner=True, recovery_type="PersonalRecovery",
+                      fmm_token=False, al_status="activation_lock_disabled",
+                      have_log=True, install_log_text="install line 1\ninstall line 2\n"):
+        with tempfile.TemporaryDirectory() as d:
+            bindir = os.path.join(d, "bin")
+            os.makedirs(bindir)
+            for tool in ("sed", "tee", "date", "awk"):
+                real = shutil.which(tool)
+                self.assertIsNotNone(real)
+                os.symlink(real, os.path.join(bindir, tool))
+            # Provide stub macOS Recovery tools using Python in the stub files.
+            vol = os.path.join(d, "Volumes", "Aurora")
+            os.makedirs(os.path.join(vol, "Aurora", "Recovery", "InstallData"))
+            group_uuid = "0E3F2FC4-18DE-42ED-955F-2CF407EB27E2"
+            data_uuid = "0E3F2FC4-18DE-42ED-955F-2CF407EB27E2"
+            sys_uuid = "A4514508-89A3-43F3-8DF8-0F6950D2FA3E"
+            with open(os.path.join(vol, "Aurora", "Recovery", "InstallData", "install-config.json"),
+                      "w") as f:
+                json.dump({"groupUUID": group_uuid, "systemUUID": sys_uuid}, f)
+            with open(os.path.join(vol, "Aurora", "Recovery", "account-target.json"), "w") as f:
+                json.dump({"target": {"groupUUID": group_uuid, "dataUUID": data_uuid}}, f)
+
+            info_plist = os.path.join(d, "info.plist")
+            with open(info_plist, "wb") as f:
+                plistlib.dump({"APFSContainerReference": "disk4", "APFSVolumeGroupID": group_uuid}, f)
+
+            users = []
+            users.append({
+                "APFSCryptoUserUUID": "99999999-1111-4222-8333-444444444444",
+                "APFSCryptoUserType": "LocalOpenDirectory",
+                "VolumeOwner": has_owner,
+            })
+            if recovery_type is not None:
+                users.append({
+                    "APFSCryptoUserUUID": "EBC6C064-0000-11AA-AA11-00306543ECAC",
+                    "APFSCryptoUserType": recovery_type,
+                    "VolumeOwner": False,
+                })
+            users_plist = os.path.join(d, "users.plist")
+            with open(users_plist, "wb") as f:
+                plistlib.dump({"Users": users}, f)
+
+            nvram_plist = os.path.join(d, "nvram.plist")
+            nvram_data = {"boot-args": ""}
+            if fmm_token:
+                nvram_data["fmm-mobileme-token-FMM"] = b"\x01"
+            with open(nvram_plist, "wb") as f:
+                plistlib.dump(nvram_data, f)
+
+            hw_plist = os.path.join(d, "hw.plist")
+            hw_items = [{}] if al_status is None else [{"activation_lock_status": al_status}]
+            with open(hw_plist, "wb") as f:
+                plistlib.dump([{"_items": hw_items}], f)
+
+            ilog = os.path.join(d, "install.log")
+            with open(ilog, "w") as f:
+                f.write(install_log_text)
+
+            bputil_out = (
+                f"Operating on Volume Group UUID {group_uuid}\n"
+                f"Current OS environment: {'one true recoveryOS' if paired else 'macOS'}\n"
+                f"Volume Group UUID (VUID): {group_uuid}\n"
+                f"OS Pairing Status: {'Paired' if paired else 'Unpaired'}\n"
+                "Kernel CTRR Status: Disabled\n"
+            )
+
+            def write_stub(name, body):
+                path = os.path.join(bindir, name)
+                with open(path, "w") as f:
+                    f.write(body)
+                os.chmod(path, 0o755)
+
+            write_stub("bputil", f"#!/bin/bash\ncat <<'EOF'\n{bputil_out}EOF\n")
+            write_stub("diskutil", f"""#!{sys.executable}
+import sys
+args = sys.argv[1:]
+if args[:2] == ["info", "-plist"]:
+    with open({info_plist!r}, "rb") as f:
+        sys.stdout.buffer.write(f.read())
+elif args[:3] == ["apfs", "listUsers", "-plist"]:
+    with open({users_plist!r}, "rb") as f:
+        sys.stdout.buffer.write(f.read())
+else:
+    sys.exit(1)
+""")
+            write_stub("nvram", f"""#!{sys.executable}
+import sys
+with open({nvram_plist!r}, "rb") as f:
+    sys.stdout.buffer.write(f.read())
+""")
+            write_stub("system_profiler", f"""#!{sys.executable}
+import sys
+with open({hw_plist!r}, "rb") as f:
+    sys.stdout.buffer.write(f.read())
+""")
+            write_stub("md5", f"""#!{sys.executable}
+import hashlib, sys
+path = sys.argv[-1]
+with open(path, "rb") as f:
+    print(hashlib.md5(f.read()).hexdigest())
+""")
+            write_stub("plutil", f"""#!{sys.executable}
+import json, plistlib, sys
+# Minimal plutil -extract <keypath> raw [-expect <type>] -o - <file>
+args = sys.argv[1:]
+if args[0] != "-extract":
+    sys.exit(1)
+keypath = args[1]
+src = args[-1]
+with open(src, "rb") as f:
+    raw = f.read()
+try:
+    obj = plistlib.loads(raw)
+except Exception:
+    obj = json.loads(raw.decode())
+cur = obj
+for part in keypath.split("."):
+    if isinstance(cur, list):
+        cur = cur[int(part)]
+    elif isinstance(cur, dict):
+        cur = cur[part]
+    else:
+        sys.exit(1)
+if isinstance(cur, list):
+    print(len(cur))
+elif isinstance(cur, bool):
+    print("true" if cur else "false")
+else:
+    print(cur)
+""")
+            if have_log:
+                write_stub("log", "#!/bin/bash\necho '2026-12-23 KeyRecoveryAssistant: sample line'\necho '2026-12-23 storagekitd: sample line'\n")
+
+            out_log = os.path.join(d, "preflight.log")
+            result = subprocess.run(
+                ["/bin/bash", self.SCRIPT, "--volume", vol, "--log", out_log,
+                 "--install-log", ilog],
+                env={"PATH": bindir, "TMPDIR": d, "HOME": d},
+                capture_output=True, text=True)
+            with open(out_log) as f:
+                log_text = f.read()
+            return result.returncode, result.stdout + result.stderr, log_text
+
+    def test_preflight_mock_fixtures(self):
+        rc, out, log_text = self.run_preflight()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("RESULT: READY", out)
+        self.assertIn("Paired 1TR (bputil -d -v):             PASS", log_text)
+        self.assertIn("Local APFS VolumeOwner:                PASS", log_text)
+        self.assertIn("FileVault PRK / iCloudRecovery:        PASS", log_text)
+        self.assertIn("Find My / Activation Lock off:         PASS", log_text)
+        self.assertIn("KeyRecoveryAssistant: sample line", log_text)
+        self.assertIn("install line 1", log_text)
+
+        rc, out, _ = self.run_preflight(recovery_type="iCloudRecovery")
+        self.assertEqual(rc, 0, out)
+
+        rc, out, _ = self.run_preflight(recovery_type=None)
+        self.assertEqual(rc, 1)
+        self.assertIn("Local APFS VolumeOwner:                PASS", out)
+        self.assertIn("FileVault PRK / iCloudRecovery:        FAIL", out)
+
+        rc, out, _ = self.run_preflight(paired=False)
+        self.assertEqual(rc, 1)
+        self.assertIn("Paired 1TR (bputil -d -v):             FAIL", out)
+
+        rc, out, _ = self.run_preflight(has_owner=False)
+        self.assertEqual(rc, 1)
+        self.assertIn("Local APFS VolumeOwner:                FAIL", out)
+
+        for kw in ({"fmm_token": True}, {"al_status": "activation_lock_enabled"}, {"al_status": None}):
+            rc, out, _ = self.run_preflight(**kw)
+            self.assertEqual(rc, 1)
+            self.assertIn("Find My / Activation Lock off:         FAIL", out)
+
+        rc, out, _ = self.run_preflight(have_log=False)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("'log' tool unavailable", out)
 
 
 if __name__ == "__main__":

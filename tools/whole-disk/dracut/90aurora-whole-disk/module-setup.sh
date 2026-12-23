@@ -30,7 +30,7 @@ depends() {
 }
 
 installkernel() {
-  hostonly='' instmods vfat nls_cp437 nls_iso8859-1 btrfs ext4 nvme-apple
+  hostonly='' instmods vfat nls_cp437 nls_ascii nls_iso8859-1 btrfs ext4 nvme-apple
 }
 
 install() {
@@ -69,6 +69,10 @@ install() {
   inst_simple "$libdir/apfs_ro.py" || return 1
   if [[ -f $libdir/product ]]; then
     inst_simple "$libdir/product" || return 1
+  fi
+  local experimental=${AURORA_WHOLE_DISK_EXPERIMENTAL_FILE:-/etc/aurora/whole-disk-experimental}
+  if [[ -f $experimental ]]; then
+    inst_simple "$experimental" /etc/aurora/whole-disk-experimental || return 1
   fi
   inst_hook pre-udev 20 "$moddir/aurora-whole-disk-initramfs.sh"
   inst_hook pre-mount 20 "$moddir/aurora-whole-disk-initramfs.sh"

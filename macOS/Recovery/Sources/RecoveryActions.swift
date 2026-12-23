@@ -1284,12 +1284,12 @@ extension RecoveryActions {
       print("Aura \(arguments[0]) \(arguments[1]) for the next boot.")
     case ["finish-recovery-account"]:
       try finishRecoveryAccountCommand()
-    case ["remove-macos"], ["remove-macos", "--dry-run"]:
-      try removeMacOS(dryRun: arguments.count == 2)
+    case _ where arguments.first == "remove-macos":
+      try removeMacOS(arguments: Array(arguments.dropFirst()))
     default:
       throw RecoveryFailure(
         message:
-          "Usage: aura [recover | recovery-status | finish-recovery-account | debug on/off | proxy on/off | remove-macos [--dry-run]]"
+          "Usage: aura [recover | recovery-status | finish-recovery-account | debug on/off | proxy on/off | remove-macos [--dry-run] [--accept-recovery-lockout-risk] [--accept-missing-recovery-key]]"
       )
     }
   }

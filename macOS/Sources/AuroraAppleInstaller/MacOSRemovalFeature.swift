@@ -4,5 +4,9 @@
 ///
 /// Keep this off until issue #423 is fixed and verified on hardware.
 public enum MacOSRemovalFeature {
-  public static let isEnabled = false
+  #if AURORA_EXPERIMENTAL_WHOLE_DISK
+    public static let isEnabled = true
+  #else
+    public static let isEnabled = false
+  #endif
 }

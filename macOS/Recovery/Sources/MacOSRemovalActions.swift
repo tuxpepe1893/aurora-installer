@@ -138,7 +138,9 @@ extension RecoveryActions {
 
   /// Reads the live stub metadata, Preboot recovery plists and APFS crypto
   /// users, and enforces `MacOSRemoval.requireRecoveryReady`.
-  private static func verifyRecoveryReadiness(_ owner: RecoveryAccountRecord) throws {
+  private static func verifyRecoveryReadiness(
+    _ owner: RecoveryAccountRecord, acceptMissingRecoveryKey: Bool = false
+  ) throws -> RecoveryReadinessResult {
     let core = volume.appendingPathComponent("System/Library/CoreServices", isDirectory: true)
     let hasInstallMarker = try entryExists(volume.appendingPathComponent(".IAPhysicalMedia"))
     let hasSystemVersion = try entryExists(core.appendingPathComponent("SystemVersion.plist"))
@@ -184,8 +186,9 @@ extension RecoveryActions {
       hasSystemVersion: hasSystemVersion,
       hasDisabledSystemVersion: hasDisabledSystemVersion,
       missingPrebootFiles: missing)
-    try MacOSRemoval.requireRecoveryReady(
-      readiness, owner: owner.username, generatedUID: owner.generatedUID, usersPlist: usersPlist)
+    return try MacOSRemoval.requireRecoveryReady(
+      readiness, owner: owner.username, generatedUID: owner.generatedUID, usersPlist: usersPlist,
+      acceptMissingRecoveryKey: acceptMissingRecoveryKey)
   }
 
   /// The journal holds what the deletion was about to do; only root may
@@ -243,9 +246,16 @@ extension RecoveryActions {
     let installation: WholeDiskInstallation
     let plan: MacOSRemovalPlan
     let owner: RecoveryAccountRecord
+    let options: MacOSRemovalOptions
+    let waivedMissingRecoveryKey: Bool
     var text: String {
-      MacOSRemoval.describe(plan)
+      var summary =
+        MacOSRemoval.describe(plan)
         + "\nOwner for future startup changes: \(owner.username) (verified volume owner of \(RecoveryActions.volumeName))."
+      if waivedMissingRecoveryKey {
+        summary += "\n\n" + MacOSRemoval.missingRecoveryKeyWarning
+      }
+      return summary
     }
   }
 
@@ -258,8 +268,10 @@ extension RecoveryActions {
   /// Every check before the confirmation, shared by `aura remove-macos` and
   /// Utilities → Remove macOS…. Throws `MacOSRemovalNeedsOwner` when the owner
   /// step comes first.
-  static func prepareMacOSRemoval(dryRun: Bool = false) throws -> MacOSRemovalPreparation {
-    try MacOSRemoval.requireEnabled()
+  static func prepareMacOSRemoval(
+    dryRun: Bool = false, options: MacOSRemovalOptions = MacOSRemovalOptions()
+  ) throws -> MacOSRemovalPreparation {
+    try MacOSRemoval.requireEnabled(options)
     try recoveryOnly()
     _ = try installed()
     // Paired Recovery of this installation: after removal it is the Mac's
@@ -272,18 +284,24 @@ extension RecoveryActions {
     if let resumed = try resumeWholeDiskRemoval(installation, dryRun: dryRun) {
       return .resumed(resumed)
     }
-    let owner = try verifiedWholeDiskOwner()
+    let (owner, readiness) = try verifiedWholeDiskOwner(options: options)
     let plan = try MacOSRemoval.plan(try readWholeDisk(), installation: installation)
-    return .review(MacOSRemovalReview(installation: installation, plan: plan, owner: owner))
+    return .review(
+      MacOSRemovalReview(
+        installation: installation, plan: plan, owner: owner, options: options,
+        waivedMissingRecoveryKey: readiness.waivedMissingRecoveryKey))
   }
 
-  private static func verifiedWholeDiskOwner() throws -> RecoveryAccountRecord {
+  private static func verifiedWholeDiskOwner(options: MacOSRemovalOptions) throws
+    -> (RecoveryAccountRecord, RecoveryReadinessResult)
+  {
     _ = try installed()
     try check(
       pendingStage1Update() == nil,
       "A startup software update is waiting. Open Aurora Installer to finish it first.")
     let owner = try wholeDiskOwner()
-    try verifyRecoveryReadiness(owner)
+    let readiness = try verifyRecoveryReadiness(
+      owner, acceptMissingRecoveryKey: options.acceptMissingRecoveryKey)
     try check(
       try targetIsDefaultBoot(),
       "Choose \(volumeName) as the startup disk first (Apple menu → Startup Disk), so the Mac starts Aurora without macOS. macOS was not removed."
@@ -292,7 +310,7 @@ extension RecoveryActions {
       !(try findMyEnabled()),
       "Find My is on for this Mac. Turn it off in macOS (System Settings → your name → iCloud → Find My Mac) or remove this Mac at icloud.com/find first: once macOS is gone, restoring this Mac would need that Apple Account. macOS was not removed."
     )
-    return owner
+    return (owner, readiness)
   }
 
   /// Deletes the reviewed macOS container. The phrase and the owner's password
@@ -300,7 +318,7 @@ extension RecoveryActions {
   static func performMacOSRemoval(_ review: MacOSRemovalReview, phrase: String, password: Data)
     throws -> String
   {
-    try MacOSRemoval.requireEnabled()
+    try MacOSRemoval.requireEnabled(review.options)
     guard MacOSRemoval.confirms(phrase) else {
       throw RecoveryFailure(message: "The confirmation didn’t match. macOS was not removed.")
     }
@@ -309,8 +327,10 @@ extension RecoveryActions {
     try recoveryOnly()
     try requireEnrollmentEnvironment()
     let installation = try wholeDiskInstallation()
+    let (currentOwner, currentReadiness) = try verifiedWholeDiskOwner(options: review.options)
     try check(
-      try installation == review.installation && verifiedWholeDiskOwner() == review.owner,
+      installation == review.installation && currentOwner == review.owner
+        && !(currentReadiness.waivedMissingRecoveryKey && !review.waivedMissingRecoveryKey),
       "The installation or its owner changed during review. macOS was not removed.")
     try verifyOwnerPassword(review.owner, password)
     let plan = review.plan
@@ -359,14 +379,29 @@ extension RecoveryActions {
       "macOS was removed. Restart into Aurora; it adds the freed space to Linux on its next start (or run `sudo aurora-whole-disk claim`)."
   }
 
-  static func removeMacOS(dryRun: Bool) throws {
-    try MacOSRemoval.requireEnabled()
+  static func removeMacOS(arguments: [String]) throws {
+    let parsed = try MacOSRemoval.parseCLIArguments(arguments)
+    try removeMacOS(dryRun: parsed.dryRun, options: parsed.options)
+  }
+
+  static func removeMacOS(
+    dryRun: Bool, options: MacOSRemovalOptions = MacOSRemovalOptions()
+  ) throws {
+    try MacOSRemoval.requireEnabled(options)
     let review: MacOSRemovalReview
-    switch try prepareMacOSRemoval(dryRun: dryRun) {
+    switch try prepareMacOSRemoval(dryRun: dryRun, options: options) {
     case .resumed(let message):
       print(message)
       return
     case .review(let value): review = value
+    }
+    if review.waivedMissingRecoveryKey {
+      InstallerLog.shared.append(
+        "Remove macOS: waiving missing PersonalRecovery/iCloudRecovery key check under explicit opt-in (--accept-missing-recovery-key).",
+        level: .warning)
+    }
+    if MacOSRemoval.isEnabled || options.acceptRecoveryLockoutRisk {
+      print(MacOSRemoval.experimentalWarning + "\n")
     }
     print(review.text)
     if dryRun {

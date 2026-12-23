@@ -174,6 +174,19 @@ struct WholeDiskRecoveryReadiness: Equatable {
   let missingPrebootFiles: [String]
 }
 
+struct MacOSRemovalOptions: Equatable {
+  /// Explicit CLI opt-in to bypass the #423 feature gate on non-experimental builds.
+  var acceptRecoveryLockoutRisk = false
+  /// Explicit CLI opt-in to waive a missing PersonalRecovery / iCloudRecovery
+  /// FileVault record on the startup Data volume while keeping all other
+  /// ownership, metadata, Activation Lock, and confirmation checks enforced.
+  var acceptMissingRecoveryKey = false
+}
+
+struct RecoveryReadinessResult: Equatable {
+  let waivedMissingRecoveryKey: Bool
+}
+
 enum MacOSRemoval {
   /// Feature gate: Remove macOS is off by default until #423 is fixed and
   /// verified on hardware. Shared with the installer's Single Boot presentation.
@@ -181,9 +194,51 @@ enum MacOSRemoval {
   static let disabledIssueURL = "https://github.com/aurora-silicon/aurora-installer/issues/423"
   static let disabledMessage =
     "Remove macOS is temporarily disabled: see issue #423 (\(disabledIssueURL)). macOS was not removed."
+  static let experimentalWarning =
+    """
+    EXPERIMENTAL WHOLE-DISK MODE (issue #423): Removing macOS is still unproven on all hardware (\(disabledIssueURL)). Keep a backup first. To return to macOS later, a DFU erase and restore is required.
+    """
+  static let missingRecoveryKeyWarning =
+    """
+    WARNING — PAIRED 1TR LOCKOUT RISK (issue #423):
+      This installation's Data volume has no PersonalRecovery or iCloudRecovery FileVault recovery record, and --accept-missing-recovery-key waived that check.
+      Real-hardware tests showed that deleting macOS without a FileVault recovery key can leave paired 1TR (Options → Utilities → Terminal) locked at Recovery Assistant's "Your Mac has no volumes to recover." screen with only Erase Mac available, preventing future bputil/kmutil startup-security changes.
+      System Recovery / DFU restore notice: if paired 1TR locks out, use Apple System Recovery (if available) or perform a DFU erase and restore from another Mac (Finder / Apple Configurator) or Linux (idevicerestore -e -R), which erases the Mac including Aurora.
+    """
 
-  static func requireEnabled() throws {
-    guard isEnabled else { throw MacOSRemovalRefusal(message: disabledMessage) }
+  static func requireEnabled(_ options: MacOSRemovalOptions = MacOSRemovalOptions()) throws {
+    guard isEnabled || options.acceptRecoveryLockoutRisk else {
+      throw MacOSRemovalRefusal(message: disabledMessage)
+    }
+  }
+
+  static func parseCLIArguments(_ arguments: [String]) throws
+    -> (dryRun: Bool, options: MacOSRemovalOptions)
+  {
+    let usage =
+      "Usage: aura remove-macos [--dry-run] [--accept-recovery-lockout-risk] [--accept-missing-recovery-key]"
+    var dryRun = false
+    var options = MacOSRemovalOptions()
+    for argument in arguments {
+      switch argument {
+      case "--dry-run":
+        guard !dryRun else { throw MacOSRemovalRefusal(message: usage) }
+        dryRun = true
+      case "--accept-recovery-lockout-risk":
+        guard !options.acceptRecoveryLockoutRisk else {
+          throw MacOSRemovalRefusal(message: usage)
+        }
+        options.acceptRecoveryLockoutRisk = true
+      case "--accept-missing-recovery-key":
+        guard !options.acceptMissingRecoveryKey else {
+          throw MacOSRemovalRefusal(message: usage)
+        }
+        options.acceptMissingRecoveryKey = true
+      default:
+        throw MacOSRemovalRefusal(message: usage)
+      }
+    }
+    return (dryRun, options)
   }
 
   /// Preboot recovery metadata files expected under `Preboot/<group>/var/db/`.
@@ -315,10 +370,11 @@ enum MacOSRemoval {
 
   /// Necessary metadata checks only. Keep the separate release gate in place
   /// until standalone Recovery has been demonstrated on hardware.
+  @discardableResult
   static func requireRecoveryReady(
     _ readiness: WholeDiskRecoveryReadiness, owner: String, generatedUID: String,
-    usersPlist: [String: Any]
-  ) throws {
+    usersPlist: [String: Any], acceptMissingRecoveryKey: Bool = false
+  ) throws -> RecoveryReadinessResult {
     if readiness.hasInstallMarker || !readiness.hasSystemVersion
       || readiness.hasDisabledSystemVersion
     {
@@ -346,12 +402,16 @@ enum MacOSRemoval {
           "\(owner) is not listed as an APFS volume owner of this installation’s Data volume. Authorize \(owner) in Startup Disk first. macOS was not removed."
       )
     }
-    guard records.hasRecoveryRecord else {
-      throw MacOSRemovalRefusal(
-        message:
-          "This installation’s Data volume has no recognized personal or iCloud FileVault recovery record. Removing macOS could leave only Erase Mac in Recovery Assistant and prevent future startup security changes. macOS was not removed."
-      )
+    if !records.hasRecoveryRecord {
+      guard acceptMissingRecoveryKey else {
+        throw MacOSRemovalRefusal(
+          message:
+            "This installation’s Data volume has no recognized personal or iCloud FileVault recovery record. Removing macOS could leave only Erase Mac in Recovery Assistant and prevent future startup security changes. macOS was not removed."
+        )
+      }
+      return RecoveryReadinessResult(waivedMissingRecoveryKey: true)
     }
+    return RecoveryReadinessResult(waivedMissingRecoveryKey: false)
   }
 
   static func plan(_ layout: WholeDiskLayout, installation: WholeDiskInstallation) throws

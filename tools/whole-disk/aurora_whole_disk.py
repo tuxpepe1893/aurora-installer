@@ -3229,10 +3229,24 @@ DISABLED_ISSUE_URL = "https://github.com/aurora-silicon/aurora-installer/issues/
 DISABLED_MESSAGE = (
     f"Remove macOS is temporarily disabled: see issue #423 ({DISABLED_ISSUE_URL})."
 )
+EXPERIMENTAL_WARNING = (
+    f"WARNING: experimental whole-disk mode enabled (issue #423: {DISABLED_ISSUE_URL}). "
+    "Paired 1TR lockout risk remains unproven on all hardware; DFU erase and restore may be required."
+)
+EXPERIMENTAL_FLAG_FILE = "/etc/aurora/whole-disk-experimental"
+EXPERIMENTAL_ENV_VAR = "AURORA_WHOLE_DISK_EXPERIMENTAL"
+
+
+def is_experimental_enabled():
+    return (
+        REMOVE_MACOS_ENABLED
+        or os.environ.get(EXPERIMENTAL_ENV_VAR) == "1"
+        or os.path.isfile(EXPERIMENTAL_FLAG_FILE)
+    )
 
 
 def require_enabled():
-    if not REMOVE_MACOS_ENABLED:
+    if not is_experimental_enabled():
         raise Refusal(DISABLED_MESSAGE)
 
 
@@ -3268,6 +3282,8 @@ def main(argv=None):
     a = ap.parse_args(argv)
     try:
         require_enabled()
+        if not REMOVE_MACOS_ENABLED and a.cmd != "thaw":
+            print(f"aurora-whole-disk: {EXPERIMENTAL_WARNING}", file=sys.stderr)
         if a.cmd in ("plan", "thaw"):
             return {"plan": cmd_plan, "thaw": cmd_thaw}[a.cmd](a)
         # Finishing a LUKS grow is already serialized under disk_locked and

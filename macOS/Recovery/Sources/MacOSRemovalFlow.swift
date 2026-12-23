@@ -68,8 +68,11 @@ final class MacOSRemovalFlow {
     let alert = NSAlert()
     alert.alertStyle = .critical
     alert.messageText = "Remove macOS and give Aurora the whole disk?"
-    alert.informativeText =
-      review.text + "\n\n" + MacOSRemoval.consequences(owner: owner)
+    var details = review.text + "\n\n" + MacOSRemoval.consequences(owner: owner)
+    if MacOSRemoval.isEnabled {
+      details += "\n\n" + MacOSRemoval.experimentalWarning
+    }
+    alert.informativeText = details
     let width: CGFloat = 380
     let box = NSView(frame: NSRect(x: 0, y: 0, width: width, height: 96))
     let label = NSTextField(

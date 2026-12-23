@@ -976,9 +976,90 @@ import Foundation
       _ = try MacOSRemoval.resume(journal: roundTrip, installation: installation, now: half)
     }
 
-    precondition(!MacOSRemoval.isEnabled)
+    #if AURORA_EXPERIMENTAL_WHOLE_DISK
+      precondition(MacOSRemoval.isEnabled)
+      try MacOSRemoval.requireEnabled()
+    #else
+      precondition(!MacOSRemoval.isEnabled)
+      refused("temporarily disabled: see issue #423") { try MacOSRemoval.requireEnabled() }
+      refused("temporarily disabled: see issue #423") {
+        try MacOSRemoval.requireEnabled(MacOSRemovalOptions(acceptMissingRecoveryKey: true))
+      }
+    #endif
     precondition(MacOSRemoval.disabledMessage.contains("temporarily disabled: see issue #423"))
-    refused("temporarily disabled: see issue #423") { try MacOSRemoval.requireEnabled() }
+    try MacOSRemoval.requireEnabled(MacOSRemovalOptions(acceptRecoveryLockoutRisk: true))
+
+    // Explicit opt-in can waive only the missing FileVault recovery key check
+    // while keeping every other readiness and ownership safety gate enforced.
+    let prkPresent = try MacOSRemoval.requireRecoveryReady(
+      readyStub, owner: "aurora-owner", generatedUID: ownerGUID, usersPlist: ownerAndPRKUsers,
+      acceptMissingRecoveryKey: true)
+    precondition(!prkPresent.waivedMissingRecoveryKey)
+    let waived = try MacOSRemoval.requireRecoveryReady(
+      readyStub, owner: "aurora-owner", generatedUID: ownerGUID, usersPlist: ownerOnlyUsers,
+      acceptMissingRecoveryKey: true)
+    precondition(waived.waivedMissingRecoveryKey)
+    refused("still marked as installing") {
+      _ = try MacOSRemoval.requireRecoveryReady(
+        WholeDiskRecoveryReadiness(
+          hasInstallMarker: true, hasSystemVersion: true, hasDisabledSystemVersion: false,
+          missingPrebootFiles: []),
+        owner: "aurora-owner", generatedUID: ownerGUID, usersPlist: ownerOnlyUsers,
+        acceptMissingRecoveryKey: true)
+    }
+    refused("Preboot recovery metadata is incomplete") {
+      _ = try MacOSRemoval.requireRecoveryReady(
+        WholeDiskRecoveryReadiness(
+          hasInstallMarker: false, hasSystemVersion: true, hasDisabledSystemVersion: false,
+          missingPrebootFiles: ["secureaccesstoken.plist"]),
+        owner: "aurora-owner", generatedUID: ownerGUID, usersPlist: ownerOnlyUsers,
+        acceptMissingRecoveryKey: true)
+    }
+    refused("not listed as an APFS volume owner") {
+      _ = try MacOSRemoval.requireRecoveryReady(
+        readyStub, owner: "aurora-owner", generatedUID: ownerGUID,
+        usersPlist: [
+          "Users": [
+            [
+              "APFSCryptoUserUUID": ownerGUID, "APFSCryptoUserType": "LocalOpenDirectory",
+              "VolumeOwner": false,
+            ]
+          ]
+        ],
+        acceptMissingRecoveryKey: true)
+    }
+    refused("incomplete or ambiguous") {
+      _ = try MacOSRemoval.requireRecoveryReady(
+        readyStub, owner: "aurora-owner", generatedUID: ownerGUID, usersPlist: ["Users": []],
+        acceptMissingRecoveryKey: true)
+    }
+
+    precondition(MacOSRemoval.missingRecoveryKeyWarning.contains("#423"))
+    precondition(MacOSRemoval.missingRecoveryKeyWarning.contains("PAIRED 1TR LOCKOUT RISK"))
+    precondition(MacOSRemoval.missingRecoveryKeyWarning.contains("Erase Mac"))
+    precondition(MacOSRemoval.missingRecoveryKeyWarning.contains("System Recovery"))
+    precondition(MacOSRemoval.missingRecoveryKeyWarning.contains("DFU"))
+    precondition(MacOSRemoval.experimentalWarning.contains("#423"))
+
+    let parsedDefault = try MacOSRemoval.parseCLIArguments([])
+    precondition(!parsedDefault.dryRun && parsedDefault.options == MacOSRemovalOptions())
+    let parsedAll = try MacOSRemoval.parseCLIArguments([
+      "--dry-run", "--accept-recovery-lockout-risk", "--accept-missing-recovery-key",
+    ])
+    precondition(
+      parsedAll.dryRun
+        && parsedAll.options
+          == MacOSRemovalOptions(
+            acceptRecoveryLockoutRisk: true, acceptMissingRecoveryKey: true))
+    for badArgs in [
+      ["--unknown"],
+      ["--dry-run", "--dry-run"],
+      ["--accept-recovery-lockout-risk", "--accept-recovery-lockout-risk"],
+      ["--accept-missing-recovery-key", "--accept-missing-recovery-key"],
+      ["extra"],
+    ] {
+      refused("Usage: aura remove-macos") { _ = try MacOSRemoval.parseCLIArguments(badArgs) }
+    }
     precondition(MacOSRemoval.phrase == "remove macos and all its data")
     precondition(MacOSRemoval.confirms("remove macos and all its data"))
     precondition(MacOSRemoval.confirms("  remove macos and all its data "))
