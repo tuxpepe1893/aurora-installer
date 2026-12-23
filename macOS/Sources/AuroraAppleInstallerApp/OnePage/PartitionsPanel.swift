@@ -37,7 +37,7 @@ struct PartitionsPanel: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: Space.s) {
-      Text(PlainLanguage.partitionsSubtitle)
+      Text(layout.subtitle)
         .font(InstallerTheme.body)
         .foregroundStyle(flavour.palette.secondaryText.color)
         .fixedSize(horizontal: false, vertical: true)
@@ -45,13 +45,18 @@ struct PartitionsPanel: View {
       PartitionSectionTitle(
         text: PlainLanguage.partitionsTitle, trailing: PlainLanguage.bytes(layout.totalBytes))
       VStack(spacing: 0) {
-        ForEach(Array(layout.rows.enumerated()), id: \.element.id) { index, row in
+        ForEach(Array(layout.entries.enumerated()), id: \.element.id) { index, entry in
           if index > 0 { Divider().padding(.leading, 52) }
-          PartitionRowView(
-            row: row, enabled: enabled, onShrink: onShrink, onErase: onErase, onReset: onReset,
-            onUpdateBootLoader: onUpdateBootLoader, onOpenStartupDisk: onOpenStartupDisk
-          )
-          .zIndex(row.id == menuPreviewRow ? 1 : 0)
+          switch entry {
+          case .row(let row):
+            PartitionRowView(
+              row: row, enabled: enabled, onShrink: onShrink, onErase: onErase, onReset: onReset,
+              onUpdateBootLoader: onUpdateBootLoader, onOpenStartupDisk: onOpenStartupDisk
+            )
+            .zIndex(row.id == menuPreviewRow ? 1 : 0)
+          case .free(_, let bytes, let installable):
+            FreeSpaceRowView(bytes: bytes, installable: installable)
+          }
         }
       }
       .partitionCard()
@@ -105,6 +110,37 @@ struct PartitionsPanel: View {
 }
 
 // MARK: - Rows
+
+/// Free space in the list. It has no actions: installing into it is one of
+/// the choices below.
+struct FreeSpaceRowView: View {
+  let bytes: UInt64
+  let installable: Bool
+
+  var body: some View {
+    HStack(spacing: Space.m) {
+      Image(systemName: "square.dashed")
+        .font(InstallerTheme.body)
+        .foregroundStyle(InstallerTheme.secondaryText)
+        .frame(width: 28, height: 28)
+        .accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: Space.xxs) {
+        Text(PlainLanguage.partitionsFreeSpace).font(InstallerTheme.label).lineLimit(1)
+        Text(
+          installable
+            ? PlainLanguage.bytes(bytes)
+            : "\(PlainLanguage.bytes(bytes)) · \(PlainLanguage.partitionsFreeSpaceTooSmall)"
+        )
+        .font(InstallerTheme.caption).foregroundStyle(InstallerTheme.secondaryText)
+        .monospacedDigit()
+      }
+      Spacer(minLength: 8)
+    }
+    .padding(.horizontal, Space.m)
+    .frame(minHeight: 44)
+    .accessibilityElement(children: .combine)
+  }
+}
 
 struct PartitionRowView: View {
   @Environment(\.partitionMenuPreviewRow) private var menuPreviewRow
@@ -176,10 +212,6 @@ struct PartitionRowView: View {
       .fixedSize()
       .accessibilityLabel("More actions for \(row.name)")
     case .otherLinux, .other:
-      if row.kind == .otherLinux, row.hasStartupVolume {
-        Text(PlainLanguage.partitionsNotByAurora)
-          .font(InstallerTheme.caption).foregroundStyle(InstallerTheme.secondaryText)
-      }
       eraseButton
     }
   }

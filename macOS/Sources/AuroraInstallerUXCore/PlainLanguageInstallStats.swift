@@ -15,5 +15,19 @@
     public static let installStatsPrivacyURL =
       "https://github.com/aurora-silicon/telemetry/blob/main/PRIVACY.md"
     public static let installStatsDone = "Done"
+
+    // The question at the end, when the choice above wasn't made.
+    public static let installStatsQuestionTitle = "Share how it went?"
+    public static let installStatsQuestionBody =
+      "Send Aurora an anonymous report about this install. It helps us find problems on your Mac model."
+    public static let installStatsQuestionShow = "See What’s Sent"
+    public static let installStatsQuestionShare = "Share"
+    public static let installStatsQuestionDecline = "Don’t Share"
+    /// `resultIsKnown` is false after a failure that Try again can continue.
+    public static func installStatsQuestionSheetBody(resultIsKnown: Bool) -> String {
+      "If you choose Share, the installer sends Aurora Silicon this report"
+        + (resultIsKnown ? "." : " once the installation finishes or you start over.")
+        + " It helps us see which Macs and systems people use, and where installs go wrong."
+    }
   }
 #endif

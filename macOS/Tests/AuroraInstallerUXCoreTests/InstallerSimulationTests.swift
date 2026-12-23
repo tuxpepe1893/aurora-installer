@@ -300,7 +300,8 @@
         case .existingInstall:
           guard case .existingInstallRefused = session.phase else { return XCTFail(scenario.title) }
           continue
-        case .partitions, .partitionsFreeAfterMacOS, .partitionsTwoMacOS, .partitionsNoRoom:
+        case .partitions, .partitionsFreeAfterMacOS, .partitionsTwoMacOS, .partitionsNoRoom,
+          .partitionsMovedStartupVolume:
           // Each option goes through the usual size screen and install, then
           // Recovery; Reset ends installed, with no Recovery step.
           guard case .partitions(_, let layout) = session.phase else {

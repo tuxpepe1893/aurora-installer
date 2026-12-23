@@ -359,6 +359,39 @@
         other)
     }
 
+    func testAMacOSTooFullToShrinkIsToldEverythingToFreeAtOnce() {
+      let resize = candidate(
+        kind: "resize", source: "disk0s2", length: 73 * gib, minimumContainer: 60 * gib)
+      let macOS = inventory([resize])
+      let floor = InstallerAllocationRecommendation.alignUp(
+        resize.minimumInstallBytes, unit: NativePlanRequest.allocationUnitBytes)
+      let refusal = InstallerAllocationRecommendationError.insufficientSpace(
+        requiredBytes: floor, availableBytes: floor - 2 * gib)
+      func complete(
+        _ error: InstallerAllocationRecommendationError, _ inventory: ValidatedEngineInventory,
+        free: UInt64
+      ) -> InstallerAllocationRecommendationError {
+        MacOSStagingAdmission.includingStaging(
+          error, inventory: inventory, target: nil, macOSStoreIdentifier: "disk0s2",
+          macOSFreeBytes: free, outstandingDownloadBytes: 6 * gib, stagingBytes: 12 * gib)
+      }
+      // The partition alone lacks 2 GiB; with the download and the stub stage
+      // macOS lacks 10 GiB, and freeing that much satisfies both checks.
+      XCTAssertEqual(
+        complete(refusal, macOS, free: floor + 8 * gib),
+        .insufficientSpace(requiredBytes: floor + 8 * gib, availableBytes: floor - 2 * gib))
+      // Enough free space for the stage: the partition's own shortfall stays.
+      XCTAssertEqual(complete(refusal, macOS, free: floor + 40 * gib), refusal)
+      // Freeing space in macOS doesn't grow another container or a free extent.
+      for other in [
+        candidate(kind: "resize", source: "disk0s4", length: 73 * gib, minimumContainer: 60 * gib),
+        candidate(kind: "free", source: "disk0", length: 5 * gib),
+      ] {
+        XCTAssertEqual(complete(refusal, inventory([other]), free: 0), refusal)
+      }
+      XCTAssertEqual(complete(.noEligibleCandidate, macOS, free: 0), .noEligibleCandidate)
+    }
+
     func testDecodingAnEncryptedRecoveryImageNeedsThreeCopiesAboveTheDecodeFloor() throws {
       // A 1.14 GB encrypted Recovery image.
       let recovery: UInt64 = 1_140_850_688

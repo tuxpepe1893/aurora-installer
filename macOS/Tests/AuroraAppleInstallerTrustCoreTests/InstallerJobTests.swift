@@ -479,6 +479,18 @@
       XCTAssertNil(try store.load())
     }
 
+    func testTheStatisticsRecordIsKeptBesideTheHintAndDeletedOnRequest() throws {
+      let store = PendingInstallerJobStore(directory: try workspace())
+      XCTAssertNil(try store.loadInstallStats())
+      XCTAssertNoThrow(try store.saveInstallStats(nil))
+      try store.saveInstallStats(Data("first".utf8))
+      try store.saveInstallStats(Data("second".utf8))
+      XCTAssertEqual(try store.loadInstallStats(), Data("second".utf8))
+      XCTAssertNil(try store.load())
+      try store.saveInstallStats(nil)
+      XCTAssertNil(try store.loadInstallStats())
+    }
+
     func testExactDuplicateObservesOnceWhileChangedOptionsAndOtherUIDAreRejected() throws {
       let root = try workspace()
       let work = HelperWorkState()

@@ -247,6 +247,7 @@
       XCTAssertTrue(stops.allSatisfy { $0.message.hasSuffix(": cancelled") })
       XCTAssertFalse(InstallerPerformance.isCancellation(URLError(.timedOut)))
       XCTAssertFalse(InstallerPerformance.isCancellation(PayloadPrefetchError.meteredNetwork))
+      XCTAssertFalse(InstallerPerformance.isCancellation(PayloadPrefetchError.networkUnavailable))
     }
 
     func testACancelledDownloadIsInformationAndAFailedOneAnError() throws {

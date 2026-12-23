@@ -53,7 +53,9 @@
                 onSizeChosen: { allocation = $0 },
                 opensSizePromptForPreview: screen == "allocation-editing")
               if screen == "prefetch" {
-                PrefetchStrip(state: .downloading(completed: 1_520_000_000, total: 4_280_000_000))
+                PrefetchStrip(
+                  state: .downloading(
+                    completed: 1_520_000_000, total: 4_280_000_000, metered: false))
               }
             }
           } note: {

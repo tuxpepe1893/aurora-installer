@@ -805,6 +805,8 @@
     func cancelPayloadPrefetchOnQuit()
     /// Starts the planned payload's download again after it failed.
     func restartPayloadPrefetch()
+    /// Confirms downloading the planned payload over a hotspot or metered path.
+    func approveMeteredPayloadPrefetch()
     /// What each release channel's verified catalog offers this Mac. Read
     /// only: it never records a catalog or starts a download.
     func channelAvailability() async -> [ReleaseChannel: ReleaseChannelAvailability]
@@ -819,6 +821,10 @@
     /// The answer the installed system finds, so it doesn't ask again: `nil`
     /// leaves the question to it.
     func handOverInstallStatsChoice(_ shares: Bool?)
+    /// The shared report's facts, kept with the saved installation until its
+    /// result is known. Saving `nil` deletes them.
+    func savedInstallStats() -> Data?
+    func saveInstallStats(_ record: Data?)
     /// Sends one report the person chose to share. Failure is silent.
     func sendInstallStats(_ body: Data) async
   }
@@ -941,6 +947,7 @@
     public func waitUntilPayloadVerified() async throws {}
     public func cancelPayloadPrefetch() {}
     public func restartPayloadPrefetch() {}
+    public func approveMeteredPayloadPrefetch() {}
     public func channelAvailability() async -> [ReleaseChannel: ReleaseChannelAvailability] {
       [:]
     }
@@ -950,6 +957,8 @@
     public func existingInstallationChannel(sourceIdentifier: String?) -> ReleaseChannel? { nil }
     public func installStatsFacts() -> InstallStatsFacts? { nil }
     public func handOverInstallStatsChoice(_ shares: Bool?) {}
+    public func savedInstallStats() -> Data? { nil }
+    public func saveInstallStats(_ record: Data?) {}
     public func sendInstallStats(_ body: Data) async {}
   }
 #endif

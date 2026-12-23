@@ -1386,9 +1386,52 @@
       XCTAssertEqual(session.credentialSheet.context?.helperSwitchedOff, true)
 
       await session.submit(try authorization())
-      XCTAssertEqual(environment.calls, ["ensureHelper:owner:reenable"])
+      XCTAssertEqual(
+        environment.calls, ["ensureHelper:owner:reenable", "ensureHelper:owner", "execute"])
       XCTAssertEqual(environment.resumeCount, 1)
+      XCTAssertEqual(environment.lastOperation, .retryRecoveryAuthorization)
+    }
+
+    /// A restarted Mac whose saved job waits only for the macOS password.
+    private func pausedSession(_ environment: MockInstallerEnvironment) async -> InstallerSession {
+      environment.pendingInstallation = true
+      environment.helper = HelperDisplay(status: .missing, canInstall: true)
+      environment.pendingRecoveryRetry = true
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      session.presentResumeHelperCredentials()
+      return session
+    }
+
+    func testThePasswordThatStartsTheHelperAlsoFinishesTheSavedJob() async throws {
+      let environment = MockInstallerEnvironment()
+      let session = await pausedSession(environment)
+      await session.submit(try authorization())
+      XCTAssertEqual(environment.calls, ["ensureHelper:owner", "ensureHelper:owner", "execute"])
+      XCTAssertEqual(environment.lastOperation, .retryRecoveryAuthorization)
+      XCTAssertEqual(environment.resumeCount, 1)
+      XCTAssertNil(session.credentialSheet.context)
+      XCTAssertFalse(session.isBusy)
+      XCTAssertFalse(session.canRetryRecoveryAuthorization)
+      if case .failed = session.phase { XCTFail("The saved job stopped: \(session.phase)") }
+    }
+
+    func testARefusedPasswordIsAskedForAgainAfterTheHelperStarted() async throws {
+      let environment = MockInstallerEnvironment()
+      let session = await pausedSession(environment)
+      environment.executeResults = [
+        .failure(EngineXPCSubmissionError.machineOwnerCredentialsRejected)
+      ]
+      await session.submit(try authorization())
+      XCTAssertEqual(environment.executeCount, 1)
+      XCTAssertEqual(session.credentialSheet.context?.kind, .retryRecoveryAuthorization)
+      XCTAssertEqual(session.credentialSheet.context?.error, .credentialsRejected)
       XCTAssertTrue(session.canRetryRecoveryAuthorization)
+      session.dismissCredentials()
+      guard case .failed(let failure) = session.phase else {
+        return XCTFail("Expected the paused job, got \(session.phase)")
+      }
+      XCTAssertTrue(failure.retryRecoveryAvailable)
     }
 
     func testATypoDuringHelperSetupShowsTheUsualRejection() async throws {
@@ -2276,24 +2319,99 @@
       await gate.release()
 
       for blockedState in [
-        PayloadPrefetchState.waitingForUnmeteredNetwork,
+        PayloadPrefetchState.waitingForNetwork,
         PayloadPrefetchState.paused(completed: 1024, total: 4096),
       ] {
-        let meteredEnv = MockInstallerEnvironment()
-        meteredEnv.payloadPrefetchRequired = true
-        meteredEnv.supportsParallelPayloadDownload = true
-        meteredEnv.initialPrefetchState = blockedState
-        let meteredGate = OperationGate()
-        meteredEnv.prefetchGate = meteredGate
-        let meteredSession = InstallerSession(environment: meteredEnv)
-        await meteredSession.inspect()
-        await meteredSession.continueToPlan()
-        meteredSession.continueToPlanReview()
-        await meteredGate.waitUntilEntered()
-        XCTAssertEqual(meteredSession.prefetchState, blockedState)
-        XCTAssertFalse(meteredSession.canStartWithCurrentPrefetch(for: meteredEnv.plan))
-        await meteredGate.release()
+        let offlineEnv = MockInstallerEnvironment()
+        offlineEnv.payloadPrefetchRequired = true
+        offlineEnv.supportsParallelPayloadDownload = true
+        offlineEnv.initialPrefetchState = blockedState
+        let offlineGate = OperationGate()
+        offlineEnv.prefetchGate = offlineGate
+        let offlineSession = InstallerSession(environment: offlineEnv)
+        await offlineSession.inspect()
+        await offlineSession.continueToPlan()
+        offlineSession.continueToPlanReview()
+        await offlineGate.waitUntilEntered()
+        XCTAssertEqual(offlineSession.prefetchState, blockedState)
+        XCTAssertFalse(offlineSession.canStartWithCurrentPrefetch(for: offlineEnv.plan))
+        await offlineGate.release()
       }
+
+      let hotspotEnv = MockInstallerEnvironment()
+      hotspotEnv.payloadPrefetchRequired = true
+      hotspotEnv.supportsParallelPayloadDownload = true
+      hotspotEnv.initialPrefetchState = .downloading(
+        completed: 1024, total: 4096, metered: true)
+      let hotspotGate = OperationGate()
+      hotspotEnv.prefetchGate = hotspotGate
+      let hotspotSession = InstallerSession(environment: hotspotEnv)
+      await hotspotSession.inspect()
+      await hotspotSession.continueToPlan()
+      hotspotSession.continueToPlanReview()
+      await hotspotGate.waitUntilEntered()
+      XCTAssertEqual(
+        hotspotSession.prefetchState,
+        .downloading(completed: 1024, total: 4096, metered: true))
+      XCTAssertFalse(hotspotSession.canApproveMeteredPrefetch)
+      XCTAssertTrue(hotspotSession.canStartWithCurrentPrefetch(for: hotspotEnv.plan))
+      hotspotSession.setAcknowledged(true)
+      hotspotSession.approve()
+      XCTAssertTrue(hotspotSession.canStartInstallation)
+      await hotspotGate.release()
+
+      let confirmEnv = MockInstallerEnvironment()
+      confirmEnv.payloadPrefetchRequired = true
+      confirmEnv.supportsParallelPayloadDownload = true
+      confirmEnv.initialPrefetchState = .awaitingMeteredConfirmation(total: 4096)
+      let confirmGate = OperationGate()
+      confirmEnv.prefetchGate = confirmGate
+      let confirmSession = InstallerSession(environment: confirmEnv)
+      await confirmSession.inspect()
+      await confirmSession.continueToPlan()
+      confirmSession.continueToPlanReview()
+      await confirmGate.waitUntilEntered()
+      XCTAssertEqual(confirmSession.prefetchState, .awaitingMeteredConfirmation(total: 4096))
+      XCTAssertTrue(confirmSession.canApproveMeteredPrefetch)
+      XCTAssertTrue(confirmSession.canStartWithCurrentPrefetch(for: confirmEnv.plan))
+      XCTAssertFalse(confirmSession.canStartWithCurrentPrefetch(for: confirmEnv.preservedPlan))
+      confirmSession.approveMeteredPrefetch()
+      XCTAssertEqual(confirmEnv.prefetchApproveMeteredCount, 1)
+      confirmSession.setAcknowledged(true)
+      confirmSession.approve()
+      XCTAssertTrue(confirmSession.canStartInstallation)
+      await confirmGate.release()
+
+      // If a hotspot drops during helper setup, submit() falls back to
+      // waitUntilPayloadVerified() after Download now is no longer shown.
+      // Submitting the install must approve metered downloads before waiting so
+      // the transfer does not stall when the hotspot returns.
+      let submitEnv = MockInstallerEnvironment()
+      submitEnv.payloadPrefetchRequired = true
+      submitEnv.supportsParallelPayloadDownload = true
+      submitEnv.initialPrefetchState = .awaitingMeteredConfirmation(total: 4096)
+      submitEnv.waitUntilVerifiedBlocksOnGate = false
+      let submitGate = OperationGate()
+      submitEnv.prefetchGate = submitGate
+      let submitSession = InstallerSession(environment: submitEnv)
+      await submitSession.inspect()
+      await submitSession.continueToPlan()
+      submitSession.continueToPlanReview()
+      await submitGate.waitUntilEntered()
+      submitSession.setAcknowledged(true)
+      submitSession.approve()
+      XCTAssertTrue(submitSession.canStartInstallation)
+      submitSession.presentInstallCredentials()
+      submitEnv.onEnsureHelper = {
+        submitEnv.emitPrefetchState(.waitingForNetwork)
+        try? await Task.sleep(for: .milliseconds(20))
+      }
+      await submitSession.submit(try authorization())
+      XCTAssertEqual(submitEnv.prefetchApproveMeteredCount, 1)
+      XCTAssertEqual(submitEnv.prefetchWaitCount, 1)
+      XCTAssertTrue(submitEnv.approvedBeforeWait)
+      XCTAssertEqual(submitEnv.executeCount, 1)
+      await submitGate.release()
     }
   }
 
@@ -2321,6 +2439,9 @@
     func installStatsFacts() -> InstallStatsFacts? { statsFacts }
     func handOverInstallStatsChoice(_ shares: Bool?) { statsChoices.append(shares) }
     func sendInstallStats(_ body: Data) async { sentStats.append(body) }
+    var statsRecord: Data?
+    func savedInstallStats() -> Data? { statsRecord }
+    func saveInstallStats(_ record: Data?) { statsRecord = record }
     var accountReply: RecoveryAccountReply? = RecoveryAccountReply(
       ticket: "completed-install",
       target: RecoveryAccountTarget(
@@ -2571,6 +2692,8 @@
 
     func probeHelperStatus() async -> HelperDisplay { probedHelper ?? helper }
 
+    var onEnsureHelper: (@Sendable () async -> Void)?
+
     func ensureHelper(
       _ authorization: MachineOwnerAuthorization, reenablingSwitchedOff: Bool
     ) async throws {
@@ -2580,6 +2703,7 @@
         self.ensureHelperError = nil
         throw ensureHelperError
       }
+      await onEnsureHelper?()
     }
 
     func requestShutdown() -> Bool {
@@ -2596,10 +2720,18 @@
       storedEncryptLinuxDisk = encrypt
     }
 
+    private var prefetchProgress: (@Sendable (PayloadPrefetchState) -> Void)?
+
+    func emitPrefetchState(_ state: PayloadPrefetchState) {
+      payloadPrefetchState = state
+      prefetchProgress?(state)
+    }
+
     func prefetchPayload(
       progress: @escaping @Sendable (PayloadPrefetchState) -> Void
     ) async throws {
       prefetchStartCount += 1
+      prefetchProgress = progress
       progress(initialPrefetchState)
       let fails = prefetchFailure
       await prefetchGate?.wait()
@@ -2608,10 +2740,15 @@
       progress(.verified)
     }
 
+    var waitUntilVerifiedBlocksOnGate = true
     private(set) var prefetchWaitCount = 0
+    private(set) var approvedBeforeWait = false
     func waitUntilPayloadVerified() async throws {
       prefetchWaitCount += 1
-      await prefetchGate?.wait()
+      approvedBeforeWait = prefetchApproveMeteredCount > 0
+      if waitUntilVerifiedBlocksOnGate {
+        await prefetchGate?.wait()
+      }
     }
 
     func cancelPayloadPrefetch() {
@@ -2621,6 +2758,11 @@
     private(set) var prefetchRestartCount = 0
     func restartPayloadPrefetch() {
       prefetchRestartCount += 1
+    }
+
+    private(set) var prefetchApproveMeteredCount = 0
+    func approveMeteredPayloadPrefetch() {
+      prefetchApproveMeteredCount += 1
     }
 
     var preparationSteps: [String] = []

@@ -10,6 +10,14 @@
       XCTAssertTrue(lines.last?.contains("Apple menu → Shut Down") ?? false)
     }
 
+    func testReinstallNoteWarnsNotToReinstallAndGivesPowerButtonRecovery() {
+      let note = RecoveryHandoffView.Copy.reinstallNote
+      XCTAssertTrue(note.contains("“macOS needs to be reinstalled”"))
+      XCTAssertTrue(note.contains("don’t reinstall"))
+      XCTAssertTrue(note.contains("Hold the power button"))
+      XCTAssertTrue(note.contains("Startup Options"))
+    }
+
     func testResolvedPickNameKeepsActualAuroraTargetVolume() {
       XCTAssertEqual(
         RecoveryHandoffView.resolvedPickName(

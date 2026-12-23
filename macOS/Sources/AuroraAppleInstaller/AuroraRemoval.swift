@@ -216,7 +216,7 @@
 
   /// The row Erase to free space deletes, as the plan was reviewed.
   struct RemovalErasedRegion: Codable, Equatable, Sendable {
-    /// The row's first partition, which names it.
+    /// The partition that names the row: its startup container, or its first.
     let anchor: String
     let name: String
     let memberUUIDs: [String]
@@ -382,7 +382,7 @@
       return startup
     }
 
-    /// The row with this first partition, when Erase may delete it.
+    /// The row this partition names, when Erase may delete it.
     static func erasableRegion(_ anchor: String, in disk: NativeCollectedDisk) throws
       -> NativeDiskLayout.Region
     {

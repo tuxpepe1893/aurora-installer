@@ -1111,7 +1111,7 @@ class NativeInstallerDmgWorkflowOmarchyTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.github_env.read_text(), "AURORA_ENABLE_OMARCHY=1\nAURORA_BUNDLE_UBUNTU=0\n")
 
-    def pair(self, bundled, enabled, *, omarchy_models=None, ubuntu="0"):
+    def pair(self, bundled, enabled, *, omarchy_models=None, ubuntu="0", held=None, offered=None):
         """Runs the pairing step for a sealed local-payload build (no network)."""
         supported = ["apple,j700", "apple,j413"]
         keys = self.workspace / "delivery/keys"
@@ -1119,12 +1119,15 @@ class NativeInstallerDmgWorkflowOmarchyTests(unittest.TestCase):
         for name in ("supported-models.json", "supported-models-58.json"):
             (keys / name).write_text(json.dumps({"supported": supported}))
         (keys / "supported-models-65.json").write_text(json.dumps({"supported": ["apple,j274"]}))
+        (keys / "held-models.json").write_text(json.dumps(
+            {model: {"reason": "test", "fixed_profiles": fixed} for model, fixed in (held or {}).items()}))
         (self.package / "scripts").mkdir(exist_ok=True)
         (self.package / "scripts/supported-models.json").write_text(json.dumps({"supported": supported}))
         profiles = self.runner_temp / "alpha-catalogs/Profiles"
         shutil.rmtree(profiles, ignore_errors=True)
         for profile in bundled:
             models = omarchy_models if profile == "omarchy-hyprland" and omarchy_models else supported
+            models = (offered or {}).get(profile, models)
             (profiles / profile).mkdir(parents=True)
             (profiles / profile / "catalog.json").write_text(json.dumps({
                 "schemaVersion": 5,
@@ -1149,6 +1152,25 @@ class NativeInstallerDmgWorkflowOmarchyTests(unittest.TestCase):
     def test_a_bundled_omarchy_admits_the_same_macs_as_every_profile(self):
         result = self.pair(CORE_PROFILES + ["omarchy-hyprland"], "1", omarchy_models=["apple,j700"])
         self.assertNotEqual(result.returncode, 0)
+
+    def test_only_macs_the_delivery_holds_back_may_be_missing(self):
+        neo, everything = ["apple,j700"], ["apple,j700", "apple,j413"]
+        held_everywhere = {profile: neo for profile in CORE_PROFILES}
+        held_in_one = {CORE_PROFILES[0]: neo}
+        others = CORE_PROFILES[1:]
+        for name, held, offered, accepted in (
+                ("held in every profile", {"apple,j413": []}, held_everywhere, True),
+                ("missing without a hold", {}, held_everywhere, False),
+                ("missing in one profile without a hold", {}, held_in_one, False),
+                ("held, but still offered", {"apple,j413": []}, {}, False),
+                ("held, but still offered in one", {"apple,j413": []},
+                 {**held_everywhere, CORE_PROFILES[0]: everything}, False),
+                ("held in one profile", {"apple,j413": others}, held_in_one, True),
+                ("another Mac is missing", {"apple,j700": []}, held_everywhere, False),
+                ("held Mac that isn't published", {"apple,j999": []}, {}, False)):
+            with self.subTest(name):
+                result = self.pair(CORE_PROFILES, "0", held=held, offered=offered)
+                self.assertEqual(result.returncode == 0, accepted, result.stderr)
 
     def test_the_finished_app_carries_omarchy_exactly_when_it_is_enabled(self):
         package = extract_workflow_step_run(self.WORKFLOW, "Sign, notarize and package the tiny application")

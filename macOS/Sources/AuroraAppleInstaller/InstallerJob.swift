@@ -176,6 +176,22 @@
     public func clear() throws {
       try PrivateInstallerJobFiles(directory: directory).remove("pending-installation.json")
     }
+
+    /// The report a shared installation sends once its result is known. It
+    /// decides nothing about the job.
+    public func loadInstallStats() throws -> Data? {
+      try PrivateInstallerJobFiles(directory: directory).read(
+        "pending-install-stats.json", maximumBytes: 4096)
+    }
+
+    public func saveInstallStats(_ record: Data?) throws {
+      let files = try PrivateInstallerJobFiles(directory: directory)
+      if let record {
+        try files.write(record, name: "pending-install-stats.json", maximumBytes: 4096)
+      } else if try files.read("pending-install-stats.json", maximumBytes: 4096) != nil {
+        try files.remove("pending-install-stats.json")
+      }
+    }
   }
 
   public struct InstallerJobPlanIdentity: Codable, Equatable, Sendable {

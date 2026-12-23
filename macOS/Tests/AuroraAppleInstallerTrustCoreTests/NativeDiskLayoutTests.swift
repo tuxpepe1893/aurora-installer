@@ -179,5 +179,110 @@
       XCTAssertEqual(layout.regions[5].endBytes, recovery.offset)
       XCTAssertNil(layout.removableStartupContainerUUID)
     }
+
+    /// The Neo after an upgrade grew its startup volume and moved it behind
+    /// the Linux partitions: EFI, boot, root, startup container, Recovery.
+    private func movedStartupVolume(
+      boots: [String]?, denied: Bool? = nil, extraEFI: Bool = false,
+      alsoStartedBy other: Bool = false
+    ) throws -> NativeCollectedDisk {
+      let base = try vectorDisk()
+      var snapshot = base.snapshot
+      let recovery = try XCTUnwrap(snapshot.partitions.first { $0.type == "Apple_APFS_Recovery" })
+      var parts: [(type: String, uuid: String, size: UInt64)] = [
+        ("EFI", Self.movedESP, 524_288_000),
+        ("Linux Filesystem", "00000000-0000-0000-0000-000000000710", 1 << 30),
+        ("Linux Filesystem", "00000000-0000-0000-0000-000000000720", 4 << 30),
+        ("Apple_APFS", Self.movedStub, 8 << 30),
+      ]
+      if extraEFI {
+        parts.insert(("EFI", "00000000-0000-0000-0000-000000000730", 524_288_000), at: 3)
+      }
+      var offset = recovery.offset - parts.reduce(0) { $0 + $1.size }
+      for (index, part) in parts.enumerated() {
+        snapshot.partitions.append(
+          RemovalPartition(
+            identifier: "disk0s\(20 + index)", uuid: part.uuid, type: part.type, offset: offset,
+            size: part.size, name: ""))
+        offset += part.size
+      }
+      func container(_ store: String, capacity: UInt64, boots: [String]?, denied: Bool?)
+        -> NativeContainerFacts
+      {
+        NativeContainerFacts(
+          storeUUID: store, capacity: capacity, free: 500_000_000, preferredMinimum: 0,
+          systems: [
+            NativeSystemVolumeFacts(
+              group: "00000000-0000-0000-0000-000000000790", label: "Lab Linux", stub: true,
+              version: "27.2", bootPartitions: boots, bootPartitionsPermissionDenied: denied)
+          ])
+      }
+      var containers = base.containers
+      containers.append(container(Self.movedStub, capacity: 8 << 30, boots: boots, denied: denied))
+      if other {
+        let store = "00000000-0000-0000-0000-000000000900"
+        snapshot.partitions.append(
+          RemovalPartition(
+            identifier: "disk0s30", uuid: store, type: "Apple_APFS",
+            offset: recovery.offset - (40 << 30), size: 6 << 30, name: ""))
+        containers.append(
+          container(store, capacity: 6 << 30, boots: [Self.movedESP], denied: nil))
+      }
+      snapshot.partitions.sort { $0.offset < $1.offset }
+      for facts in containers
+      where !snapshot.containers.contains(where: { $0.storeUUID == facts.storeUUID }) {
+        snapshot.containers.append(
+          RemovalContainer(
+            uuid: facts.storeUUID.replacingOccurrences(of: "00000000-0000", with: "00000000-0001"),
+            storeUUID: facts.storeUUID,
+            volumes: [
+              RemovalVolume(
+                uuid: facts.storeUUID.replacingOccurrences(
+                  of: "00000000-0000", with: "00000000-0002"),
+                name: "Lab Linux", roles: ["System"],
+                group: "00000000-0000-0000-0000-000000000790", identifier: "disk9s1")
+            ]))
+      }
+      return NativeCollectedDisk(snapshot: snapshot, containers: containers)
+    }
+    private static let movedESP = "00000000-0000-0000-0000-000000000700"
+    private static let movedStub = "00000000-0000-0000-0000-000000000740"
+
+    func testAStartupVolumeBehindTheLinuxItStartsIsOneSystem() throws {
+      let layout = try NativeDiskLayout(movedStartupVolume(boots: [Self.movedESP]))
+      XCTAssertEqual(
+        layout.regions.map(\.kind), [.appleSystem, .macOS, .free, .linux, .appleSystem])
+      let system = layout.regions[3]
+      XCTAssertEqual(system.name, "Lab Linux")
+      XCTAssertEqual(system.uuid, Self.movedStub)
+      XCTAssertTrue(system.hasStartupVolume)
+      XCTAssertFalse(system.recognized)
+      XCTAssertEqual(system.memberUUIDs.count, 4)
+      XCTAssertEqual(system.memberUUIDs.first, Self.movedESP)
+      XCTAssertEqual(system.memberUUIDs.last, Self.movedStub)
+      XCTAssertEqual(system.offsetBytes, layout.regions[2].endBytes)
+      XCTAssertTrue(system.isErasable, system.eraseRefusal ?? "")
+    }
+
+    func testAStartupVolumeIsJoinedOnlyToLinuxThatIsItsAlone() throws {
+      func linux(_ disk: NativeCollectedDisk, deferring: Bool = false) throws -> [Int] {
+        try NativeDiskLayout(disk, deferPermissionDenied: deferring).regions
+          .filter { $0.kind == .linux }.map(\.memberUUIDs.count)
+      }
+      let elsewhere = "00000000-0000-0000-0000-00000000FFFF"
+      XCTAssertEqual(try linux(movedStartupVolume(boots: [elsewhere])), [3, 1])
+      XCTAssertEqual(try linux(movedStartupVolume(boots: nil)), [3, 1])
+      // Two EFI partitions may be two systems.
+      XCTAssertEqual(
+        try linux(movedStartupVolume(boots: [Self.movedESP], extraEFI: true)), [4, 1])
+      // Another startup volume uses the same EFI partition.
+      XCTAssertEqual(
+        try linux(movedStartupVolume(boots: [Self.movedESP], alsoStartedBy: true)), [1, 3, 1])
+      // Only root can read this bootloader: the screen joins, and the
+      // helper's own scan decides.
+      let denied = try movedStartupVolume(boots: nil, denied: true)
+      XCTAssertEqual(try linux(denied, deferring: true), [4])
+      XCTAssertEqual(try linux(denied), [3, 1])
+    }
   }
 #endif

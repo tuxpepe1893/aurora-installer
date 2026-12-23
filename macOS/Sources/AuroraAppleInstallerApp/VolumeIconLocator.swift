@@ -37,7 +37,7 @@ enum VolumeIconLocator {
 }
 
 /// A row's icon: the volume's own when it can be read, else the standard
-/// internal drive.
+/// internal drive, or a plain drive for Linux.
 struct InstallationIcon: View {
   let icon: DiskLayoutDisplay.RowIcon
   var size: CGFloat = 36
@@ -53,6 +53,11 @@ struct InstallationIcon: View {
       case .internalDrive:
         Image(nsImage: VolumeIconLocator.internalDrive)
           .resizable().interpolation(.high).scaledToFit()
+      case .linuxDrive:
+        Image(systemName: "internaldrive")
+          .resizable().scaledToFit()
+          .foregroundStyle(InstallerTheme.secondaryText)
+          .padding(size * 0.1)
       }
     }
     .frame(width: size, height: size)

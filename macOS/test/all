@@ -38,17 +38,10 @@ python3 test/native-finishing-vectors.py
 
 python3 -m unittest discover -s scripts/tests -p 'test_*.py'
 python3 -m unittest discover -s test/conformance -p 'test_*.py'
-python3 -m unittest discover -s ../tests -p 'test_wifi_*.py'
-python3 -m unittest discover -s ../tests -p 'test_audio_tuning_parity.py'
-python3 -m unittest discover -s ../tests -p 'test_centauri.py'
-python3 -m unittest discover -s ../tests -p 'test_kiwi.py'
-python3 -m unittest discover -s ../tests -p 'test_isp.py'
-python3 -m unittest discover -s ../tests -p 'test_display_cal.py'
-python3 -m unittest discover -s ../tests -p 'test_upgrade.py'
+# From the repository root, where some of these import asahi_firmware from.
+(cd .. && python3 -m unittest discover -s tests -p 'test_*.py')
 sh -n ../tools/upgrade/aurora-stage1-enrol.sh
 sh -n ../tools/upgrade/aurora-auth-pty.sh
-python3 -m unittest discover -s ../tests -p 'test_stage1_owner_enrol.py'
-python3 -m unittest discover -s ../tests -p 'test_esp_stage2_check.py'
 for test_file in test/shell.d/apple-installer-*-test.sh; do
   bash "$test_file"
 done

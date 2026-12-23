@@ -1,28 +1,40 @@
 {
  "cells": {
   "j514c-synthetic/fresh/arch": {
-   "failing": [],
-   "verdict": "UNTESTED-ON-HW"
+   "failing": [
+    "supported"
+   ],
+   "verdict": "FAIL"
   },
   "j514c-synthetic/fresh/fedora": {
-   "failing": [],
-   "verdict": "UNTESTED-ON-HW"
+   "failing": [
+    "supported"
+   ],
+   "verdict": "FAIL"
   },
   "j514c-synthetic/fresh/nixos": {
-   "failing": [],
-   "verdict": "UNTESTED-ON-HW"
+   "failing": [
+    "supported"
+   ],
+   "verdict": "FAIL"
   },
   "j514c-synthetic/side-by-side/arch": {
-   "failing": [],
-   "verdict": "UNTESTED-ON-HW"
+   "failing": [
+    "supported"
+   ],
+   "verdict": "FAIL"
   },
   "j514c-synthetic/side-by-side/fedora": {
-   "failing": [],
-   "verdict": "UNTESTED-ON-HW"
+   "failing": [
+    "supported"
+   ],
+   "verdict": "FAIL"
   },
   "j514c-synthetic/side-by-side/nixos": {
-   "failing": [],
-   "verdict": "UNTESTED-ON-HW"
+   "failing": [
+    "supported"
+   ],
+   "verdict": "FAIL"
   },
   "j516c-synthetic/fresh/arch": {
    "failing": [],
@@ -49,28 +61,40 @@
    "verdict": "UNTESTED-ON-HW"
   },
   "j575d-synthetic/fresh/arch": {
-   "failing": [],
-   "verdict": "UNTESTED-ON-HW"
+   "failing": [
+    "supported"
+   ],
+   "verdict": "FAIL"
   },
   "j575d-synthetic/fresh/fedora": {
-   "failing": [],
-   "verdict": "UNTESTED-ON-HW"
+   "failing": [
+    "supported"
+   ],
+   "verdict": "FAIL"
   },
   "j575d-synthetic/fresh/nixos": {
-   "failing": [],
-   "verdict": "UNTESTED-ON-HW"
+   "failing": [
+    "supported"
+   ],
+   "verdict": "FAIL"
   },
   "j575d-synthetic/side-by-side/arch": {
-   "failing": [],
-   "verdict": "UNTESTED-ON-HW"
+   "failing": [
+    "supported"
+   ],
+   "verdict": "FAIL"
   },
   "j575d-synthetic/side-by-side/fedora": {
-   "failing": [],
-   "verdict": "UNTESTED-ON-HW"
+   "failing": [
+    "supported"
+   ],
+   "verdict": "FAIL"
   },
   "j575d-synthetic/side-by-side/nixos": {
-   "failing": [],
-   "verdict": "UNTESTED-ON-HW"
+   "failing": [
+    "supported"
+   ],
+   "verdict": "FAIL"
   },
   "j615/fresh/arch": {
    "failing": [],
@@ -187,20 +211,27 @@
    "verdict": "FAIL"
   },
   "j713/fresh/arch": {
-   "failing": [],
-   "verdict": "UNTESTED-ON-HW"
+   "failing": [
+    "supported"
+   ],
+   "verdict": "FAIL"
   },
   "j713/fresh/fedora": {
-   "failing": [],
-   "verdict": "UNTESTED-ON-HW"
+   "failing": [
+    "supported"
+   ],
+   "verdict": "FAIL"
   },
   "j713/fresh/nixos": {
-   "failing": [],
-   "verdict": "UNTESTED-ON-HW"
+   "failing": [
+    "supported"
+   ],
+   "verdict": "FAIL"
   },
   "j713/side-by-side/arch": {
    "failing": [
-    "plan"
+    "plan",
+    "supported"
    ],
    "no_plan": [
     "gnome",
@@ -211,7 +242,8 @@
   },
   "j713/side-by-side/fedora": {
    "failing": [
-    "plan"
+    "plan",
+    "supported"
    ],
    "no_plan": [
     "gnome",
@@ -222,7 +254,8 @@
   },
   "j713/side-by-side/nixos": {
    "failing": [
-    "plan"
+    "plan",
+    "supported"
    ],
    "no_plan": [
     "gnome",

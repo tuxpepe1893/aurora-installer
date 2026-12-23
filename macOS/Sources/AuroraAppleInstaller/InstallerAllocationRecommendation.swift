@@ -238,7 +238,7 @@ public struct InstallerAllocationRecommendation:
     return overflow ? UInt64.max : result
   }
 
-  private static func alignUp(
+  static func alignUp(
     _ value: UInt64,
     unit: UInt64
   ) -> UInt64 {

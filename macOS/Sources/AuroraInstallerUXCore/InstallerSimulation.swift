@@ -11,6 +11,7 @@
     case emptyReply, helperFailure, degradedProgress, recoveryRetry, manualRecovery
     case shutdownFailure, completed, installationMedia, spaceChanged
     case partitions, partitionsFreeAfterMacOS, partitionsTwoMacOS, partitionsNoRoom
+    case partitionsMovedStartupVolume
 
     public var id: String { rawValue }
     public var title: String {
@@ -50,6 +51,8 @@
       case .partitionsFreeAfterMacOS: "Partitions · free space right after macOS"
       case .partitionsTwoMacOS: "Partitions · two macOS installs"
       case .partitionsNoRoom: "Partitions · no room for another installation"
+      case .partitionsMovedStartupVolume:
+        "Partitions · free space, then Linux set up outside this app"
       }
     }
 
@@ -89,6 +92,8 @@
         "Two macOS installations. Each with at least 50 GB free can shrink; it always keeps 38 GB free."
       case .partitionsNoRoom:
         "No free space, and macOS has less than 50 GB free: the screen explains there is no room. Reset still works in place."
+      case .partitionsMovedStartupVolume:
+        "102.5 GB is free right after macOS, then a Linux system whose startup volume comes after its Linux partitions. The list shows the free space and one row, with one Erase, for that system. The free space is the first choice and already selected."
       default:
         "Walk through the installer with test data. Check keyboard navigation, smaller windows, and activity details. Reset starts again."
       }
@@ -468,6 +473,10 @@
         add(.macOS, "Macintosh HD", 300 * gb, free: 41 * gb, running: true)
         add(.linux, "Aurora Fedora Remix", 128 * gb, recognized: true)
         add(.linux, "Aurora Alarm", 60 * gb, recognized: true)
+      case .partitionsMovedStartupVolume:
+        add(.macOS, "Macintosh HD", 266 * gb, free: 110 * gb, running: true)
+        add(.free, "Free", 102_500_000_000)
+        add(.linux, "Aurora", 126 * gb)
       default:
         return nil
       }
@@ -492,7 +501,9 @@
         freeSpaceOffsets: Set(regions.filter { $0.kind == .free }.map(\.offsetBytes)),
         shrinkableBytes: shrinkable,
         resettableSources: Set(linux.compactMap(\.identifier)),
-        icon: { $0.recognized ? .auroraVolume : .internalDrive })
+        icon: {
+          $0.recognized ? .auroraVolume : ($0.kind == .linux ? .linuxDrive : .internalDrive)
+        })
     }
 
     public func approve() throws {

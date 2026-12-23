@@ -347,6 +347,20 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
   func handOverInstallStatsChoice(_ shares: Bool?) {
     lock.withLock { installStatsChoice = shares }
+    InstallerLog.progress(
+      "Install statistics: \(shares.map { $0 ? "shared" : "not shared" } ?? "not asked here")")
+  }
+
+  func savedInstallStats() -> Data? {
+    try? Self.pendingJobStore().loadInstallStats()
+  }
+
+  func saveInstallStats(_ record: Data?) {
+    do {
+      try Self.pendingJobStore().saveInstallStats(record)
+    } catch {
+      InstallerLog.progress("The install statistics record couldn’t be updated: \(error)")
+    }
   }
 
   func sendInstallStats(_ body: Data) async {
@@ -867,6 +881,11 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           snapshotConstraint: { APFSSnapshotInspector().constraint(in: host.storage) })
       } catch InstallerAllocationRecommendationError.noEligibleCandidate {
         throw InstallerPlanPreparationError.targetUnavailable
+      } catch let error as InstallerAllocationRecommendationError {
+        let complete = await includingStaging(
+          error, inventory: inventory, target: target, host: freshHost, assets: release.assets)
+        try requirePreparation(generation)
+        throw complete
       }
       let chosen = recommendation.candidate
       let offset =
@@ -883,14 +902,21 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       else { throw InstallerPlanPreparationError.targetUnavailable }
     } else {
       if !existing.isEmpty { return .existingInstallChoice(existing) }
-      recommendation = try InstallerAllocationRecommendation(
-        inventory: inventory,
-        targetBytes: auroraBytes ?? InstallerAllocationRecommendation.balancedTargetBytes,
-        reservedBytes: planningReserve,
-        snapshotConstraint: {
-          APFSSnapshotInspector().constraint(in: host.storage)
-        }
-      )
+      do {
+        recommendation = try InstallerAllocationRecommendation(
+          inventory: inventory,
+          targetBytes: auroraBytes ?? InstallerAllocationRecommendation.balancedTargetBytes,
+          reservedBytes: planningReserve,
+          snapshotConstraint: {
+            APFSSnapshotInspector().constraint(in: host.storage)
+          }
+        )
+      } catch let error as InstallerAllocationRecommendationError {
+        let complete = await includingStaging(
+          error, inventory: inventory, target: nil, host: freshHost, assets: release.assets)
+        try requirePreparation(generation)
+        throw complete
+      }
     }
     if !preservingStage1 {
       // A fresh installation caches and decodes restore files on macOS and
@@ -1007,6 +1033,26 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
     if first { InstallerLog.progress(warning) }
     return warning
+  }
+
+  /// A macOS too full to shrink is told everything to free at once. When the
+  /// staging estimate isn't available, the refusal stays as it was.
+  private func includingStaging(
+    _ error: InstallerAllocationRecommendationError, inventory: ValidatedEngineInventory,
+    target: InstallerPlanTarget?, host: AppleSiliconHostInspection, assets: PreparedInstallerAssets
+  ) async -> InstallerAllocationRecommendationError {
+    guard case .insufficientSpace = error,
+      let staging = try? await stagingRequirement(
+        deviceIdentifier: host.identity.deviceIdentifier, metadata: assets.metadata),
+      let free = try? macOSFreeBytes()
+    else { return error }
+    let payloadBytes = assets.payload.artifact.expectedSizeBytes
+    return MacOSStagingAdmission.includingStaging(
+      error, inventory: inventory, target: target,
+      macOSStoreIdentifier: host.storage.physicalStoreIdentifier, macOSFreeBytes: free,
+      outstandingDownloadBytes: payloadBytes
+        - min(payloadBytes, prefetch.bytesOnDisk(for: assets.payload)),
+      stagingBytes: staging)
   }
 
   private func stagingRequirement(
@@ -1134,7 +1180,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     // inspected again): say so once, as information, before the transfer
     // reports that it was cancelled.
     switch prefetch.currentState() {
-    case .downloading, .paused, .waitingForUnmeteredNetwork, .verifying:
+    case .downloading, .paused, .waitingForNetwork, .verifying:
       if let payload {
         InstallerLog.progress(
           "Download of \(payload.artifact.fileName) cancelled: the installation choices changed",
@@ -1156,6 +1202,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     // A failed or cancelled download of the same digest starts afresh; a
     // running one is left alone.
     prefetch.begin(payload: payload)
+  }
+
+  func approveMeteredPayloadPrefetch() {
+    prefetch.approveMeteredDownload()
   }
 
   func prefetchPayload(
@@ -1725,7 +1775,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         inventory.candidates.filter { $0.kind == "reinstall" }.map(\.sourceIdentifier)),
       icon: { region in
         region.systemVolumeUUID.flatMap(VolumeIconLocator.iconFile(forVolumeUUID:))
-          .map { .volumeIcon($0) } ?? .internalDrive
+          .map { .volumeIcon($0) } ?? (region.kind == .linux ? .linuxDrive : .internalDrive)
       })
   }
 

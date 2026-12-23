@@ -44,6 +44,7 @@ struct InstallStatsSheet: View {
   static let minimumReportHeight: CGFloat = 130
 
   let preview: String
+  var message = PlainLanguage.installStatsSheetBody
   let system: String?
   let onDone: () -> Void
   var textFont = InstallerTheme.body
@@ -88,7 +89,7 @@ struct InstallStatsSheet: View {
       Text(PlainLanguage.installStatsSheetTitle)
         .font(InstallerTheme.sheetTitle)
         .accessibilityAddTraits(.isHeader)
-      explanation(PlainLanguage.installStatsSheetBody)
+      explanation(message)
       Group {
         if scrollsReport {
           ScrollView(.vertical) { report }
@@ -143,5 +144,58 @@ struct InstallStatsSheet: View {
         .auroraPrimaryButton(size: .large)
         .keyboardShortcut(.defaultAction)
     }
+  }
+}
+
+/// Asks at the end whether to share, when the person didn't decide before.
+/// Share and Don't Share look alike, and Return presses neither.
+struct InstallStatsQuestionSheet: View {
+  let question: InstallStatsQuestion
+  let onAnswer: (_ shares: Bool) -> Void
+  @Environment(\.installerFlavour) private var flavour
+  @AccessibilityFocusState private var titleFocused: Bool
+  @State private var showsReport = false
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      Text(PlainLanguage.installStatsQuestionTitle)
+        .font(InstallerTheme.sheetTitle)
+        .accessibilityAddTraits(.isHeader)
+        .accessibilityFocused($titleFocused)
+        .padding(.bottom, Space.m)
+      Text(PlainLanguage.installStatsQuestionBody)
+        .font(InstallerTheme.body)
+        .foregroundStyle(flavour.palette.secondaryText.color)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.bottom, Space.xxl)
+      HStack(spacing: Space.l) {
+        Button(PlainLanguage.installStatsQuestionShow) { showsReport = true }
+          .buttonStyle(InstallerLinkButtonStyle())
+        Spacer(minLength: 0)
+        Button(PlainLanguage.installStatsQuestionDecline) { onAnswer(false) }
+          .auroraSecondaryButton(size: .large)
+          .keyboardShortcut(.cancelAction)
+          .help("Esc")
+        Button(PlainLanguage.installStatsQuestionShare) { onAnswer(true) }
+          .auroraSecondaryButton(size: .large)
+          .keyboardShortcut("s", modifiers: .command)
+          .help("⌘S")
+      }
+    }
+    .padding(Space.xxl)
+    .frame(width: 520)
+    .auroraTypography()
+    .foregroundStyle(flavour.palette.text.color)
+    .background(flavour.palette.background.color)
+    .onAppear { titleFocused = true }
+    .sheet(isPresented: $showsReport) { report }
+  }
+
+  /// Covers the installer's own report only: Linux was already told no.
+  var report: InstallStatsSheet {
+    InstallStatsSheet(
+      preview: question.report,
+      message: PlainLanguage.installStatsQuestionSheetBody(resultIsKnown: question.resultIsKnown),
+      system: nil, onDone: { showsReport = false })
   }
 }

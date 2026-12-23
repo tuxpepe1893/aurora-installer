@@ -68,24 +68,7 @@ enum RecoveryBranding {
 
   /// Distribution logo for the Complete screen when bundled in DistributionLogos/.
   static func distributionMark(dark: Bool) -> NSImage? {
-    let lower = systemName.lowercased()
-    let logo: String?
-    if lower.contains("fedora") {
-      logo = "fedora"
-    } else if lower.contains("arch") || lower.contains("alarm") {
-      logo = "arch"
-    } else if lower.contains("nix") {
-      logo = "nixos"
-    } else if lower.contains("debian") {
-      logo = "debian"
-    } else if lower.contains("ubuntu") {
-      logo = "ubuntu"
-    } else if lower.contains("omarchy") {
-      logo = "omarchy"
-    } else {
-      logo = nil
-    }
-    guard let logo else { return nil }
+    guard let logo = DistributionLogo.name(forSystem: systemName) else { return nil }
     if dark,
       let darkImg = image(logo + "-dark@2x", subdirectory: "DistributionLogos")
         ?? image(logo + "-dark", subdirectory: "DistributionLogos")

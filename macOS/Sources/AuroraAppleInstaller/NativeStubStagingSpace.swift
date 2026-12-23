@@ -421,5 +421,35 @@
       }
       return limited
     }
+
+    /// A shrink of macOS refused for its size counts Aurora's partition and
+    /// the download, not what the stub stage needs afterwards. This raises the
+    /// requirement to cover both, so the person frees space once. Freed bytes
+    /// count toward either limit, so the larger shortfall is enough.
+    public static func includingStaging(
+      _ error: InstallerAllocationRecommendationError, inventory: ValidatedEngineInventory,
+      target: InstallerPlanTarget?, macOSStoreIdentifier: String, macOSFreeBytes: UInt64,
+      outstandingDownloadBytes: UInt64, stagingBytes: UInt64
+    ) -> InstallerAllocationRecommendationError {
+      guard case .insufficientSpace(let required, let available) = error else { return error }
+      let candidates = inventory.candidates.filter {
+        ["free", "resize"].contains($0.kind) && (target?.matches($0) ?? true)
+      }
+      // Files deleted in macOS help only a shrink of macOS itself.
+      guard candidates.count == 1, let candidate = candidates.first, candidate.kind == "resize",
+        candidate.sourceIdentifier == macOSStoreIdentifier
+      else { return error }
+      var needed = InstallerAllocationRecommendation.alignUp(
+        candidate.minimumInstallBytes, unit: NativePlanRequest.allocationUnitBytes)
+      for bytes in [outstandingDownloadBytes, stagingBytes] {
+        let (sum, overflow) = needed.addingReportingOverflow(bytes)
+        guard !overflow else { return error }
+        needed = sum
+      }
+      let shortfall = max(
+        required - min(required, available), needed - min(needed, macOSFreeBytes))
+      let (total, overflow) = available.addingReportingOverflow(shortfall)
+      return overflow ? error : .insufficientSpace(requiredBytes: total, availableBytes: available)
+    }
   }
 #endif

@@ -82,6 +82,8 @@ struct RecoveryHandoffView: View {
     static let title = "One restart to finish"
     static let dialogTitle = "Shut down this Mac now?"
     static let notReady = "Not ready? Quit now. Next time you open the installer, it picks up here."
+    static let reinstallNote =
+      "If you see “macOS needs to be reinstalled”, don’t reinstall. Hold the power button until it’s off, then hold it again for Startup Options."
     static func steps(pick name: String) -> [String] {
       [
         "Shut down with the button below.",
@@ -89,8 +91,10 @@ struct RecoveryHandoffView: View {
         "Pick \(name), then Finish Installation, and sign in.",
       ]
     }
+    /// Holding the power button, the step people miss: drawn stronger.
+    static let powerButtonStep = 1
     static func dialogBody(pick name: String) -> String {
-      "Then hold the power button and pick \(name)."
+      "Once it’s off, hold the power button, then pick \(name)."
     }
   }
 
@@ -195,7 +199,7 @@ struct RecoveryHandoffView: View {
   }
 
   private var instructions: some View {
-    VStack(alignment: .leading, spacing: Space.m) {
+    VStack(alignment: .leading, spacing: Space.s) {
       Text(Copy.title)
         .font(Font.largeTitle.weight(.bold))
         .fixedSize(horizontal: false, vertical: true)
@@ -215,14 +219,24 @@ struct RecoveryHandoffView: View {
             )
             .accessibilityHidden(true)
           Text(step)
-            .font(InstallerTheme.body)
-            .foregroundStyle(flavour.palette.secondaryText.color)
+            .font(
+              index == Copy.powerButtonStep
+                ? InstallerTheme.body.weight(.semibold) : InstallerTheme.body
+            )
+            .foregroundStyle(
+              index == Copy.powerButtonStep
+                ? flavour.palette.text.color : flavour.palette.secondaryText.color
+            )
             .fixedSize(horizontal: false, vertical: true)
             .padding(.top, 2)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Step \(index + 1): \(step)")
       }
+      Text(Copy.reinstallNote)
+        .font(InstallerTheme.caption)
+        .foregroundStyle(flavour.palette.secondaryText.color)
+        .fixedSize(horizontal: false, vertical: true)
     }
     .frame(maxWidth: .infinity, alignment: .leading)
   }

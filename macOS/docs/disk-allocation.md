@@ -12,6 +12,10 @@ A chosen free extent is fixed: the recommendation's minimum, maximum and request
 
 Every row except macOS offers Erase: Aurora installations, other installers' Linux, lone startup containers and EFI or Linux partitions, partitions with other file systems, and APFS containers without a system. Erase deletes exactly the row's partitions and leaves their extent unallocated. macOS is never resized, so the freed extent, joined with the free space on either side, is offered next as a free-space target.
 
+A startup volume directly behind the EFI and Linux partitions it starts (growing it can move it there) is one row with them, so Erase takes the whole system. They are joined only when its bootloader names that EFI partition, it is the only EFI partition there, and no other startup volume uses it. If only root can read the bootloader, the screen joins them by position and the helper's own scan decides: an erase whose partitions differ is refused.
+
+The list also shows free space of 1 GB or more, in disk order. Free space to install into comes before shrinking macOS, the largest first and already selected.
+
 `NativePartitionErase` is the one rule for what may go, applied by the screen and again by the helper to its own scan:
 
 - Never Apple's system container or Recovery partition, nor the running macOS. Apple's partitions are recognized by position too: the first partition, the last, and anything before the running macOS.

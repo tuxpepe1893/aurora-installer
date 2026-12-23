@@ -63,6 +63,11 @@ jobs:
         run: |
           set -euo pipefail
           bash ./test/all
+      - name: Test the partition editor on 4096-byte sectors (the sfdisk of Ubuntu 24.04 can't)
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" -w /src archlinux:latest bash -c \
+            "pacman -Sy --noconfirm --needed python >/dev/null && python3 -B -m unittest discover -v -s tests -p test_whole_disk.py -k RawGpt"
       - name: Pack the vendor-order initramfs hook with mkinitcpio (absent and present Neo Wi-Fi module)
         run: |
           set -euo pipefail

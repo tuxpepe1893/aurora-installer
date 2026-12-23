@@ -1454,6 +1454,45 @@
         ).contains(tuningWarning))
     }
 
+    func testPrefetchMeteredWarningAndOfflineTitle() {
+      XCTAssertEqual(
+        PlainLanguage.prefetchTitle(for: .waitingForNetwork),
+        "Waiting for an internet connection…")
+      XCTAssertEqual(
+        PlainLanguage.prefetchTitle(for: .awaitingMeteredConfirmation(total: 4_000_000_000)),
+        "Hotspot or metered connection")
+      XCTAssertNil(PlainLanguage.prefetchMeteredWarning(for: .waitingForNetwork))
+      XCTAssertNil(
+        PlainLanguage.prefetchMeteredWarning(
+          for: .downloading(completed: 0, total: 4_000_000_000, metered: false)))
+      XCTAssertNil(PlainLanguage.prefetchMeteredWarning(for: .verified))
+
+      let confirmSized = PlainLanguage.prefetchMeteredWarning(
+        for: .awaitingMeteredConfirmation(total: 4_000_000_000))
+      XCTAssertNotNil(confirmSized)
+      XCTAssertTrue(confirmSized?.contains("hotspot or metered") == true)
+      XCTAssertTrue(confirmSized?.contains(PlainLanguage.bytes(4_000_000_000)) == true)
+      XCTAssertTrue(confirmSized?.contains("Nothing downloads until you confirm") == true)
+
+      let confirmUnsized = PlainLanguage.prefetchMeteredWarning(
+        for: .awaitingMeteredConfirmation(total: 0))
+      XCTAssertNotNil(confirmUnsized)
+      XCTAssertTrue(confirmUnsized?.contains("gigabytes") == true)
+      XCTAssertTrue(confirmUnsized?.contains("Nothing downloads until you confirm") == true)
+
+      let sizedWarning = PlainLanguage.prefetchMeteredWarning(
+        for: .downloading(completed: 500_000_000, total: 4_000_000_000, metered: true))
+      XCTAssertNotNil(sizedWarning)
+      XCTAssertTrue(sizedWarning?.contains("hotspot or metered") == true)
+      XCTAssertTrue(sizedWarning?.contains(PlainLanguage.bytes(4_000_000_000)) == true)
+
+      let unsizedWarning = PlainLanguage.prefetchMeteredWarning(
+        for: .downloading(completed: 0, total: 0, metered: true))
+      XCTAssertNotNil(unsizedWarning)
+      XCTAssertTrue(unsizedWarning?.contains("hotspot or metered") == true)
+      XCTAssertTrue(unsizedWarning?.contains("gigabytes") == true)
+    }
+
     func testCopyAuditOmitsAsahiExceptTheInstallerEngine() throws {
       let tests = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()

@@ -237,7 +237,7 @@
       disk.add(.free, "Free", 60 * gb)
       disk.add(.linux, "Aurora Fedora Remix", 128 * gb, recognized: true)
       let layout = disk.display()
-      XCTAssertEqual(layout.options.map(\.kind), [.shrink, .freeSpace])
+      XCTAssertEqual(layout.options.map(\.kind), [.freeSpace, .shrink])
       let shrink = try! XCTUnwrap(layout.option(for: .shrink(sourceIdentifier: macOS)))
       // Planning can't add the adjacent free space to a shrink: the option
       // says so and offers only what shrinking gives.
@@ -251,6 +251,46 @@
       XCTAssertEqual(
         free.detail, "Between Macintosh HD and Aurora Fedora Remix. macOS isn’t changed.")
       XCTAssertEqual(disk.display().rows[1].erase, .available)
+    }
+
+    /// The Neo on 23 December: free space after macOS, then one system.
+    func testFreeSpaceIsListedInDiskOrderAndIsTheFirstPreselectedChoice() throws {
+      var disk = LayoutFixture()
+      let macOS = disk.add(.macOS, "Macintosh HD", 266 * gb, free: 110 * gb)
+      let gap = disk.add(.free, "Free", 102_500_000_000)
+      let linux = disk.add(.linux, "Aurora", 126 * gb, members: 4, startsWithEFI: true)
+      let layout = disk.display()
+      XCTAssertEqual(layout.entries.map(\.id), [macOS, gap, linux])
+      XCTAssertEqual(
+        layout.entries[1], .free(id: gap, bytes: 102_500_000_000, installable: true))
+      XCTAssertEqual(layout.options.map(\.id), [gap, "shrink:\(macOS)"])
+      XCTAssertEqual(layout.preselectedOption?.id, gap)
+      XCTAssertEqual(layout.subtitle, PlainLanguage.partitionsFreeSpaceSubtitle)
+      let row = try XCTUnwrap(layout.row(linux))
+      XCTAssertEqual(row.detail, "126 GB · set up outside this app")
+      XCTAssertEqual(row.eraseTarget?.anchorUUID, "uuid-\(linux)")
+      XCTAssertEqual(row.eraseTarget?.memberUUIDs.count, 4)
+    }
+
+    func testTheLargestFreeSpaceIsPreselectedAndShrinkingNeverIs() {
+      var disk = LayoutFixture()
+      disk.add(.macOS, "Macintosh HD", 260 * gb, free: 110 * gb)
+      disk.add(.free, "Free", 45 * gb)
+      disk.add(.linux, "Aurora Alarm", 48 * gb, recognized: true)
+      let largest = disk.add(.free, "Free", 80 * gb)
+      XCTAssertEqual(disk.display().preselectedOption?.id, largest)
+      XCTAssertEqual(disk.display().options.map(\.kind), [.freeSpace, .freeSpace, .shrink])
+      // Free space the inventory doesn't admit is listed, but isn't a choice.
+      let none = disk.display(freeSpace: [])
+      XCTAssertNil(none.preselectedOption)
+      XCTAssertEqual(none.subtitle, PlainLanguage.partitionsSubtitle)
+      XCTAssertEqual(
+        none.entries.last, .free(id: largest, bytes: 80 * gb, installable: false))
+      // Alignment gaps aren't worth a line.
+      var gaps = LayoutFixture()
+      gaps.add(.macOS, "Macintosh HD", 400 * gb, free: 200 * gb)
+      gaps.add(.free, "Free", 20_000_000)
+      XCTAssertEqual(gaps.display(freeSpace: []).entries.count, 1)
     }
 
     func testTheScreenIsShownOnlyForAComplexLayout() {

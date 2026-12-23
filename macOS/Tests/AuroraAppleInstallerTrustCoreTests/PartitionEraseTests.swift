@@ -263,6 +263,37 @@
       XCTAssertEqual(targetBytes, recovery.offset - macOS.offset)
     }
 
+    func testAStartupVolumeBehindItsLinuxIsErasedTogetherWithIt() throws {
+      let fixture = try Fixture.base()
+      let esp = fixture.add(
+        "EFI", uuid: Fixture.uuid(700), size: 500 << 20, name: "EFI", after: 40 << 30)
+      let boot = fixture.add("Linux Filesystem", uuid: Fixture.uuid(710), size: 1 << 30)
+      let root = fixture.add("Linux Filesystem", uuid: Fixture.uuid(720), size: 4 << 30)
+      let stub = fixture.addContainer(
+        uuid: Fixture.uuid(740), size: 8 << 30, after: 0,
+        volumes: Fixture.systemVolumes("Lab Linux", number: 75),
+        systems: [
+          NativeSystemVolumeFacts(
+            group: Fixture.uuid(759), label: "Lab Linux", stub: true, version: "27.2",
+            bootPartitions: [esp])
+        ])
+      let before = fixture.disk.state.partitions
+      let plan = try AuroraRemovalPlan(
+        erasing: stub, disks: fixture.disk, collect: fixture.collect)
+      XCTAssertTrue(plan.ticket(id: UUID()).erases(exactly: [esp, boot, root, stub]))
+      // The container still goes first.
+      XCTAssertEqual(plan.members.map(\.uuid), [stub, esp, boot, root])
+      try AuroraRemovalExecutor(disks: fixture.disk, collect: fixture.collect).execute(plan) {
+        _ in
+      }
+      XCTAssertEqual(
+        fixture.disk.operations,
+        ["container:\(stub)", "erase:\(esp)", "erase:\(boot)", "erase:\(root)"])
+      XCTAssertEqual(
+        fixture.disk.state.partitions,
+        before.filter { ![esp, boot, root, stub].contains($0.uuid) })
+    }
+
     func testAPartitionWithAnotherFileSystemIsErasedAndAnAPFSDataContainerDeleted() throws {
       var fixture = try Fixture.base()
       let windows = fixture.add(

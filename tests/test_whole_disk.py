@@ -1631,6 +1631,8 @@ exit "${FAKE_RC:-0}"
         script = script.replace("/run/aurora-whole-disk", run_dir)
         script = script.replace("/proc/device-tree/chosen", os.path.join(root, "chosen"))
         script = script.replace("/dev/kmsg", "/dev/null")
+        # Root, or a Mac's user, can write the real one: the output would go there.
+        script = script.replace("/dev/console", os.path.join(root, "console"))
         hook = os.path.join(root, "hook.sh")
         with open(hook, "w") as f:
             f.write(script)
@@ -1971,6 +1973,8 @@ build
             "symlink:/usr/lib/systemd/system/initrd.target.wants/aurora-whole-disk-initramfs.service>"
             "../aurora-whole-disk-initramfs.service", added)
 
+    @unittest.skipIf(sys.platform == "darwin" or not shutil.which("make"),
+                     "needs make and the GNU install and sed")
     def test_make_install_wires_mkinitcpio_and_the_shared_runner(self):
         with tempfile.TemporaryDirectory() as d:
             result = subprocess.run(
@@ -2171,21 +2175,33 @@ class InitramfsHelpers(unittest.TestCase):
                 direct.assert_not_called()
 
 
+def sfdisk_has_sector_size():
+    """Ubuntu 24.04's sfdisk (2.39) has no --sector-size."""
+    return "--sector-size" in subprocess.run(["sfdisk", "--help"], capture_output=True,
+                                             text=True).stdout
+
+
+@unittest.skipUnless(shutil.which("sfdisk"), "needs sfdisk")
 class RawGpt(unittest.TestCase):
     """The tool's own GPT editor on an image file (both sector sizes): only
     the planned fields change, every other byte of every entry (attribute
     bits 3-47 too) stays, in both copies."""
 
     def make(self, sector):
+        self.sfdisk = ["sfdisk"]
+        if sector != 512:
+            if not sfdisk_has_sector_size():
+                self.skipTest("needs an sfdisk with --sector-size")
+            self.sfdisk += ["--sector-size", str(sector)]
         self.dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.dir)
         self.img = os.path.join(self.dir, "disk.img")
         with open(self.img, "wb") as f:
             f.truncate(15 << 30)
-        subprocess.run(["sfdisk", "--quiet", "--sector-size", str(sector), self.img],
+        subprocess.run([*self.sfdisk, "--quiet", self.img],
                        input=fx.sfdisk_script(sector), text=True, check=True)
         self.ss = sector
-        t = json.loads(subprocess.run(["sfdisk", "--json", "--sector-size", str(sector), self.img],
+        t = json.loads(subprocess.run([*self.sfdisk, "--json", self.img],
                                       capture_output=True, text=True, check=True).stdout)
         self.by = {p["name"]: {"uuid": p["uuid"].upper(), "start": p["start"] * sector,
                                "size": p["size"] * sector, "node": p["node"]}
@@ -2258,8 +2274,8 @@ class RawGpt(unittest.TestCase):
                 isc = self.by["isc"]["uuid"]
                 self.assertEqual(wd.entry_info(bytes.fromhex(after[isc]["backup"][1]))["attrs"],
                                  0x1000000000000021)
-                v = subprocess.run(["sfdisk", "--verify", "--sector-size", str(sector),
-                                    self.img], capture_output=True, text=True)
+                v = subprocess.run([*self.sfdisk, "--verify", self.img],
+                                   capture_output=True, text=True)
                 self.assertEqual(v.returncode, 0, v.stdout + v.stderr)
 
     def test_add_and_merge(self):

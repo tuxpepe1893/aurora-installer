@@ -65,9 +65,11 @@ Download the installer from [Aurora Installer releases](https://github.com/auror
 
 ## Install statistics
 
-**Share anonymous install statistics** on the Ready to install page is off unless you turn it on. **Show what will be sent** shows the report first. If you share, the app sends one report when the installation finishes or fails: installer version, channel and release, distribution, desktop, encryption, how the space was made, Mac model and chip, macOS version, Linux space rounded to 10 GB, times rounded to 10 seconds, and the step that stopped if it failed. It never sends serial numbers, names, error messages or logs.
+**Share anonymous install statistics** on the Ready to install page is off unless you turn it on. **Show what will be sent** shows the report first. If you didn't use the switch, the installer asks once when the installation finishes or fails, and sends nothing unless you choose **Share**. If you share, the app sends one report when the installation finishes or fails: installer version, channel and release, distribution, desktop, encryption, how the space was made, Mac model and chip, macOS version, Linux space rounded to 10 GB, times rounded to 10 seconds, and the step that stopped if it failed. It never sends serial numbers, names, error messages or logs.
 
-The choice applies to that installation only. It goes to Linux in `install.conf` (`stats=1` or `stats=0`), which then sends its [first-boot report](https://github.com/aurora-silicon/aurora-platform#first-boot-report), plus a short one for each setup step that fails, or sends nothing, without asking again. A Reset leaves it out, because an interrupted Reset resumes only with an identical `install.conf`; Linux asks instead.
+The choice applies to that installation only. It goes to Linux in `install.conf` (`stats=1` or `stats=0`), which then sends its [first-boot report](https://github.com/aurora-silicon/aurora-platform#first-boot-report), plus a short one for each setup step that fails, or sends nothing, without asking again. Choosing **Share** at the end covers the installer's report only: Linux already has `stats=0` and sends nothing. A Reset leaves it out, because an interrupted Reset resumes only with an identical `install.conf`; Linux asks instead.
+
+Until the result is known, the report's values are kept in a private file on the Mac, beside the saved installation. The file is deleted when the report is sent, when you choose **Don't Share**, or when you close the question.
 
 The [collector](https://github.com/aurora-silicon/telemetry/blob/main/PRIVACY.md) adds each report to its totals and discards it. The totals are public at [aurorasilicon.org/stats](https://aurorasilicon.org/stats/).
 

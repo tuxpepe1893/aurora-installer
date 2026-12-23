@@ -38,6 +38,12 @@ on:
         type: boolean
         default: false
         required: true
+      runner:
+        description: GitHub's Mac to build on. macos-15 has the same Xcode 26.2; use it when no macos-26 is free
+        type: choice
+        options: [macos-26, macos-15]
+        default: macos-26
+        required: true
       notes_path:
         description: Repo-relative Markdown release notes file (required when publish-release is true)
         default: ''
@@ -53,7 +59,7 @@ jobs:
     # The signing and notary secrets live in this environment. Its protection
     # rules (required reviewers) gate every run, whichever branch is dispatched.
     environment: apple-signing
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 90
     outputs:
       omarchy: ${{ steps.catalogs.outputs.omarchy }}
@@ -265,7 +271,7 @@ jobs:
                   with urllib.request.urlopen(url,timeout=60) as response:
                       live=json.loads(base64.b64decode(json.loads(response.read(1572864))['catalog']))
                   assert live['sequence']==catalog['sequence'],(profile.name,live['sequence'],catalog['sequence'])
-          assert len(schemas)==1 and len(set(map(frozenset,models_by_profile.values())))==1
+          assert len(schemas)==1
           keys=Path(os.environ['GITHUB_WORKSPACE'])/'delivery/keys'
 
           def models_in(path):
@@ -277,7 +283,14 @@ jobs:
           assert published in (models_in(keys/'supported-models-58.json'),
                                models_in(keys/'supported-models-65.json'))
           assert 'apple,j700' in published and published<=models_in(Path('scripts/supported-models.json'))
-          assert all(models==published for models in models_by_profile.values())
+          # Every profile offers every published Mac, except those the delivery
+          # holds back. A profile with the fix may offer such a Mac again.
+          held=json.loads((keys/'held-models.json').read_text())
+          assert set(held)<=published, set(held)-published
+          for profile,models in models_by_profile.items():
+              fixed={model for model,hold in held.items() if profile in hold['fixed_profiles']}
+              offered=published-set(held)
+              assert offered<=models<=offered|fixed,(profile,sorted(models^offered))
           PY
       - name: Install the pinned native build driver
         run: |
