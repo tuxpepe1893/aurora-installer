@@ -800,27 +800,54 @@ import Foundation
     // Completed journal must verify matching ESP handoff receipt (removed.json or claimed.json).
     let matchingRemoved = MacOSRemoval.linuxRecord(roundTrip, bootMode: .dualBoot)
     try MacOSRemoval.verifyCompletedHandoffReceipt(
-      journal: complete, removedRecord: matchingRemoved, claimedRecord: nil)
+      journal: complete, removed: .record(matchingRemoved), claimed: .absent)
     // Intermediate claimed.json is valid ONLY while full matching removed.json is still present.
     try MacOSRemoval.verifyCompletedHandoffReceipt(
-      journal: complete, removedRecord: matchingRemoved,
-      claimedRecord: ["schema": 1, "phase": "moved-root", "removedPartitionUUID": macStore, "espUUID": esp])
-    // Standalone claimed.json is valid ONLY for terminal phase == "claimed" with schema 1 and matching UUIDs.
+      journal: complete,
+      removed: .record(matchingRemoved),
+      claimed: .record([
+        "schema": 1,
+        "phase": "moved-root",
+        "removedPartitionUUID": macStore,
+        "espUUID": esp,
+      ]))
+    // Standalone claimed.json is valid ONLY when removed.json is genuinely absent (ENOENT),
+    // with terminal phase == "claimed", schema 1, and matching canonical UUIDs.
+    let validClaimed: [String: Any] = [
+      "schema": 1,
+      "phase": "claimed",
+      "removedPartitionUUID": macStore,
+      "espUUID": esp,
+    ]
     try MacOSRemoval.verifyCompletedHandoffReceipt(
-      journal: complete, removedRecord: nil,
-      claimedRecord: ["schema": 1, "phase": "claimed", "removedPartitionUUID": macStore, "espUUID": esp])
+      journal: complete, removed: .absent, claimed: .record(validClaimed))
     refused("no matching aurora/whole-disk/removed.json or terminal claimed.json receipt") {
       try MacOSRemoval.verifyCompletedHandoffReceipt(
-        journal: complete, removedRecord: nil, claimedRecord: nil)
+        journal: complete, removed: .absent, claimed: .absent)
     }
-    // Truncated 4-field removed.json missing mandatory store/container UUIDs or extents MUST refuse.
-    refused("no matching aurora/whole-disk/removed.json or terminal claimed.json receipt") {
+    // Terminal claimed.json MUST NEVER mask a conflicting or unreadable removed.json (R3-24).
+    var mismatchedRemoved = matchingRemoved
+    mismatchedRemoved["espUUID"] = boot
+    refused("does not match the completed macOS removal journal") {
       try MacOSRemoval.verifyCompletedHandoffReceipt(
         journal: complete,
-        removedRecord: [
+        removed: .record(mismatchedRemoved),
+        claimed: .record(validClaimed))
+    }
+    refused("unreadable or malformed") {
+      try MacOSRemoval.verifyCompletedHandoffReceipt(
+        journal: complete,
+        removed: .unreadable("corrupt JSON"),
+        claimed: .record(validClaimed))
+    }
+    // Truncated 4-field removed.json missing mandatory store/container UUIDs or extents MUST refuse.
+    refused("does not match the completed macOS removal journal") {
+      try MacOSRemoval.verifyCompletedHandoffReceipt(
+        journal: complete,
+        removed: .record([
           "schema": 1, "phase": "removed", "removedPartitionUUID": macStore, "espUUID": esp,
-        ],
-        claimedRecord: nil)
+        ]),
+        claimed: .absent)
     }
     for key in [
       "removedPartitionUUID", "removedContainerUUID", "installationStoreUUID", "espUUID",
@@ -828,20 +855,41 @@ import Foundation
     ] {
       var badRemoved = matchingRemoved
       badRemoved[key] = (badRemoved[key] is String) ? boot : UInt64(4096)
-      refused("no matching aurora/whole-disk/removed.json or terminal claimed.json receipt") {
+      refused("does not match the completed macOS removal journal") {
         try MacOSRemoval.verifyCompletedHandoffReceipt(
-          journal: complete, removedRecord: badRemoved, claimedRecord: nil)
+          journal: complete, removed: .record(badRemoved), claimed: .absent)
       }
+    }
+    // Embedded NUL / trailing bytes in UUIDs MUST refuse in both removed and claimed receipts (R3-23).
+    var nulRemoved = matchingRemoved
+    nulRemoved["removedPartitionUUID"] = macStore + "\0hidden"
+    refused("does not match the completed macOS removal journal") {
+      try MacOSRemoval.verifyCompletedHandoffReceipt(
+        journal: complete, removed: .record(nulRemoved), claimed: .absent)
+    }
+    refused("no matching aurora/whole-disk/removed.json or terminal claimed.json receipt") {
+      try MacOSRemoval.verifyCompletedHandoffReceipt(
+        journal: complete,
+        removed: .absent,
+        claimed: .record([
+          "schema": 1,
+          "phase": "claimed",
+          "removedPartitionUUID": macStore + "\0hidden",
+          "espUUID": esp,
+        ]))
     }
     // Standalone intermediate claimed.json phases (without removed.json) MUST refuse.
     for intermediatePhase in ["root-shrunk", "moved-root", "moving-boot", "moving-root"] {
       refused("no matching aurora/whole-disk/removed.json or terminal claimed.json receipt") {
         try MacOSRemoval.verifyCompletedHandoffReceipt(
-          journal: complete, removedRecord: nil,
-          claimedRecord: [
-            "schema": 1, "phase": intermediatePhase, "removedPartitionUUID": macStore,
+          journal: complete,
+          removed: .absent,
+          claimed: .record([
+            "schema": 1,
+            "phase": intermediatePhase,
+            "removedPartitionUUID": macStore,
             "espUUID": esp,
-          ])
+          ]))
       }
     }
     // Standalone terminal claimed.json missing schema, boolean schema, or missing espUUID MUST refuse.
@@ -853,7 +901,7 @@ import Foundation
     ] {
       refused("no matching aurora/whole-disk/removed.json or terminal claimed.json receipt") {
         try MacOSRemoval.verifyCompletedHandoffReceipt(
-          journal: complete, removedRecord: nil, claimedRecord: badClaimed)
+          journal: complete, removed: .absent, claimed: .record(badClaimed))
       }
     }
     try checkRetainedRecovery(before, after, plan, roundTrip)
@@ -1109,7 +1157,8 @@ import Foundation
       parsedAll.dryRun
         && parsedAll.options
           == MacOSRemovalOptions(
-            acceptRecoveryLockoutRisk: true, acceptMissingRecoveryKey: true))
+            acceptRecoveryLockoutRisk: true, acceptMissingRecoveryKey: true)
+    )
     for badArgs in [
       ["--unknown"],
       ["--dry-run", "--dry-run"],

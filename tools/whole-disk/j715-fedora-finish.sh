@@ -75,6 +75,14 @@ SYSCTL_DIR="${AURORA_AUTO_SYSCTL_DIR:-/etc/sysctl.d}"
 SYSTEM_CONF_DIR="${AURORA_AUTO_SYSTEM_CONF_DIR:-/etc/systemd/system.conf.d}"
 SBIN_DIR="${AURORA_AUTO_SBIN_DIR:-/usr/local/sbin}"
 WHOLE_DISK_PY="${AURORA_AUTO_WHOLE_DISK_PY:-/usr/lib/aurora-whole-disk/aurora_whole_disk.py}"
+LOCK_FILE="${AURORA_AUTO_LOCK_FILE:-}"
+if [[ -z "$LOCK_FILE" ]]; then
+    if [[ "${AURORA_AUTO_SKIP_SUDO:-0}" == "1" ]]; then
+        LOCK_FILE="${STATE_DIR}.lock"
+    else
+        LOCK_FILE="/run/aurora-whole-disk-auto.lock"
+    fi
+fi
 POLL_SEC="${AURORA_AUTO_POLL_SEC:-2}"
 MAX_WAIT_SEC="${AURORA_AUTO_MAX_WAIT_SEC:-10800}"
 REBOOT_DELAY="${AURORA_AUTO_REBOOT_DELAY:-10}"
@@ -90,6 +98,7 @@ fi
 GROWFS_ROOT_DROPIN="${SYSTEMD_DIR}/systemd-growfs-root.service.d/99-aurora-whole-disk-defer.conf"
 GROWFS_AT_DROPIN="${SYSTEMD_DIR}/systemd-growfs@.service.d/99-aurora-whole-disk-defer.conf"
 SYSCTL_DROPIN="${SYSCTL_DIR}/99-zz-aurora-whole-disk-no-hung-panic.conf"
+SYSCTL_PENDING_FLAG="${STATE_DIR}/sysctl-restore-pending"
 WATCHDOG_DROPIN="${SYSTEM_CONF_DIR}/99-zz-aurora-whole-disk-watchdog.conf"
 
 log() {
@@ -99,6 +108,19 @@ log() {
     printf '%s\n' "$msg"
     mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
     printf '%s\n' "$msg" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+acquire_lock() {
+    if ! command -v flock >/dev/null 2>&1; then
+        log "ERROR: flock is required for safe mutual exclusion; aborting."
+        exit 1
+    fi
+    mkdir -p "$(dirname "$LOCK_FILE")" 2>/dev/null || true
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+        log "ERROR: Another whole-disk orchestrator/finalizer holds lock $LOCK_FILE; aborting."
+        exit 1
+    fi
 }
 
 escape_ere() {
@@ -129,38 +151,149 @@ PY
         printf '%s\n' "$resolved"
         return 0
     fi
-    local cand
-    for cand in /boot/efi /efi /boot; do
-        if [[ -d "$cand" ]] && command -v mountpoint >/dev/null 2>&1 && mountpoint -q "$cand"; then
-            printf '%s\n' "$cand"
-            return 0
-        fi
-    done
     return 1
 }
 
-inspect_claimed_json() {
+classify_esp_state() {
     local esp="$1"
-    local file="$esp/aurora/whole-disk/claimed.json"
-    if [[ ! -e "$file" ]]; then
-        printf 'ABSENT\n'
-        return 0
-    fi
-    [[ -r "$file" ]] || return 1
-    "$PYTHON_BIN" -B - "$file" <<'PY'
-import json, sys
-try:
-    with open(sys.argv[1], "r", encoding="utf-8") as f:
-        obj = json.load(f)
-except Exception:
-    sys.exit(1)
-if not isinstance(obj, dict):
-    sys.exit(1)
-schema = obj.get("schema")
-phase = obj.get("phase")
-if type(schema) is not int or schema != 1 or not isinstance(phase, str) or not phase:
-    sys.exit(1)
-print(phase)
+    local exp_esp="${2:-${AURORA_AUTO_EXPECTED_ESP_UUID:-}}"
+    local exp_rem="${3:-}"
+    local use_fw="1"
+    [[ -n "${AURORA_AUTO_ESP:-}" ]] && use_fw="0"
+    "$PYTHON_BIN" -I -B - "$esp" "$WHOLE_DISK_PY" "$use_fw" "$exp_esp" "$exp_rem" <<'PY'
+import importlib.util, json, os, sys, uuid
+
+esp, py_path, use_fw, exp_esp, exp_rem = sys.argv[1:6]
+ZERO = "00000000-0000-0000-0000-000000000000"
+VALID_INTERMEDIATE = {
+    "moving", "moving-stub", "moving-esp", "moving-boot",
+    "moving-root", "moved-root", "root-shrinking", "root-shrunk",
+}
+
+def canon_uuid(val):
+    if not isinstance(val, str) or len(val.encode("utf-8")) != 36:
+        return None
+    try:
+        u = str(uuid.UUID(val)).upper()
+    except ValueError:
+        return None
+    if u != val.upper() or u == ZERO:
+        return None
+    return u
+
+def pos_int(val, allow_zero=False):
+    if type(val) is not int:
+        return False
+    return val >= 0 if allow_zero else val > 0
+
+fw_esp = None
+if use_fw == "1" and os.path.isfile(py_path) and os.path.isdir("/proc/device-tree/chosen"):
+    try:
+        spec = importlib.util.spec_from_file_location("aurora_whole_disk", py_path)
+        wd = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(wd)
+        fw_esp = canon_uuid(wd.read_chosen("/proc/device-tree/chosen")["esp"])
+    except Exception:
+        print("INVALID_ESP")
+        sys.exit(0)
+
+if exp_esp:
+    exp_esp = canon_uuid(exp_esp)
+    if not exp_esp or (fw_esp and exp_esp != fw_esp):
+        print("INVALID_ESP")
+        sys.exit(0)
+else:
+    exp_esp = fw_esp
+
+if exp_rem:
+    exp_rem = canon_uuid(exp_rem)
+    if not exp_rem:
+        print("INVALID_STATE")
+        sys.exit(0)
+
+base = os.path.join(esp, "aurora", "whole-disk")
+grow_p = os.path.join(base, "grow-luks.json")
+rem_p = os.path.join(base, "removed.json")
+clm_p = os.path.join(base, "claimed.json")
+
+if os.path.lexists(grow_p):
+    print("GROW_PENDING")
+    sys.exit(0)
+
+rem_exists = os.path.lexists(rem_p)
+clm_exists = os.path.lexists(clm_p)
+
+rem_obj = None
+if rem_exists:
+    try:
+        with open(rem_p, "r", encoding="utf-8") as f:
+            rem_obj = json.load(f)
+    except Exception:
+        print("INVALID_REMOVED")
+        sys.exit(0)
+    if not isinstance(rem_obj, dict) or type(rem_obj.get("schema")) is not int or rem_obj["schema"] != 1:
+        print("INVALID_REMOVED")
+        sys.exit(0)
+    if rem_obj.get("phase") != "removed":
+        print("INVALID_REMOVED")
+        sys.exit(0)
+    r_esp = canon_uuid(rem_obj.get("espUUID"))
+    r_part = canon_uuid(rem_obj.get("removedPartitionUUID"))
+    r_cont = canon_uuid(rem_obj.get("removedContainerUUID"))
+    r_store = canon_uuid(rem_obj.get("installationStoreUUID"))
+    if not (r_esp and r_part and r_cont and r_store):
+        print("INVALID_REMOVED")
+        sys.exit(0)
+    if not (pos_int(rem_obj.get("removedOffset"), True) and pos_int(rem_obj.get("removedSize"))
+            and pos_int(rem_obj.get("freeOffset"), True) and pos_int(rem_obj.get("freeSize"))):
+        print("INVALID_REMOVED")
+        sys.exit(0)
+    if (exp_esp and r_esp != exp_esp) or (exp_rem and r_part != exp_rem):
+        print("INVALID_REMOVED")
+        sys.exit(0)
+
+clm_obj = None
+if clm_exists:
+    try:
+        with open(clm_p, "r", encoding="utf-8") as f:
+            clm_obj = json.load(f)
+    except Exception:
+        print("INVALID_CLAIMED")
+        sys.exit(0)
+    if not isinstance(clm_obj, dict) or type(clm_obj.get("schema")) is not int or clm_obj["schema"] != 1:
+        print("INVALID_CLAIMED")
+        sys.exit(0)
+    c_phase = clm_obj.get("phase")
+    if not isinstance(c_phase, str) or (c_phase != "claimed" and c_phase not in VALID_INTERMEDIATE):
+        print("INVALID_CLAIMED")
+        sys.exit(0)
+    c_esp = canon_uuid(clm_obj.get("espUUID"))
+    c_part = canon_uuid(clm_obj.get("removedPartitionUUID"))
+    if not (c_esp and c_part):
+        print("INVALID_CLAIMED")
+        sys.exit(0)
+    if (exp_esp and c_esp != exp_esp) or (exp_rem and c_part != exp_rem):
+        print("INVALID_CLAIMED")
+        sys.exit(0)
+
+if not rem_exists and not clm_exists:
+    print("PRE_REMOVAL")
+elif rem_exists and not clm_exists:
+    print("REMOVED")
+elif not rem_exists and clm_exists:
+    if clm_obj["phase"] == "claimed":
+        print("CLAIMED")
+    else:
+        print("INCOMPLETE_CLAIMED")
+else:
+    if (clm_obj["phase"] == "claimed"
+            or canon_uuid(clm_obj["espUUID"]) != canon_uuid(rem_obj["espUUID"])
+            or canon_uuid(clm_obj["removedPartitionUUID"]) != canon_uuid(rem_obj["removedPartitionUUID"])):
+        print("CONFLICTING")
+    elif clm_obj["phase"] == "root-shrunk":
+        print("ROOT_SHRUNK")
+    else:
+        print("IN_PROGRESS")
 PY
 }
 
@@ -197,6 +330,10 @@ wait_for_unit_idle() {
                 ;;
             *)
                 res="$(unit_prop "$unit" Result || true)"
+                if [[ "$res" == "unknown" ]]; then
+                    log "ERROR: Could not query Result for $unit (ActiveState=$active SubState=$sub Result=unknown)."
+                    return 1
+                fi
                 log "$unit finished (ActiveState=$active SubState=$sub Result=$res)"
                 return 0
                 ;;
@@ -240,33 +377,38 @@ restore_fstab_swap_entry() {
     local swapfile="$1"
     local swap_ere
     swap_ere="$(escape_ere "$swapfile")"
-    [[ -f "$FSTAB" ]] || return 1
-    if grep -Eq "^${swap_ere}[[:space:]]" "$FSTAB"; then
+    if [[ ! -f "$FSTAB" || ! -r "$FSTAB" ]]; then
+        log "ERROR: $FSTAB is missing or unreadable; cannot restore $swapfile entry."
+        return 1
+    fi
+    if grep -Eq "^[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB"; then
         log "$swapfile entry is already active in $FSTAB"
         return 0
     fi
-    if grep -Eq "^#[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB"; then
+    if grep -Eq "^[[:space:]]*#[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB"; then
         log "Re-enabling $swapfile in $FSTAB"
-        if ! sed -i -E "s|^#[[:space:]]*${swap_ere}[[:space:]]|${swapfile} |" "$FSTAB"; then
+        if ! sed -i -E "s|^([[:space:]]*)#[[:space:]]*(${swap_ere}[[:space:]])|\1\2|" "$FSTAB"; then
             log "ERROR: Failed to uncomment $swapfile in $FSTAB."
             return 1
         fi
         if command -v restorecon >/dev/null 2>&1; then
             restorecon -v "$FSTAB" >> "$LOG_FILE" 2>&1 || true
         fi
-    elif [[ -s "$STATE_DIR/fstab.pre-reclaim" ]] && grep -Eq "^${swap_ere}[[:space:]]" "$STATE_DIR/fstab.pre-reclaim"; then
-        if [[ -n "${FSTAB_BACKUP_SHA256:-}" ]] && command -v sha256sum >/dev/null 2>&1; then
-            local got_sha=""
-            got_sha="$(sha256sum "$STATE_DIR/fstab.pre-reclaim" | awk '{print $1}')"
-            if [[ "$got_sha" != "$FSTAB_BACKUP_SHA256" ]]; then
-                log "ERROR: $STATE_DIR/fstab.pre-reclaim checksum mismatch; refusing unverified backup."
-                return 1
-            fi
+    elif [[ -s "$STATE_DIR/fstab.pre-reclaim" ]] && grep -Eq "^[[:space:]]*${swap_ere}[[:space:]]" "$STATE_DIR/fstab.pre-reclaim"; then
+        if [[ -z "${FSTAB_BACKUP_SHA256:-}" ]] || ! command -v sha256sum >/dev/null 2>&1; then
+            log "ERROR: Cannot verify $STATE_DIR/fstab.pre-reclaim digest (missing SHA-256); refusing unverified backup."
+            return 1
+        fi
+        local got_sha=""
+        got_sha="$(sha256sum "$STATE_DIR/fstab.pre-reclaim" | awk '{print $1}')"
+        if [[ "$got_sha" != "$FSTAB_BACKUP_SHA256" ]]; then
+            log "ERROR: $STATE_DIR/fstab.pre-reclaim checksum mismatch; refusing unverified backup."
+            return 1
         fi
         local saved_line=""
-        saved_line="$(grep -Em1 "^${swap_ere}[[:space:]]" "$STATE_DIR/fstab.pre-reclaim")"
+        saved_line="$(grep -Em1 "^[[:space:]]*${swap_ere}[[:space:]]" "$STATE_DIR/fstab.pre-reclaim")"
         log "Re-adding saved $swapfile entry to $FSTAB from verified backup"
-        printf '%s\n' "$saved_line" >> "$FSTAB"
+        printf '%s\n' "$saved_line" >> "$FSTAB" || return 1
         if command -v restorecon >/dev/null 2>&1; then
             restorecon -v "$FSTAB" >> "$LOG_FILE" 2>&1 || true
         fi
@@ -274,7 +416,7 @@ restore_fstab_swap_entry() {
         log "ERROR: No commented $swapfile entry in $FSTAB and no verified backup line available."
         return 1
     fi
-    if ! grep -Eq "^${swap_ere}[[:space:]]" "$FSTAB"; then
+    if ! grep -Eq "^[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB"; then
         log "ERROR: $swapfile entry is not active in $FSTAB after restore."
         return 1
     fi
@@ -320,7 +462,7 @@ mirror_log_to_usb() {
 }
 
 remove_temp_boot_overrides() {
-    local rc=0 removed_sysctl=0
+    local rc=0 need_sysctl_reload=0
     if [[ -e "$GROWFS_ROOT_DROPIN" ]]; then
         rm -f "$GROWFS_ROOT_DROPIN" || rc=1
         [[ ! -e "$GROWFS_ROOT_DROPIN" ]] || rc=1
@@ -334,16 +476,41 @@ remove_temp_boot_overrides() {
     if [[ -e "$SYSCTL_DROPIN" ]]; then
         rm -f "$SYSCTL_DROPIN" || rc=1
         [[ ! -e "$SYSCTL_DROPIN" ]] || rc=1
-        removed_sysctl=1
+        need_sysctl_reload=1
+    fi
+    if [[ -e "$SYSCTL_PENDING_FLAG" ]]; then
+        need_sysctl_reload=1
     fi
     if [[ -e "$WATCHDOG_DROPIN" ]]; then
         rm -f "$WATCHDOG_DROPIN" || rc=1
         [[ ! -e "$WATCHDOG_DROPIN" ]] || rc=1
     fi
-    if (( removed_sysctl == 1 )) && command -v sysctl >/dev/null 2>&1; then
-        if ! sysctl --system >> "$LOG_FILE" 2>&1; then
+    if (( need_sysctl_reload == 1 )); then
+        if ! command -v sysctl >/dev/null 2>&1; then
+            log "ERROR: sysctl command unavailable; cannot restore kernel.hung_task_panic."
+            rc=1
+        elif ! sysctl --system >> "$LOG_FILE" 2>&1; then
             log "ERROR: sysctl --system failed while restoring defaults."
             rc=1
+        else
+            local expected_hung="" cur_hung=""
+            if [[ -r "$SYSCTL_PENDING_FLAG" ]]; then
+                expected_hung="$(tr -d '[:space:]' < "$SYSCTL_PENDING_FLAG" 2>/dev/null || true)"
+            fi
+            if [[ "$expected_hung" =~ ^[0-9]+$ ]]; then
+                cur_hung="$(sysctl -n kernel.hung_task_panic 2>/dev/null || true)"
+                if [[ "$cur_hung" =~ ^[0-9]+$ && "$cur_hung" != "$expected_hung" ]]; then
+                    sysctl -w "kernel.hung_task_panic=$expected_hung" >> "$LOG_FILE" 2>&1 || true
+                    cur_hung="$(sysctl -n kernel.hung_task_panic 2>/dev/null || true)"
+                    if [[ "$cur_hung" != "$expected_hung" ]]; then
+                        log "ERROR: Live kernel.hung_task_panic=$cur_hung does not match original $expected_hung after sysctl restore."
+                        rc=1
+                    fi
+                fi
+            fi
+            if (( rc == 0 )); then
+                rm -f "$SYSCTL_PENDING_FLAG" 2>/dev/null || true
+            fi
         fi
     fi
     if command -v systemctl >/dev/null 2>&1; then
@@ -376,14 +543,14 @@ restore_swapfile() {
         if [[ -e "$swapfile" ]]; then
             if ! verify_swapfile_valid "$swapfile" "$expected_bytes"; then
                 log "WARNING: Existing inactive swapfile $swapfile is incomplete or invalid; removing and recreating..."
-                rm -f "$swapfile"
+                rm -f "$swapfile" || return 1
             else
                 log "Valid swapfile already exists at $swapfile"
             fi
         fi
         if [[ ! -e "$swapfile" ]]; then
             log "Recreating Btrfs swapfile: $swapfile (size=$size_spec)"
-            mkdir -p "$(dirname "$swapfile")"
+            mkdir -p "$(dirname "$swapfile")" || return 1
             if ! btrfs filesystem mkswapfile --size "$size_spec" "$swapfile"; then
                 log "ERROR: Failed to recreate swapfile $swapfile"
                 rm -f "$swapfile" 2>/dev/null || true
@@ -414,11 +581,14 @@ restore_swapfile() {
     fi
 
     # 2. ONLY AFTER swap activation is verified, restore /etc/fstab and reload systemd.
-    if [[ "$had_fstab" == "1" && -f "$FSTAB" ]]; then
+    if [[ "$had_fstab" == "1" ]]; then
         if ! restore_fstab_swap_entry "$swapfile"; then
             return 1
         fi
-        systemctl daemon-reload
+        if ! systemctl daemon-reload >> "$LOG_FILE" 2>&1; then
+            log "ERROR: systemctl daemon-reload failed after restoring $FSTAB."
+            return 1
+        fi
     fi
     return 0
 }
@@ -433,7 +603,7 @@ self_cleanup() {
         cleanup_rc=1
     fi
 
-    if [[ ! -f "$esp/aurora/whole-disk/grow-luks.json" && ! -f "$esp/aurora/whole-disk/removed.json" ]]; then
+    if [[ ! -e "$esp/aurora/whole-disk/grow-luks.json" && ! -e "$esp/aurora/whole-disk/removed.json" ]]; then
         log "Disabling aurora-whole-disk boot services and removing experimental opt-in flag"
         if ! systemctl disable aurora-whole-disk-move.service aurora-whole-disk-claim.service >> "$LOG_FILE" 2>&1; then
             log "ERROR: Failed to disable aurora-whole-disk-move/claim services."
@@ -475,18 +645,39 @@ self_cleanup() {
         return 1
     fi
 
+    # Publish & verify completed.json explicitly (never relying on errexit under `if !`)
+    # BEFORE deleting state.env and recovery files (R3-07, R3-12).
     local completed_json="$STATE_DIR/completed.json"
-    local now_iso
+    local now_iso managed_swap_json="false"
+    if [[ "${SWAP_WAS_REMOVED:-0}" == "1" || "${SWAP_EXISTED_ORIG:-0}" == "1" || "${SWAP_WAS_ACTIVE_ORIG:-0}" == "1" || "${SWAP_HAD_FSTAB_ENTRY:-0}" == "1" ]]; then
+        managed_swap_json="true"
+    fi
     now_iso="$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo unknown)"
-    mkdir -p "$STATE_DIR"
-    printf '{"status":"completed","completedAt":"%s"}\n' "$now_iso" > "${completed_json}.tmp"
-    mv -f "${completed_json}.tmp" "$completed_json"
-    rm -f "$STATE_DIR/state.env" "$STATE_DIR/state.env.tmp" "$STATE_DIR/shrunk-reboot-count" "$STATE_DIR/fstab.pre-reclaim" "$STATE_DIR/fstab.pre-reclaim.tmp"
+    if ! mkdir -p "$STATE_DIR"; then
+        log "ERROR: Failed to create $STATE_DIR for completed.json."
+        return 1
+    fi
+    if ! printf '{"status":"completed","completedAt":"%s","managedSwap":%s}\n' "$now_iso" "$managed_swap_json" > "${completed_json}.tmp"; then
+        log "ERROR: Failed to write ${completed_json}.tmp; preserving $STATE_DIR/state.env."
+        rm -f "${completed_json}.tmp" 2>/dev/null || true
+        return 1
+    fi
+    if ! mv -f -T "${completed_json}.tmp" "$completed_json" || [[ ! -f "$completed_json" || -L "$completed_json" || ! -s "$completed_json" ]]; then
+        log "ERROR: Failed to publish $completed_json; preserving $STATE_DIR/state.env."
+        rm -f "${completed_json}.tmp" 2>/dev/null || true
+        return 1
+    fi
+    if ! rm -f "$STATE_DIR/state.env" "$STATE_DIR/state.env.tmp" "$STATE_DIR/shrunk-reboot-count" "$STATE_DIR/fstab.pre-reclaim" "$STATE_DIR/fstab.pre-reclaim.tmp" "$SYSCTL_PENDING_FLAG" || [[ -e "$STATE_DIR/state.env" ]]; then
+        log "ERROR: Failed to remove recovery state files after publishing $completed_json."
+        return 1
+    fi
     sync 2>/dev/null || true
     return 0
 }
 
 main() {
+    acquire_lock
+
     local state_file="$STATE_DIR/state.env"
     if [[ ! -f "$state_file" ]]; then
         log "No active state file ($state_file); nothing to do."
@@ -525,21 +716,12 @@ main() {
     grow_active="$(unit_prop "aurora-whole-disk-grow-luks.service" ActiveState || true)"
     grow_result="$(unit_prop "aurora-whole-disk-grow-luks.service" Result || true)"
 
-    local removed_json="$esp/aurora/whole-disk/removed.json"
-    local claimed_json="$esp/aurora/whole-disk/claimed.json"
-    local grow_json="$esp/aurora/whole-disk/grow-luks.json"
-    local phase=""
-    if ! phase="$(inspect_claimed_json "$esp")"; then
-        log "ERROR: $claimed_json is unreadable or malformed; refusing to reboot or clean up."
-        dump_diagnostics
-        mirror_log_to_usb
-        exit 1
-    fi
-    [[ "$phase" != "ABSENT" ]] || phase=""
-    log "Observed state: phase='${phase:-none}' removed.json=$([[ -f "$removed_json" ]] && echo present || echo absent) grow-luks.json=$([[ -f "$grow_json" ]] && echo present || echo absent) move=${move_active}/${move_result} claim=${claim_active}/${claim_result} grow=${grow_active}/${grow_result}"
+    local esp_state
+    esp_state="$(classify_esp_state "$esp" "${EXPECTED_ESP_UUID:-}" "${EXPECTED_REMOVED_UUID:-}")"
+    log "Observed state: esp_state=${esp_state} move=${move_active}/${move_result} claim=${claim_active}/${claim_result} grow=${grow_active}/${grow_result}"
 
     # Branch A: Boot 1 finished moving & shrinking Btrfs -> reboot once into Boot 2 encrypted move.
-    if [[ "$phase" == "root-shrunk" && -f "$removed_json" && "$move_active" == "inactive" && "$move_result" == "success" && "$claim_active" == "inactive" && "$claim_result" == "success" ]]; then
+    if [[ "$esp_state" == "ROOT_SHRUNK" && "$move_active" == "inactive" && "$move_result" == "success" && "$claim_active" == "inactive" && "$claim_result" == "success" && "$grow_active" == "inactive" && "$grow_result" == "success" ]]; then
         local counter_file="$STATE_DIR/shrunk-reboot-count"
         local count=0
         if [[ -f "$counter_file" ]]; then
@@ -549,7 +731,7 @@ main() {
             count=1
         fi
         if (( count >= 1 )); then
-            log "ERROR: Anti-loop protection triggered: shrunk-reboot-count=$count (>= 1) while still at phase=root-shrunk. Refusing automatic reboot."
+            log "ERROR: Anti-loop protection triggered: shrunk-reboot-count=$count (>= 1) while still at ROOT_SHRUNK. Refusing automatic reboot."
             dump_diagnostics
             mirror_log_to_usb
             exit 1
@@ -557,18 +739,19 @@ main() {
         printf '%d\n' "$(( count + 1 ))" > "${counter_file}.tmp"
         mv -f "${counter_file}.tmp" "$counter_file"
         sync 2>/dev/null || true
-        log "Boot 1 Btrfs shrink complete (phase=root-shrunk); rebooting automatically into Boot 2 encrypted root move in ${REBOOT_DELAY}s..."
+        log "Boot 1 Btrfs shrink complete (ROOT_SHRUNK); rebooting automatically into Boot 2 encrypted root move in ${REBOOT_DELAY}s..."
         mirror_log_to_usb
         if (( REBOOT_DELAY > 0 )); then
             sleep "$REBOOT_DELAY"
         fi
         sync 2>/dev/null || true
+        exec 9>&-
         exec systemctl --no-block reboot
     fi
 
     # Branch B: Boot 3 complete -> restore swapfile (verified!), verify teardown, log completion.
-    if [[ "$phase" == "claimed" && ! -f "$removed_json" && ! -f "$grow_json" && "$move_active" == "inactive" && "$move_result" == "success" && "$claim_active" == "inactive" && "$claim_result" == "success" && "$grow_active" == "inactive" && "$grow_result" == "success" ]]; then
-        log "Boot 3 whole-disk claim complete (phase=claimed, removed.json cleared). Restoring swapfile and finishing..."
+    if [[ "$esp_state" == "CLAIMED" && "$move_active" == "inactive" && "$move_result" == "success" && "$claim_active" == "inactive" && "$claim_result" == "success" && "$grow_active" == "inactive" && "$grow_result" == "success" ]]; then
+        log "Boot 3 whole-disk claim complete (CLAIMED, removed.json cleared). Restoring swapfile and finishing..."
         if ! restore_swapfile; then
             log "ERROR: Swapfile restoration failed; preserving $STATE_DIR/state.env and temporary overrides for manual recovery (--restore-swap-only)."
             dump_diagnostics
@@ -591,7 +774,7 @@ main() {
     fi
 
     # Branch C: Failure or unexpected state — NEVER reboot.
-    log "ERROR: Reclaim did not reach an expected handoff/completion state (phase='${phase:-none}', move=${move_active}/${move_result}, claim=${claim_active}/${claim_result}, grow=${grow_active}/${grow_result}). Refusing to reboot."
+    log "ERROR: Reclaim did not reach an expected handoff/completion state (esp_state=${esp_state}, move=${move_active}/${move_result}, claim=${claim_active}/${claim_result}, grow=${grow_active}/${grow_result}). Refusing to reboot."
     dump_diagnostics
     mirror_log_to_usb
     exit 1
@@ -685,6 +868,7 @@ fi
 GROWFS_ROOT_DROPIN="${SYSTEMD_DIR}/systemd-growfs-root.service.d/99-aurora-whole-disk-defer.conf"
 GROWFS_AT_DROPIN="${SYSTEMD_DIR}/systemd-growfs@.service.d/99-aurora-whole-disk-defer.conf"
 SYSCTL_DROPIN="${SYSCTL_DIR}/99-zz-aurora-whole-disk-no-hung-panic.conf"
+SYSCTL_PENDING_FLAG="${STATE_DIR}/sysctl-restore-pending"
 WATCHDOG_DROPIN="${SYSTEM_CONF_DIR}/99-zz-aurora-whole-disk-watchdog.conf"
 
 # Defer creating/appending to LOG_FILE until after fail-closed prechecks pass
@@ -704,12 +888,13 @@ log() {
 
 acquire_lock() {
     if ! command -v flock >/dev/null 2>&1; then
-        return 0
+        echo "ERROR: flock is required for safe mutual exclusion; aborting." >&2
+        exit 1
     fi
     mkdir -p "$(dirname "$LOCK_FILE")" 2>/dev/null || true
     exec 9>"$LOCK_FILE"
     if ! flock -n 9; then
-        echo "ERROR: Another instance of 3-FINISH-IN-FEDORA.sh is already running (lock: $LOCK_FILE)." >&2
+        echo "ERROR: Another instance of 3-FINISH-IN-FEDORA.sh (or auto-finalizer) is already running (lock: $LOCK_FILE)." >&2
         exit 1
     fi
 }
@@ -729,7 +914,7 @@ mirror_log_to_usb() {
 }
 
 remove_temp_boot_overrides() {
-    local rc=0 removed_sysctl=0
+    local rc=0 need_sysctl_reload=0
     if [[ -e "$GROWFS_ROOT_DROPIN" ]]; then
         rm -f "$GROWFS_ROOT_DROPIN" || rc=1
         [[ ! -e "$GROWFS_ROOT_DROPIN" ]] || rc=1
@@ -743,16 +928,41 @@ remove_temp_boot_overrides() {
     if [[ -e "$SYSCTL_DROPIN" ]]; then
         rm -f "$SYSCTL_DROPIN" || rc=1
         [[ ! -e "$SYSCTL_DROPIN" ]] || rc=1
-        removed_sysctl=1
+        need_sysctl_reload=1
+    fi
+    if [[ -e "$SYSCTL_PENDING_FLAG" ]]; then
+        need_sysctl_reload=1
     fi
     if [[ -e "$WATCHDOG_DROPIN" ]]; then
         rm -f "$WATCHDOG_DROPIN" || rc=1
         [[ ! -e "$WATCHDOG_DROPIN" ]] || rc=1
     fi
-    if (( removed_sysctl == 1 )) && command -v sysctl >/dev/null 2>&1; then
-        if ! sysctl --system >> "$LOG_FILE" 2>&1; then
+    if (( need_sysctl_reload == 1 )); then
+        if ! command -v sysctl >/dev/null 2>&1; then
+            log "ERROR: sysctl command unavailable; cannot restore kernel.hung_task_panic."
+            rc=1
+        elif ! sysctl --system >> "$LOG_FILE" 2>&1; then
             log "ERROR: sysctl --system failed while restoring defaults."
             rc=1
+        else
+            local expected_hung="" cur_hung=""
+            if [[ -r "$SYSCTL_PENDING_FLAG" ]]; then
+                expected_hung="$(tr -d '[:space:]' < "$SYSCTL_PENDING_FLAG" 2>/dev/null || true)"
+            fi
+            if [[ "$expected_hung" =~ ^[0-9]+$ ]]; then
+                cur_hung="$(sysctl -n kernel.hung_task_panic 2>/dev/null || true)"
+                if [[ "$cur_hung" =~ ^[0-9]+$ && "$cur_hung" != "$expected_hung" ]]; then
+                    sysctl -w "kernel.hung_task_panic=$expected_hung" >> "$LOG_FILE" 2>&1 || true
+                    cur_hung="$(sysctl -n kernel.hung_task_panic 2>/dev/null || true)"
+                    if [[ "$cur_hung" != "$expected_hung" ]]; then
+                        log "ERROR: Live kernel.hung_task_panic=$cur_hung does not match original $expected_hung after sysctl restore."
+                        rc=1
+                    fi
+                fi
+            fi
+            if (( rc == 0 )); then
+                rm -f "$SYSCTL_PENDING_FLAG" 2>/dev/null || true
+            fi
         fi
     fi
     if command -v systemctl >/dev/null 2>&1; then
@@ -809,23 +1019,154 @@ PY
         printf '%s\n' "$resolved"
         return 0
     fi
-    local cand
-    for cand in /boot/efi /efi /boot; do
-        if [[ -d "$cand" ]] && command -v mountpoint >/dev/null 2>&1 && mountpoint -q "$cand"; then
-            printf '%s\n' "$cand"
-            return 0
-        fi
-    done
     return 1
 }
 
-inspect_claimed_json() {
+classify_esp_state() {
     local esp="$1"
-    local file="$esp/aurora/whole-disk/claimed.json"
-    if [[ ! -e "$file" ]]; then
-        printf 'ABSENT\n'
-        return 0
-    fi
+    local exp_esp="${2:-${AURORA_AUTO_EXPECTED_ESP_UUID:-}}"
+    local exp_rem="${3:-}"
+    local use_fw="1"
+    [[ -n "${AURORA_AUTO_ESP:-}" ]] && use_fw="0"
+    "$PYTHON_BIN" -I -B - "$esp" "$WHOLE_DISK_PY" "$use_fw" "$exp_esp" "$exp_rem" <<'PY'
+import importlib.util, json, os, sys, uuid
+
+esp, py_path, use_fw, exp_esp, exp_rem = sys.argv[1:6]
+ZERO = "00000000-0000-0000-0000-000000000000"
+VALID_INTERMEDIATE = {
+    "moving", "moving-stub", "moving-esp", "moving-boot",
+    "moving-root", "moved-root", "root-shrinking", "root-shrunk",
+}
+
+def canon_uuid(val):
+    if not isinstance(val, str) or len(val.encode("utf-8")) != 36:
+        return None
+    try:
+        u = str(uuid.UUID(val)).upper()
+    except ValueError:
+        return None
+    if u != val.upper() or u == ZERO:
+        return None
+    return u
+
+def pos_int(val, allow_zero=False):
+    if type(val) is not int:
+        return False
+    return val >= 0 if allow_zero else val > 0
+
+fw_esp = None
+if use_fw == "1" and os.path.isfile(py_path) and os.path.isdir("/proc/device-tree/chosen"):
+    try:
+        spec = importlib.util.spec_from_file_location("aurora_whole_disk", py_path)
+        wd = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(wd)
+        fw_esp = canon_uuid(wd.read_chosen("/proc/device-tree/chosen")["esp"])
+    except Exception:
+        print("INVALID_ESP")
+        sys.exit(0)
+
+if exp_esp:
+    exp_esp = canon_uuid(exp_esp)
+    if not exp_esp or (fw_esp and exp_esp != fw_esp):
+        print("INVALID_ESP")
+        sys.exit(0)
+else:
+    exp_esp = fw_esp
+
+if exp_rem:
+    exp_rem = canon_uuid(exp_rem)
+    if not exp_rem:
+        print("INVALID_STATE")
+        sys.exit(0)
+
+base = os.path.join(esp, "aurora", "whole-disk")
+grow_p = os.path.join(base, "grow-luks.json")
+rem_p = os.path.join(base, "removed.json")
+clm_p = os.path.join(base, "claimed.json")
+
+if os.path.lexists(grow_p):
+    print("GROW_PENDING")
+    sys.exit(0)
+
+rem_exists = os.path.lexists(rem_p)
+clm_exists = os.path.lexists(clm_p)
+
+rem_obj = None
+if rem_exists:
+    try:
+        with open(rem_p, "r", encoding="utf-8") as f:
+            rem_obj = json.load(f)
+    except Exception:
+        print("INVALID_REMOVED")
+        sys.exit(0)
+    if not isinstance(rem_obj, dict) or type(rem_obj.get("schema")) is not int or rem_obj["schema"] != 1:
+        print("INVALID_REMOVED")
+        sys.exit(0)
+    if rem_obj.get("phase") != "removed":
+        print("INVALID_REMOVED")
+        sys.exit(0)
+    r_esp = canon_uuid(rem_obj.get("espUUID"))
+    r_part = canon_uuid(rem_obj.get("removedPartitionUUID"))
+    r_cont = canon_uuid(rem_obj.get("removedContainerUUID"))
+    r_store = canon_uuid(rem_obj.get("installationStoreUUID"))
+    if not (r_esp and r_part and r_cont and r_store):
+        print("INVALID_REMOVED")
+        sys.exit(0)
+    if not (pos_int(rem_obj.get("removedOffset"), True) and pos_int(rem_obj.get("removedSize"))
+            and pos_int(rem_obj.get("freeOffset"), True) and pos_int(rem_obj.get("freeSize"))):
+        print("INVALID_REMOVED")
+        sys.exit(0)
+    if (exp_esp and r_esp != exp_esp) or (exp_rem and r_part != exp_rem):
+        print("INVALID_REMOVED")
+        sys.exit(0)
+
+clm_obj = None
+if clm_exists:
+    try:
+        with open(clm_p, "r", encoding="utf-8") as f:
+            clm_obj = json.load(f)
+    except Exception:
+        print("INVALID_CLAIMED")
+        sys.exit(0)
+    if not isinstance(clm_obj, dict) or type(clm_obj.get("schema")) is not int or clm_obj["schema"] != 1:
+        print("INVALID_CLAIMED")
+        sys.exit(0)
+    c_phase = clm_obj.get("phase")
+    if not isinstance(c_phase, str) or (c_phase != "claimed" and c_phase not in VALID_INTERMEDIATE):
+        print("INVALID_CLAIMED")
+        sys.exit(0)
+    c_esp = canon_uuid(clm_obj.get("espUUID"))
+    c_part = canon_uuid(clm_obj.get("removedPartitionUUID"))
+    if not (c_esp and c_part):
+        print("INVALID_CLAIMED")
+        sys.exit(0)
+    if (exp_esp and c_esp != exp_esp) or (exp_rem and c_part != exp_rem):
+        print("INVALID_CLAIMED")
+        sys.exit(0)
+
+if not rem_exists and not clm_exists:
+    print("PRE_REMOVAL")
+elif rem_exists and not clm_exists:
+    print("REMOVED")
+elif not rem_exists and clm_exists:
+    if clm_obj["phase"] == "claimed":
+        print("CLAIMED")
+    else:
+        print("INCOMPLETE_CLAIMED")
+else:
+    if (clm_obj["phase"] == "claimed"
+            or canon_uuid(clm_obj["espUUID"]) != canon_uuid(rem_obj["espUUID"])
+            or canon_uuid(clm_obj["removedPartitionUUID"]) != canon_uuid(rem_obj["removedPartitionUUID"])):
+        print("CONFLICTING")
+    elif clm_obj["phase"] == "root-shrunk":
+        print("ROOT_SHRUNK")
+    else:
+        print("IN_PROGRESS")
+PY
+}
+
+read_completed_managed_swap() {
+    local file="$STATE_DIR/completed.json"
     [[ -r "$file" ]] || return 1
     "$PYTHON_BIN" -B - "$file" <<'PY'
 import json, sys
@@ -834,13 +1175,15 @@ try:
         obj = json.load(f)
 except Exception:
     sys.exit(1)
-if not isinstance(obj, dict):
+if not isinstance(obj, dict) or obj.get("status") != "completed":
     sys.exit(1)
-schema = obj.get("schema")
-phase = obj.get("phase")
-if type(schema) is not int or schema != 1 or not isinstance(phase, str) or not phase:
-    sys.exit(1)
-print(phase)
+ms = obj.get("managedSwap")
+if ms is False:
+    print("false")
+elif ms is True:
+    print("true")
+else:
+    print("unknown")
 PY
 }
 
@@ -897,33 +1240,38 @@ restore_fstab_swap_entry() {
     local swapfile="$1"
     local swap_ere
     swap_ere="$(escape_ere "$swapfile")"
-    [[ -f "$FSTAB" ]] || return 1
-    if grep -Eq "^${swap_ere}[[:space:]]" "$FSTAB"; then
+    if [[ ! -f "$FSTAB" || ! -r "$FSTAB" ]]; then
+        log "ERROR: $FSTAB is missing or unreadable; cannot restore $swapfile entry."
+        return 1
+    fi
+    if grep -Eq "^[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB"; then
         log "$swapfile entry is already active in $FSTAB"
         return 0
     fi
-    if grep -Eq "^#[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB"; then
+    if grep -Eq "^[[:space:]]*#[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB"; then
         log "Re-enabling $swapfile in $FSTAB"
-        if ! sed -i -E "s|^#[[:space:]]*${swap_ere}[[:space:]]|${swapfile} |" "$FSTAB"; then
+        if ! sed -i -E "s|^([[:space:]]*)#[[:space:]]*(${swap_ere}[[:space:]])|\1\2|" "$FSTAB"; then
             log "ERROR: Failed to uncomment $swapfile in $FSTAB."
             return 1
         fi
         if command -v restorecon >/dev/null 2>&1; then
             restorecon -v "$FSTAB" >> "$LOG_FILE" 2>&1 || true
         fi
-    elif [[ -s "$STATE_DIR/fstab.pre-reclaim" ]] && grep -Eq "^${swap_ere}[[:space:]]" "$STATE_DIR/fstab.pre-reclaim"; then
-        if [[ -n "${FSTAB_BACKUP_SHA256:-}" ]] && command -v sha256sum >/dev/null 2>&1; then
-            local got_sha=""
-            got_sha="$(sha256sum "$STATE_DIR/fstab.pre-reclaim" | awk '{print $1}')"
-            if [[ "$got_sha" != "$FSTAB_BACKUP_SHA256" ]]; then
-                log "ERROR: $STATE_DIR/fstab.pre-reclaim checksum mismatch; refusing unverified backup."
-                return 1
-            fi
+    elif [[ -s "$STATE_DIR/fstab.pre-reclaim" ]] && grep -Eq "^[[:space:]]*${swap_ere}[[:space:]]" "$STATE_DIR/fstab.pre-reclaim"; then
+        if [[ -z "${FSTAB_BACKUP_SHA256:-}" ]] || ! command -v sha256sum >/dev/null 2>&1; then
+            log "ERROR: Cannot verify $STATE_DIR/fstab.pre-reclaim digest (missing SHA-256); refusing unverified backup."
+            return 1
+        fi
+        local got_sha=""
+        got_sha="$(sha256sum "$STATE_DIR/fstab.pre-reclaim" | awk '{print $1}')"
+        if [[ "$got_sha" != "$FSTAB_BACKUP_SHA256" ]]; then
+            log "ERROR: $STATE_DIR/fstab.pre-reclaim checksum mismatch; refusing unverified backup."
+            return 1
         fi
         local saved_line=""
-        saved_line="$(grep -Em1 "^${swap_ere}[[:space:]]" "$STATE_DIR/fstab.pre-reclaim")"
+        saved_line="$(grep -Em1 "^[[:space:]]*${swap_ere}[[:space:]]" "$STATE_DIR/fstab.pre-reclaim")"
         log "Re-adding saved $swapfile entry to $FSTAB from verified backup"
-        printf '%s\n' "$saved_line" >> "$FSTAB"
+        printf '%s\n' "$saved_line" >> "$FSTAB" || return 1
         if command -v restorecon >/dev/null 2>&1; then
             restorecon -v "$FSTAB" >> "$LOG_FILE" 2>&1 || true
         fi
@@ -931,7 +1279,7 @@ restore_fstab_swap_entry() {
         log "ERROR: No commented $swapfile entry in $FSTAB and no verified backup line available."
         return 1
     fi
-    if ! grep -Eq "^${swap_ere}[[:space:]]" "$FSTAB"; then
+    if ! grep -Eq "^[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB"; then
         log "ERROR: $swapfile entry is not active in $FSTAB after restore."
         return 1
     fi
@@ -954,28 +1302,12 @@ run_whole_disk_plan() {
 
 is_already_armed() {
     [[ -f "$STATE_DIR/state.env" || \
+       -f "$SYSCTL_PENDING_FLAG" || \
        -f "$SYSTEMD_DIR/aurora-j715-whole-disk-auto.service" || \
        -f "$GROWFS_ROOT_DROPIN" || \
        -f "$GROWFS_AT_DROPIN" || \
        -f "$SYSCTL_DROPIN" || \
        -f "$WATCHDOG_DROPIN" ]]
-}
-
-validate_removed_json() {
-    local file="$1"
-    [[ -r "$file" ]] || return 1
-    "$PYTHON_BIN" -B - "$file" <<'PY'
-import json, sys
-try:
-    with open(sys.argv[1], "r", encoding="utf-8") as f:
-        obj = json.load(f)
-except Exception as e:
-    print(f"invalid JSON: {e}", file=sys.stderr)
-    sys.exit(1)
-if not isinstance(obj, dict) or obj.get("schema") != 1 or obj.get("phase") != "removed":
-    print(f"unexpected removed.json schema={obj.get('schema') if isinstance(obj, dict) else None!r} phase={obj.get('phase') if isinstance(obj, dict) else None!r}", file=sys.stderr)
-    sys.exit(1)
-PY
 }
 
 compute_swap_size_spec() {
@@ -1050,9 +1382,9 @@ show_status() {
     if [[ -r "$FSTAB" ]]; then
         local swap_ere
         swap_ere="$(escape_ere "$SWAPFILE")"
-        if grep -Eq "^${swap_ere}[[:space:]]" "$FSTAB"; then
+        if grep -Eq "^[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB"; then
             echo "fstab swap:      active entry"
-        elif grep -Eq "^#[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB"; then
+        elif grep -Eq "^[[:space:]]*#[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB"; then
             echo "fstab swap:      commented out"
         else
             echo "fstab swap:      not listed"
@@ -1103,75 +1435,122 @@ show_status() {
 }
 
 restore_swap_explicit() {
-    local esp="" c_state=""
+    local esp="" esp_state=""
     if ! esp="$(resolve_verified_esp)"; then
         echo "ERROR: Could not verify mounted EFI System Partition; refusing to disarm services or restore swapfile." >&2
         return 1
     fi
-    # Refuse if any migration worker is currently running or status cannot be queried.
-    if command -v systemctl >/dev/null 2>&1; then
-        local u active
-        for u in aurora-whole-disk-move.service aurora-whole-disk-claim.service aurora-whole-disk-grow-luks.service; do
-            active="$(systemctl show -p ActiveState --value "$u" 2>/dev/null || echo "unknown")"
-            case "$active" in
-                activating|active|deactivating|reloading)
-                    echo "ERROR: Whole-disk worker $u is currently active ($active). Do NOT restore swapfile or disarm while running." >&2
-                    return 1
-                    ;;
-            esac
-        done
-    fi
-    # Refuse mid-migration swapfile restoration (partitions moved / shrink in flight / malformed record).
-    if [[ -e "$esp/aurora/whole-disk/grow-luks.json" ]]; then
-        echo "ERROR: Whole-disk LUKS growth is pending ($esp/aurora/whole-disk/grow-luks.json). Do NOT restore swapfile mid-migration." >&2
+    # Fail closed unless systemctl is available AND every migration worker
+    # explicitly reports an idle state (`inactive` or `failed`) (R3-02).
+    if ! command -v systemctl >/dev/null 2>&1; then
+        echo "ERROR: systemctl is unavailable; cannot confirm whole-disk workers are idle. Refusing to disarm or restore swapfile." >&2
         return 1
     fi
-    if ! c_state="$(inspect_claimed_json "$esp")"; then
-        echo "ERROR: $esp/aurora/whole-disk/claimed.json is unreadable or malformed. Refusing to disarm services or restore swapfile." >&2
-        return 1
-    fi
-    if [[ "$c_state" != "ABSENT" && "$c_state" != "claimed" ]]; then
-        echo "ERROR: Whole-disk migration is already in progress (phase='$c_state'). Do NOT restore swapfile mid-migration; inspect journalctl first." >&2
-        return 1
-    fi
-    if [[ -e "$esp/aurora/whole-disk/removed.json" ]]; then
-        if [[ "$c_state" == "claimed" ]]; then
-            echo "ERROR: Ambiguous ESP state: both removed.json and claimed.json (phase=claimed) exist. Refusing to disarm or restore swapfile." >&2
+    local u active=""
+    for u in aurora-whole-disk-move.service aurora-whole-disk-claim.service aurora-whole-disk-grow-luks.service; do
+        if ! active="$(systemctl show -p ActiveState --value "$u" 2>/dev/null)" || [[ -z "$active" ]]; then
+            echo "ERROR: Could not query systemd ActiveState for $u (unknown/unavailable). Refusing to disarm or restore swapfile." >&2
             return 1
         fi
-        # Confirm disk geometry is still strictly at stage=initial before disarming.
-        if ! validate_removed_json "$esp/aurora/whole-disk/removed.json"; then
-            echo "ERROR: $esp/aurora/whole-disk/removed.json is invalid; refusing to disarm without verified initial geometry." >&2
-            return 1
-        fi
-        if ! run_pre_swap_validation "$esp" >/dev/null; then
-            echo "ERROR: Disk geometry is not confirmed at stage=initial; refusing to disarm or restore swapfile mid-migration." >&2
-            return 1
-        fi
-    fi
+        case "$active" in
+            inactive|failed) ;;
+            *)
+                echo "ERROR: Whole-disk worker $u is not idle (ActiveState='$active'). Do NOT restore swapfile or disarm while active/unknown." >&2
+                return 1
+                ;;
+        esac
+    done
 
-    LOG_ENABLED=1
+    local has_state_env=0
     local size_spec="24g"
     local expected_bytes="0"
     local had_fstab="1"
+    local need_swap_restore=1
+    local state_move_was_enabled=0
+    local state_claim_was_enabled=0
+    local state_created_exp=1
+    local state_exp_esp=""
+    local state_exp_rem=""
     if [[ -r "$STATE_DIR/state.env" ]]; then
+        has_state_env=1
         # shellcheck source=/dev/null
         source "$STATE_DIR/state.env"
         size_spec="${SWAP_SIZE_SPEC:-24g}"
         expected_bytes="${SWAP_SIZE_BYTES:-0}"
-        had_fstab="${SWAP_HAD_FSTAB_ENTRY:-1}"
+        had_fstab="${SWAP_HAD_FSTAB_ENTRY:-0}"
+        state_move_was_enabled="${MOVE_WAS_ENABLED:-0}"
+        state_claim_was_enabled="${CLAIM_WAS_ENABLED:-0}"
+        state_created_exp="${CREATED_EXP_FLAG:-1}"
+        state_exp_esp="${EXPECTED_ESP_UUID:-}"
+        state_exp_rem="${EXPECTED_REMOVED_UUID:-}"
+        if [[ "${SWAP_WAS_REMOVED:-0}" != "1" && "${SWAP_EXISTED_ORIG:-0}" != "1" && "${SWAP_WAS_ACTIVE_ORIG:-0}" != "1" && "$had_fstab" != "1" ]]; then
+            need_swap_restore=0
+        fi
     fi
 
+    # Centralized fail-closed ESP receipt classification (R3-05, R3-13).
+    esp_state="$(classify_esp_state "$esp" "$state_exp_esp" "$state_exp_rem")"
+    case "$esp_state" in
+        PRE_REMOVAL|CLAIMED)
+            ;;
+        REMOVED)
+            # Confirm disk geometry is still strictly at stage=initial before disarming.
+            if ! run_pre_swap_validation "$esp" >/dev/null; then
+                echo "ERROR: Disk geometry is not confirmed at stage=initial; refusing to disarm or restore swapfile mid-migration." >&2
+                return 1
+            fi
+            ;;
+        ROOT_SHRUNK|IN_PROGRESS)
+            echo "ERROR: Whole-disk migration is already in progress (esp_state=$esp_state). Do NOT restore swapfile mid-migration; inspect journalctl first." >&2
+            return 1
+            ;;
+        GROW_PENDING)
+            echo "ERROR: Whole-disk LUKS growth is pending ($esp/aurora/whole-disk/grow-luks.json). Do NOT restore swapfile mid-migration." >&2
+            return 1
+            ;;
+        *)
+            echo "ERROR: ESP whole-disk receipts are unreadable, malformed, or conflicting (esp_state=$esp_state). Refusing to disarm services or restore swapfile." >&2
+            return 1
+            ;;
+    esac
+
+    if (( has_state_env == 0 )) && [[ "$esp_state" == "CLAIMED" ]]; then
+        local cm=""
+        if cm="$(read_completed_managed_swap)"; then
+            if [[ "$cm" == "false" ]]; then
+                need_swap_restore=0
+                had_fstab="0"
+            fi
+        fi
+    fi
+
+    LOG_ENABLED=1
+
     # Disarm unstarted or completed whole-disk services & temporary overrides,
-    # verifying every cleanup step succeeds before discarding recovery state.
+    # honoring persisted ownership flags during pre-Boot-1 cancellation (R3-10, R3-11).
     local disarm_rc=0
-    if [[ -f "$ETC_DIR/whole-disk-experimental" || -f "$SYSTEMD_DIR/aurora-j715-whole-disk-auto.service" || -f "$SBIN_DIR/aurora-j715-whole-disk-auto.sh" || -f "$GROWFS_ROOT_DROPIN" || -f "$GROWFS_AT_DROPIN" || -f "$SYSCTL_DROPIN" || -f "$WATCHDOG_DROPIN" || -f "$STATE_DIR/state.env" ]]; then
+    if [[ -f "$ETC_DIR/whole-disk-experimental" || -f "$SYSTEMD_DIR/aurora-j715-whole-disk-auto.service" || -f "$SBIN_DIR/aurora-j715-whole-disk-auto.sh" || -f "$GROWFS_ROOT_DROPIN" || -f "$GROWFS_AT_DROPIN" || -f "$SYSCTL_DROPIN" || -f "$SYSCTL_PENDING_FLAG" || -f "$WATCHDOG_DROPIN" || -f "$STATE_DIR/state.env" ]]; then
         log "Disarming unstarted/completed whole-disk services and temporary overrides..."
         if [[ -e "$SYSTEMD_DIR/aurora-j715-whole-disk-auto.service" ]]; then
             systemctl disable aurora-j715-whole-disk-auto.service >> "$LOG_FILE" 2>&1 || disarm_rc=1
         fi
-        systemctl disable aurora-whole-disk-move.service aurora-whole-disk-claim.service >> "$LOG_FILE" 2>&1 || disarm_rc=1
-        for f in "$ETC_DIR/whole-disk-experimental" "$SYSTEMD_DIR/aurora-j715-whole-disk-auto.service" "$SBIN_DIR/aurora-j715-whole-disk-auto.sh"; do
+        if [[ "$esp_state" == "CLAIMED" ]] || (( has_state_env == 0 )); then
+            systemctl disable aurora-whole-disk-move.service aurora-whole-disk-claim.service >> "$LOG_FILE" 2>&1 || disarm_rc=1
+        else
+            if (( state_move_was_enabled == 0 )); then
+                systemctl disable aurora-whole-disk-move.service >> "$LOG_FILE" 2>&1 || disarm_rc=1
+            fi
+            if (( state_claim_was_enabled == 0 )); then
+                systemctl disable aurora-whole-disk-claim.service >> "$LOG_FILE" 2>&1 || disarm_rc=1
+            fi
+        fi
+        if [[ "$esp_state" == "CLAIMED" ]] || (( has_state_env == 0 || state_created_exp == 1 )); then
+            if [[ -e "$ETC_DIR/whole-disk-experimental" ]]; then
+                rm -f "$ETC_DIR/whole-disk-experimental" || disarm_rc=1
+                [[ ! -e "$ETC_DIR/whole-disk-experimental" ]] || disarm_rc=1
+            fi
+        fi
+        for f in "$SYSTEMD_DIR/aurora-j715-whole-disk-auto.service" "$SBIN_DIR/aurora-j715-whole-disk-auto.sh"; do
             if [[ -e "$f" ]]; then
                 rm -f "$f" || disarm_rc=1
                 [[ ! -e "$f" ]] || disarm_rc=1
@@ -1182,56 +1561,63 @@ restore_swap_explicit() {
         fi
     fi
 
-    local swap_ere
-    swap_ere="$(escape_ere "$SWAPFILE")"
-    log "Running manual swapfile restore ($SWAPFILE, size=$size_spec)..."
-    # 1. Verify/recreate swapfile and activate via swapon FIRST before editing /etc/fstab.
-    if ! grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
-        if [[ -e "$SWAPFILE" ]] && ! verify_swapfile_valid "$SWAPFILE" "$expected_bytes"; then
-            log "WARNING: Existing inactive swapfile $SWAPFILE is incomplete or invalid; removing and recreating..."
-            rm -f "$SWAPFILE"
-        fi
-        if [[ ! -e "$SWAPFILE" ]]; then
-            mkdir -p "$(dirname "$SWAPFILE")"
-            if ! btrfs filesystem mkswapfile --size "$size_spec" "$SWAPFILE"; then
+    if (( need_swap_restore == 1 )); then
+        local swap_ere
+        swap_ere="$(escape_ere "$SWAPFILE")"
+        log "Running manual swapfile restore ($SWAPFILE, size=$size_spec)..."
+        # 1. Verify/recreate swapfile and activate via swapon FIRST before editing /etc/fstab.
+        if ! grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
+            if [[ -e "$SWAPFILE" ]] && ! verify_swapfile_valid "$SWAPFILE" "$expected_bytes"; then
+                log "WARNING: Existing inactive swapfile $SWAPFILE is incomplete or invalid; removing and recreating..."
+                rm -f "$SWAPFILE" || return 1
+            fi
+            if [[ ! -e "$SWAPFILE" ]]; then
+                mkdir -p "$(dirname "$SWAPFILE")" || return 1
+                if ! btrfs filesystem mkswapfile --size "$size_spec" "$SWAPFILE"; then
+                    rm -f "$SWAPFILE" 2>/dev/null || true
+                    log "ERROR: btrfs filesystem mkswapfile failed for $SWAPFILE."
+                    return 1
+                fi
+            fi
+            if ! verify_swapfile_valid "$SWAPFILE" "$expected_bytes"; then
                 rm -f "$SWAPFILE" 2>/dev/null || true
-                log "ERROR: btrfs filesystem mkswapfile failed for $SWAPFILE."
+                log "ERROR: Swapfile $SWAPFILE failed size/signature verification."
+                return 1
+            fi
+            if command -v restorecon >/dev/null 2>&1; then
+                restorecon -v "$SWAPFILE" || true
+            fi
+            if ! swapon "$SWAPFILE"; then
+                log "ERROR: swapon $SWAPFILE failed; leaving $FSTAB swap entry unchanged."
+                return 1
+            fi
+            if ! grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
+                log "ERROR: $SWAPFILE is not active in $SWAPS_FILE after swapon."
+                return 1
+            fi
+        else
+            log "Swapfile $SWAPFILE is already active"
+        fi
+
+        # 2. ONLY AFTER swap is verified active, commit /etc/fstab and daemon-reload (R3-08).
+        if [[ "$had_fstab" == "1" ]]; then
+            if ! restore_fstab_swap_entry "$SWAPFILE"; then
+                return 1
+            fi
+            if ! systemctl daemon-reload >> "$LOG_FILE" 2>&1; then
+                log "ERROR: systemctl daemon-reload failed after restoring $FSTAB."
                 return 1
             fi
         fi
-        if ! verify_swapfile_valid "$SWAPFILE" "$expected_bytes"; then
-            rm -f "$SWAPFILE" 2>/dev/null || true
-            log "ERROR: Swapfile $SWAPFILE failed size/signature verification."
-            return 1
-        fi
-        if command -v restorecon >/dev/null 2>&1; then
-            restorecon -v "$SWAPFILE" || true
-        fi
-        if ! swapon "$SWAPFILE"; then
-            log "ERROR: swapon $SWAPFILE failed; leaving $FSTAB swap entry unchanged."
-            return 1
-        fi
-        if ! grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
-            log "ERROR: $SWAPFILE is not active in $SWAPS_FILE after swapon."
-            return 1
-        fi
     else
-        log "Swapfile $SWAPFILE is already active"
-    fi
-
-    # 2. ONLY AFTER swap is verified active, commit /etc/fstab and daemon-reload.
-    if [[ "$had_fstab" == "1" && -f "$FSTAB" ]]; then
-        if ! restore_fstab_swap_entry "$SWAPFILE"; then
-            return 1
-        fi
-        systemctl daemon-reload
+        log "No swapfile was managed by Step 3; skipping swapfile creation."
     fi
 
     if (( disarm_rc != 0 )); then
-        log "ERROR: Swapfile was restored, but disarming services/overrides was incomplete; preserving $STATE_DIR/state.env."
+        log "ERROR: Swapfile step finished, but disarming services/overrides was incomplete; preserving $STATE_DIR/state.env."
         return 1
     fi
-    rm -f "$STATE_DIR/state.env" "$STATE_DIR/state.env.tmp" "$STATE_DIR/shrunk-reboot-count" "$STATE_DIR/fstab.pre-reclaim" "$STATE_DIR/fstab.pre-reclaim.tmp"
+    rm -f "$STATE_DIR/state.env" "$STATE_DIR/state.env.tmp" "$STATE_DIR/shrunk-reboot-count" "$STATE_DIR/fstab.pre-reclaim" "$STATE_DIR/fstab.pre-reclaim.tmp" "$SYSCTL_PENDING_FLAG"
     swapon --show 2>&1 || true
     log "Swapfile restore complete (disarmed and verified)."
 }
@@ -1413,31 +1799,35 @@ if [[ "$MODE" == "dry-run" ]]; then
         echo "Dry-run FAILED: could not verify mounted EFI System Partition." >&2
         exit 1
     fi
-    if [[ -e "$ESP/aurora/whole-disk/grow-luks.json" ]]; then
-        echo "Dry-run FAILED: whole-disk LUKS growth is pending ($ESP/aurora/whole-disk/grow-luks.json)." >&2
-        exit 1
-    fi
-    if ! c_state="$(inspect_claimed_json "$ESP")"; then
-        echo "Dry-run FAILED: $ESP/aurora/whole-disk/claimed.json is unreadable or malformed." >&2
-        exit 1
-    fi
-    if [[ "$c_state" == "claimed" && ! -e "$ESP/aurora/whole-disk/removed.json" ]]; then
-        echo "Dry-run: whole-disk reclaim is ALREADY complete (phase=claimed). Running Step 3 would only ensure swapfile restore & cleanup."
-        exit 0
-    fi
-    if [[ ! -f "$ESP/aurora/whole-disk/removed.json" ]]; then
-        echo "Dry-run: removed.json is NOT present on ESP ($ESP). Steps 1 & 2 (macOS + 1TR remove-macos) have not been completed yet."
-        echo "Dry-run: Step 3 would safely REFUSE with zero mutations."
-        echo "--- aurora-whole-disk plan (read-only) ---"
-        plan_rc=0
-        run_whole_disk_plan || plan_rc=$?
-        if (( plan_rc != 0 )); then
-            echo "Dry-run: aurora-whole-disk plan reported a blocking pre-removal issue (exit $plan_rc)." >&2
-            exit "$plan_rc"
-        fi
-        exit 0
-    fi
-    validate_removed_json "$ESP/aurora/whole-disk/removed.json"
+    ESP_STATE="$(classify_esp_state "$ESP")"
+    case "$ESP_STATE" in
+        CLAIMED)
+            echo "Dry-run: whole-disk reclaim is ALREADY complete (CLAIMED). Running Step 3 would be a no-op or finish swapfile restore & cleanup."
+            exit 0
+            ;;
+        PRE_REMOVAL)
+            echo "Dry-run: removed.json is NOT present on ESP ($ESP). Steps 1 & 2 (macOS + 1TR remove-macos) have not been completed yet."
+            echo "Dry-run: Step 3 would safely REFUSE with zero mutations."
+            echo "--- aurora-whole-disk plan (read-only) ---"
+            plan_rc=0
+            run_whole_disk_plan || plan_rc=$?
+            if (( plan_rc != 0 )); then
+                echo "Dry-run: aurora-whole-disk plan reported a blocking pre-removal issue (exit $plan_rc)." >&2
+                exit "$plan_rc"
+            fi
+            exit 0
+            ;;
+        REMOVED)
+            ;;
+        GROW_PENDING)
+            echo "Dry-run FAILED: whole-disk LUKS growth is pending ($ESP/aurora/whole-disk/grow-luks.json)." >&2
+            exit 1
+            ;;
+        *)
+            echo "Dry-run FAILED: ESP whole-disk receipts are in an invalid, conflicting, or mid-migration state ($ESP_STATE)." >&2
+            exit 1
+            ;;
+    esac
     echo "Dry-run: valid removed.json detected at $ESP/aurora/whole-disk/removed.json."
     # Only the managed SWAPFILE may be active on root during dry-run; any OTHER
     # active root swapfile is a genuine blocker that Step 3 would refuse!
@@ -1478,28 +1868,39 @@ if ! ESP="$(resolve_verified_esp)"; then
 fi
 
 REMOVED_JSON="$ESP/aurora/whole-disk/removed.json"
-CLAIMED_JSON="$ESP/aurora/whole-disk/claimed.json"
-GROW_JSON="$ESP/aurora/whole-disk/grow-luks.json"
+ESP_STATE="$(classify_esp_state "$ESP")"
 
-if [[ -e "$GROW_JSON" ]]; then
-    echo "ERROR: Whole-disk LUKS growth is pending ($GROW_JSON). Refusing ordinary Step 3 execution." >&2
-    exit 1
-fi
-if ! CLAIMED_STATE="$(inspect_claimed_json "$ESP")"; then
-    echo "ERROR: $CLAIMED_JSON is unreadable or malformed. Nothing was modified." >&2
-    exit 1
-fi
-
-# Idempotent completion check: if already claimed (terminal) and removed.json + grow-luks.json absent,
-# run verified swap restore & cleanup and exit without rebooting.
-if [[ "$CLAIMED_STATE" == "claimed" && ! -e "$REMOVED_JSON" ]]; then
-    LOG_ENABLED=1
-    log "Whole-disk reclaim is ALREADY complete (phase=claimed, removed.json absent)."
-    restore_swap_explicit
-    mirror_log_to_usb
-    log "Idempotent post-claim cleanup finished. No reboot needed."
-    exit 0
-fi
+case "$ESP_STATE" in
+    CLAIMED)
+        # Idempotent completion check: if already completed & cleaned up (R3-12), clean no-op!
+        if ! is_already_armed && [[ -f "$STATE_DIR/completed.json" ]] && read_completed_managed_swap >/dev/null 2>&1; then
+            echo "Whole-disk reclaim already completed and cleaned up ($STATE_DIR/completed.json). Nothing to do."
+            exit 0
+        fi
+        LOG_ENABLED=1
+        log "Whole-disk reclaim is ALREADY complete (CLAIMED, removed.json absent)."
+        restore_swap_explicit
+        mirror_log_to_usb
+        log "Idempotent post-claim cleanup finished. No reboot needed."
+        exit 0
+        ;;
+    PRE_REMOVAL)
+        echo "ERROR: $REMOVED_JSON does not exist." >&2
+        echo "       Complete Step 1 (1-PREPARE-IN-MACOS.command in macOS) and Step 2" >&2
+        echo "       (sh /Volumes/AURORA1TR/go in paired 1TR) first. Nothing was modified." >&2
+        exit 1
+        ;;
+    REMOVED)
+        ;;
+    GROW_PENDING)
+        echo "ERROR: Whole-disk LUKS growth is pending ($ESP/aurora/whole-disk/grow-luks.json). Refusing ordinary Step 3 execution." >&2
+        exit 1
+        ;;
+    *)
+        echo "ERROR: ESP whole-disk receipts are invalid, conflicting, or mid-migration (esp_state=$ESP_STATE). Nothing was modified." >&2
+        exit 1
+        ;;
+esac
 
 # Refuse ordinary re-execution when Step 3 is already armed (e.g. after --no-reboot
 # or after an incomplete rollback) so a second invocation cannot clobber ownership
@@ -1512,22 +1913,14 @@ if is_already_armed; then
     exit 1
 fi
 
-# Fail closed if Step 2 (1TR remove-macos) has not written a valid removed.json!
-if [[ ! -f "$REMOVED_JSON" ]]; then
-    echo "ERROR: $REMOVED_JSON does not exist." >&2
-    echo "       Complete Step 1 (1-PREPARE-IN-MACOS.command in macOS) and Step 2" >&2
-    echo "       (sh /Volumes/AURORA1TR/go in paired 1TR) first. Nothing was modified." >&2
-    exit 1
-fi
-if ! validate_removed_json "$REMOVED_JSON"; then
-    echo "ERROR: $REMOVED_JSON is invalid or incomplete. Nothing was modified." >&2
-    exit 1
-fi
 # Full upstream record, ESP identity, GPT extent, and stage==initial validation BEFORE any mutation!
 if ! run_pre_swap_validation "$ESP"; then
     echo "ERROR: $REMOVED_JSON failed upstream record/GPT/v2_stage validation. Nothing was modified." >&2
     exit 1
 fi
+
+EXPECTED_ESP_UUID="$(read_json_field "$REMOVED_JSON" espUUID)"
+EXPECTED_REMOVED_UUID="$(read_json_field "$REMOVED_JSON" removedPartitionUUID)"
 
 LOG_ENABLED=1
 log "================================================================"
@@ -1542,6 +1935,7 @@ ROLLBACK_ARMED=0
 SWAP_EXISTED_ORIG=0
 SWAP_WAS_ACTIVE=0
 SWAP_HAD_FSTAB=0
+SWAP_COMMENTED_BY_US=0
 SWAP_WAS_REMOVED=0
 SWAP_SIZE_BYTES=0
 SWAP_SIZE_SPEC="24g"
@@ -1569,6 +1963,8 @@ write_state_env() {
         printf 'MOVE_WAS_ENABLED=%q\n' "$MOVE_WAS_ENABLED"
         printf 'CLAIM_WAS_ENABLED=%q\n' "$CLAIM_WAS_ENABLED"
         printf 'CREATED_EXP_FLAG=%q\n' "$CREATED_EXP_FLAG"
+        printf 'EXPECTED_ESP_UUID=%q\n' "$EXPECTED_ESP_UUID"
+        printf 'EXPECTED_REMOVED_UUID=%q\n' "$EXPECTED_REMOVED_UUID"
         printf 'USB_LOGS_DIR=%q\n' "$USB_LOGS_DIR"
     } > "$STATE_DIR/state.env.tmp"
     chmod 0600 "$STATE_DIR/state.env.tmp"
@@ -1663,8 +2059,8 @@ rollback_on_exit() {
                 fi
             fi
 
-            # 2. ONLY AFTER swap verification/activation succeeded, restore /etc/fstab!
-            if (( rb_swap_ready == 1 && SWAP_HAD_FSTAB == 1 )) && [[ -f "$FSTAB" ]]; then
+            # 2. ONLY AFTER swap verification/activation succeeded, restore /etc/fstab (R3-08)!
+            if (( rb_swap_ready == 1 && SWAP_HAD_FSTAB == 1 )); then
                 if ! restore_fstab_swap_entry "$SWAPFILE"; then
                     rb_errors=1
                 fi
@@ -1676,7 +2072,7 @@ rollback_on_exit() {
         systemctl daemon-reload >/dev/null 2>&1 || rb_errors=1
         rm -f "$STATE_DIR/state.env.tmp" "$STATE_DIR/fstab.pre-reclaim.tmp" 2>/dev/null || true
         if (( rb_errors == 0 )); then
-            rm -f "$STATE_DIR/state.env" "$STATE_DIR/fstab.pre-reclaim" || rb_errors=1
+            rm -f "$STATE_DIR/state.env" "$STATE_DIR/fstab.pre-reclaim" "$SYSCTL_PENDING_FLAG" || rb_errors=1
         fi
         if (( rb_errors == 0 )); then
             mirror_log_to_usb
@@ -1693,7 +2089,9 @@ trap rollback_on_exit EXIT
 mkdir -p "$STATE_DIR"
 chmod 0700 "$STATE_DIR"
 
-if [[ -f "$FSTAB" && ! -f "$STATE_DIR/fstab.pre-reclaim" ]]; then
+# Always refresh fstab.pre-reclaim atomically from the live fstab (is_already_armed
+# already rejected active state.env, so any leftover backup is orphaned — R3-09).
+if [[ -f "$FSTAB" ]]; then
     cp "$FSTAB" "$STATE_DIR/fstab.pre-reclaim.tmp"
     chmod 0600 "$STATE_DIR/fstab.pre-reclaim.tmp"
     if [[ -s "$STATE_DIR/fstab.pre-reclaim.tmp" ]] && cmp -s "$FSTAB" "$STATE_DIR/fstab.pre-reclaim.tmp"; then
@@ -1705,14 +2103,27 @@ if [[ -f "$FSTAB" && ! -f "$STATE_DIR/fstab.pre-reclaim" ]]; then
         log "ERROR: Failed to create verified backup of $FSTAB."
         exit 1
     fi
-fi
-if [[ -s "$STATE_DIR/fstab.pre-reclaim" ]] && command -v sha256sum >/dev/null 2>&1; then
+    if ! command -v sha256sum >/dev/null 2>&1; then
+        log "ERROR: sha256sum is required to fingerprint $STATE_DIR/fstab.pre-reclaim."
+        exit 1
+    fi
     FSTAB_BACKUP_SHA256="$(sha256sum "$STATE_DIR/fstab.pre-reclaim" | awk '{print $1}')"
+    if [[ -z "$FSTAB_BACKUP_SHA256" ]]; then
+        log "ERROR: Failed to compute SHA-256 digest of $STATE_DIR/fstab.pre-reclaim."
+        exit 1
+    fi
 fi
 
 SWAPFILE_ERE="$(escape_ere "$SWAPFILE")"
-if [[ -f "$FSTAB" ]] && grep -Eq "^#?[[:space:]]*${SWAPFILE_ERE}[[:space:]]" "$FSTAB"; then
-    SWAP_HAD_FSTAB=1
+# Count ONLY active (uncommented) entries consistently with leading-whitespace support (R3-06).
+if [[ -f "$FSTAB" ]]; then
+    ACTIVE_FSTAB_COUNT="$(grep -Ec "^[[:space:]]*${SWAPFILE_ERE}[[:space:]]" "$FSTAB" || true)"
+    if (( ACTIVE_FSTAB_COUNT > 1 )); then
+        log "ERROR: Multiple active $SWAPFILE entries ($ACTIVE_FSTAB_COUNT) found in $FSTAB; resolve manually first."
+        exit 1
+    elif (( ACTIVE_FSTAB_COUNT == 1 )); then
+        SWAP_HAD_FSTAB=1
+    fi
 fi
 if [[ -r "$SWAPS_FILE" ]] && grep -Eq "^${SWAPFILE_ERE}[[:space:]]" "$SWAPS_FILE"; then
     SWAP_WAS_ACTIVE=1
@@ -1742,12 +2153,17 @@ if (( SWAP_WAS_ACTIVE == 1 )) && grep -Eq "^${SWAPFILE_ERE}[[:space:]]" "$SWAPS_
     log "[1/5] Turning off swapfile: swapoff $SWAPFILE"
     swapoff "$SWAPFILE"
 fi
-if [[ -f "$FSTAB" ]] && grep -Eq "^${SWAPFILE_ERE}[[:space:]]" "$FSTAB"; then
+if (( SWAP_HAD_FSTAB == 1 )) && [[ -f "$FSTAB" ]] && grep -Eq "^[[:space:]]*${SWAPFILE_ERE}[[:space:]]" "$FSTAB"; then
     log "[1/5] Commenting out $SWAPFILE in $FSTAB (preserving swap.target consistency)"
-    sed -i -E "s|^${SWAPFILE_ERE}[[:space:]]|# ${SWAPFILE} |" "$FSTAB"
+    sed -i -E "s|^([[:space:]]*)(${SWAPFILE_ERE}[[:space:]])|\1# \2|" "$FSTAB"
+    SWAP_COMMENTED_BY_US=1
     if command -v restorecon >/dev/null 2>&1; then
         restorecon -v "$FSTAB" >> "$LOG_FILE" 2>&1 || true
     fi
+fi
+if [[ -f "$FSTAB" ]] && grep -Eq "^[[:space:]]*${SWAPFILE_ERE}[[:space:]]" "$FSTAB"; then
+    log "ERROR: Active $SWAPFILE entry still remains in $FSTAB (commented_by_us=$SWAP_COMMENTED_BY_US); refusing to delete swapfile!"
+    exit 1
 fi
 systemctl daemon-reload
 
@@ -1830,6 +2246,15 @@ EOF
 chmod 0644 "$GROWFS_AT_DROPIN"
 
 CREATED_SYSCTL_DROPIN=1
+orig_hung_panic=""
+if command -v sysctl >/dev/null 2>&1; then
+    orig_hung_panic="$(sysctl -n kernel.hung_task_panic 2>/dev/null || true)"
+fi
+if [[ "$orig_hung_panic" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$orig_hung_panic" > "$SYSCTL_PENDING_FLAG"
+else
+    : > "$SYSCTL_PENDING_FLAG"
+fi
 cat > "$SYSCTL_DROPIN" <<'EOF'
 # Temporary override while aurora-whole-disk Boot 2 FIFREEZE copies encrypted root.
 kernel.hung_task_panic = 0
@@ -1899,9 +2324,7 @@ if (( NO_REBOOT == 1 )); then
     exit 0
 fi
 
-# Keep ROLLBACK_ARMED=1 through the countdown AND across systemctl reboot so
-# Ctrl+C or a rejected reboot cleanly rolls back swapfile, fstab, services, and
-# temporary drop-ins!
+# Keep ROLLBACK_ARMED=1 through the countdown so Ctrl+C cancels and rolls back.
 if (( ASSUME_YES == 0 )) && [[ -t 0 ]]; then
     if (( REBOOT_DELAY > 0 )); then
         log "Rebooting into Boot 1 in ${REBOOT_DELAY} seconds (press Ctrl+C to cancel and roll back)..."
@@ -1909,12 +2332,18 @@ if (( ASSUME_YES == 0 )) && [[ -t 0 ]]; then
     fi
 fi
 
+# Mask TERM/HUP immediately before `systemctl reboot` so shutdown signals from
+# session-*.scope / PTY teardown during Boot 1 reboot NEVER invoke rollback_on_exit
+# with ROLLBACK_ARMED=1, while synchronous reboot rejection still restores traps
+# and rolls back cleanly (R3-15 / #212).
 log "Initiating reboot into Boot 1 now..."
 sync 2>/dev/null || true
+trap '' TERM HUP
 if systemctl reboot; then
     ROLLBACK_ARMED=0
     exit 0
 else
+    trap - TERM HUP
     log "ERROR: systemctl reboot was rejected; rolling back so the machine is not left armed without swapfile!"
     exit 1
 fi

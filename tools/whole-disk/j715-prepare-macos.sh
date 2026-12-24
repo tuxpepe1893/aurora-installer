@@ -52,6 +52,7 @@ SRC_TAR="${USB_DIR}/aurora-installer-src.tar.gz"
 APP_DST="${USB_DIR}/Aurora Installer.app"
 APP_STAGE_DIR=""
 APP_TMP=""
+APP_OLD_PARENT=""
 APP_OLD=""
 
 if [ "$(uname -s)" != "Darwin" ]; then
@@ -76,19 +77,33 @@ fi
 LOGS_DIR="${USB_DIR}/logs"
 mkdir -p "$LOGS_DIR" 2>/dev/null || true
 TS="$(date +%Y%m%d-%H%M%S 2>/dev/null || echo unknown)"
-LOG_FILE="${LOGS_DIR}/prepare-macos-${TS}.log"
+LOG_FILE="${LOGS_DIR}/prepare-macos-${TS}-$$.log"
+LOG_WRITTEN=0
+LOG_WRITE_FAILED=0
 
 log_msg() {
     printf '%s\n' "$*"
     if [ -d "$LOGS_DIR" ] && [ -w "$LOGS_DIR" ]; then
-        printf '%s\n' "$*" >> "$LOG_FILE" 2>/dev/null || true
+        if printf '%s\n' "$*" >> "$LOG_FILE" 2>/dev/null; then
+            LOG_WRITTEN=1
+        else
+            LOG_WRITE_FAILED=1
+        fi
+    else
+        LOG_WRITE_FAILED=1
     fi
 }
 
 log_err() {
     printf '%s\n' "$*" >&2
     if [ -d "$LOGS_DIR" ] && [ -w "$LOGS_DIR" ]; then
-        printf '%s\n' "$*" >> "$LOG_FILE" 2>/dev/null || true
+        if printf '%s\n' "$*" >> "$LOG_FILE" 2>/dev/null; then
+            LOG_WRITTEN=1
+        else
+            LOG_WRITE_FAILED=1
+        fi
+    else
+        LOG_WRITE_FAILED=1
     fi
 }
 
@@ -97,10 +112,35 @@ die() {
     exit 1
 }
 
+report_log_status() {
+    local prefix="$1"
+    if [ "$LOG_WRITTEN" -eq 1 ] && [ "$LOG_WRITE_FAILED" -eq 0 ] && [ -s "$LOG_FILE" ]; then
+        printf '%s: %s\n' "$prefix" "$LOG_FILE"
+    elif [ -s "$LOG_FILE" ]; then
+        printf '%s (partial — some writes failed): %s\n' "$prefix" "$LOG_FILE"
+    else
+        printf 'NOTE: Log could not be written to %s (USB logs directory unavailable or unwritable).\n' "$LOG_FILE"
+    fi
+}
+
 run_logged() {
     if [ -d "$LOGS_DIR" ] && [ -w "$LOGS_DIR" ] && command -v tee >/dev/null 2>&1; then
+        local -a ps=()
+        local cmd_rc=0 tee_rc=0
+        set +e
         "$@" 2>&1 | tee -a "$LOG_FILE"
+        ps=("${PIPESTATUS[@]}")
+        set -e
+        cmd_rc=${ps[0]:-1}
+        tee_rc=${ps[1]:-1}
+        if [ "$tee_rc" -eq 0 ]; then
+            LOG_WRITTEN=1
+        else
+            LOG_WRITE_FAILED=1
+        fi
+        return "$cmd_rc"
     else
+        LOG_WRITE_FAILED=1
         "$@"
     fi
 }
@@ -109,7 +149,11 @@ log_msg "================================================================"
 log_msg "  Step 1/3: J715 Automated macOS Builder -> AURORA1TR USB"
 log_msg "================================================================"
 log_msg "USB directory: $USB_DIR"
-log_msg "Log file:      $LOG_FILE"
+if [ -d "$LOGS_DIR" ] && [ -w "$LOGS_DIR" ]; then
+    log_msg "Log file:      $LOG_FILE"
+else
+    log_msg "Log file:      (unavailable — $LOGS_DIR not writable)"
+fi
 if command -v sw_vers >/dev/null 2>&1; then
     log_msg "macOS version: $(sw_vers -productVersion 2>/dev/null || echo unknown) ($(sw_vers -buildVersion 2>/dev/null || echo unknown)) $ARCH"
 fi
@@ -156,12 +200,16 @@ cleanup_on_exit() {
             log_err "ERROR: Failed to restore previous Aurora Installer.app; backup preserved at: $APP_OLD"
         fi
     fi
+    if [ -n "${APP_OLD_PARENT:-}" ] && [ -d "$APP_OLD_PARENT" ]; then
+        rmdir "$APP_OLD_PARENT" 2>/dev/null || true
+    fi
     if [ -n "${APP_STAGE_DIR:-}" ] && [ -e "$APP_STAGE_DIR" ]; then
         rm -rf "$APP_STAGE_DIR" 2>/dev/null || true
     fi
     if [ "$rc" -ne 0 ]; then
         log_err ""
-        log_err "ERROR: Step 1 failed (exit $rc). Full log saved to: $LOG_FILE"
+        log_err "ERROR: Step 1 failed (exit $rc)."
+        report_log_status "Log file" >&2
         sync 2>/dev/null || true
     fi
 }
@@ -316,11 +364,9 @@ run_logged "$WORK/bundle-lookup-check" "$APP"
 #    (Omit extended attributes / AppleDouble files on FAT32 with
 #    COPYFILE_DISABLE=1 and macOS BSD `cp -X -R`.)
 log_msg "[5/5] Installing Aurora Installer.app onto USB ($USB_DIR)..."
-APP_STAGE_DIR="${USB_DIR}/.aurora-app-new.$$"
+APP_STAGE_DIR="$(mktemp -d "${USB_DIR}/.aurora-app-new.XXXXXX")" || \
+    die "failed to create unique staging directory on USB ($USB_DIR)!"
 APP_TMP="${APP_STAGE_DIR}/Aurora Installer.app"
-APP_OLD="${USB_DIR}/.aurora-app-old.$$"
-rm -rf "$APP_STAGE_DIR" "$APP_OLD"
-mkdir -p "$APP_STAGE_DIR"
 COPYFILE_DISABLE=1 cp -X -R "$APP" "$APP_TMP"
 if command -v xattr >/dev/null 2>&1; then
     xattr -cr "$APP_TMP" 2>/dev/null || true
@@ -338,6 +384,9 @@ chmod 0755 "$APP_TMP/Contents/MacOS/OmarchyRecovery" 2>/dev/null || true
     die "failed to install Aurora Installer.app code signature onto USB!"
 run_logged codesign --verify --deep --strict "$APP_TMP"
 if [ -e "$APP_DST" ]; then
+    APP_OLD_PARENT="$(mktemp -d "${USB_DIR}/.aurora-app-old.XXXXXX")" || \
+        die "failed to create unique backup directory on USB ($USB_DIR)!"
+    APP_OLD="${APP_OLD_PARENT}/Aurora Installer.app"
     mv "$APP_DST" "$APP_OLD" || \
         die "failed to back up previous Aurora Installer.app on USB!"
 fi
@@ -345,14 +394,17 @@ if mv "$APP_TMP" "$APP_DST"; then
     APP_TMP=""
     rmdir "$APP_STAGE_DIR" 2>/dev/null || rm -rf "$APP_STAGE_DIR" 2>/dev/null || true
     APP_STAGE_DIR=""
-    if [ -e "$APP_OLD" ]; then
-        rm -rf "$APP_OLD" 2>/dev/null || log_err "WARNING: Could not remove previous app backup at $APP_OLD"
+    if [ -n "$APP_OLD_PARENT" ] && [ -e "$APP_OLD_PARENT" ]; then
+        rm -rf "$APP_OLD_PARENT" 2>/dev/null || log_err "WARNING: Could not remove previous app backup at $APP_OLD_PARENT"
     fi
     APP_OLD=""
+    APP_OLD_PARENT=""
 else
     if [ -n "$APP_OLD" ] && [ -e "$APP_OLD" ] && [ ! -e "$APP_DST" ]; then
         if mv "$APP_OLD" "$APP_DST" 2>/dev/null; then
             APP_OLD=""
+            rmdir "$APP_OLD_PARENT" 2>/dev/null || true
+            APP_OLD_PARENT=""
             log_err "NOTE: Restored previous Aurora Installer.app after activation failure."
         else
             log_err "ERROR: Failed to restore previous Aurora Installer.app; backup preserved at: $APP_OLD"
@@ -422,7 +474,7 @@ log_msg ""
 log_msg "     sh /Volumes/AURORA1TR/go"
 log_msg "   (or: sh /Volumes/AURORA1TR/2-RUN-IN-1TR.sh)"
 log_msg ""
-log_msg "Build log saved to: $LOG_FILE"
+report_log_status "Build log saved to"
 log_msg ""
 
 sync

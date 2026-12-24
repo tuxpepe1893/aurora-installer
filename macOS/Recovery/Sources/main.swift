@@ -63,6 +63,8 @@ final class InstallerModel {
   var creatingAccount = false { didSet { changed() } }
   var restartingWithoutAccount = false { didSet { changed() } }
   var restartingCompletedSetup = false { didSet { changed() } }
+  var removingMacOS = false { didSet { changed() } }
+  var macOSRemovalIncomplete = false { didSet { changed() } }
   var accountNeedsAuthorization = false { didSet { changed() } }
   /// A separate recovery account can be created but nothing of it exists
   /// yet. It stays out of the way: Restart defers it, and holding Shift on
@@ -82,7 +84,7 @@ final class InstallerModel {
   }
 
   var canCreateAccount: Bool {
-    !creatingAccount && !restartingWithoutAccount
+    !creatingAccount && !restartingWithoutAccount && !removingMacOS
       && RecoveryAccountInstaller.validName(accountUsername)
       && !accountPassword.isEmpty && accountPassword == accountConfirmation
       && (try? RecoveryAccountInstaller.validatePassword(Data(accountPassword.utf8))) != nil
@@ -105,7 +107,7 @@ final class InstallerModel {
   var canOpenRecoveryAccountSetup: Bool {
     (accountOptional || accountNeedsAuthorization) && stage == .complete
       && !restartingWithoutAccount && !restartingCompletedSetup && !creatingAccount
-      && !checkingAccount
+      && !checkingAccount && !removingMacOS
   }
 
   /// Opens recovery account setup from the completion screen.
@@ -188,7 +190,7 @@ final class InstallerModel {
 
   func skipRecoveryAccountAndRestart() {
     guard stage == .account || (stage == .complete && accountOptional), !creatingAccount,
-      !restartingWithoutAccount, !checkingAccount
+      !restartingWithoutAccount, !checkingAccount, !removingMacOS, !macOSRemovalIncomplete
     else {
       return
     }
@@ -551,6 +553,7 @@ final class InstallerModel {
   }
 
   func finishSetup() {
+    guard !removingMacOS && !macOSRemovalIncomplete else { return }
     // Restart without the optional account defers it, as "Skip, Restart Now" does.
     if accountOptional {
       skipRecoveryAccountAndRestart()
@@ -722,6 +725,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   private lazy var model = InstallerModel()
   private lazy var macOSRemoval: MacOSRemovalFlow = {
     let flow = MacOSRemovalFlow()
+    flow.onStateChange = { [weak self] running, incomplete in
+      guard let model = self?.model else { return }
+      model.removingMacOS = running
+      model.macOSRemovalIncomplete = incomplete
+    }
     flow.canOpenAccountSetup = { [weak self] in
       guard let model = self?.model else { return false }
       return model.canOpenRecoveryAccountSetup
@@ -924,6 +932,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   @objc private func removeMacOS(_ sender: Any?) { macOSRemoval.start() }
 
   @objc func validateMenuItem(_ item: NSMenuItem) -> Bool {
+    if item.action == #selector(NSApplication.terminate(_:)) {
+      return !macOSRemoval.running
+    }
     if item.action == #selector(removeMacOS(_:)) {
       return !macOSRemoval.running && model.stage1Update == nil && model.stage != .installing
         && !model.creatingAccount && !model.restartingCompletedSetup
@@ -969,7 +980,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     alert.runModal()
   }
 
-  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+  func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    macOSRemoval.running ? .terminateCancel : .terminateNow
+  }
+
+  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+    !macOSRemoval.running
+  }
 }
 
 if CommandLine.arguments.dropFirst().first == "--build-mode" {

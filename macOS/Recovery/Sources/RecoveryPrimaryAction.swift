@@ -6,7 +6,7 @@ enum Stage: Int, CaseIterable {
 /// What a step's primary button is waiting for. While it waits, the button is
 /// disabled and a spinner turns to its left; VoiceOver hears `announcement`.
 enum RecoveryWait: Equatable {
-  case verifying, preparing, creatingAccount, restarting
+  case verifying, preparing, creatingAccount, restarting, removingMacOS
 
   var announcement: String {
     switch self {
@@ -14,6 +14,7 @@ enum RecoveryWait: Equatable {
     case .preparing: return "Preparing…"
     case .creatingAccount: return "Creating the recovery account…"
     case .restarting: return "Restarting…"
+    case .removingMacOS: return "Removing macOS…"
     }
   }
 }
@@ -37,6 +38,8 @@ struct RecoveryPrimaryAction: Equatable {
     var creatingAccount = false
     var restartingWithoutAccount = false
     var restartingCompletedSetup = false
+    var removingMacOS = false
+    var removalIncomplete = false
     var accountAlreadyStarted = false
     var accountFormValid = false
     var offersAccount = false
@@ -45,7 +48,9 @@ struct RecoveryPrimaryAction: Equatable {
   /// nil for the installing step, which shows progress instead of a button.
   static func resolve(_ inputs: Inputs) -> RecoveryPrimaryAction? {
     let wait: RecoveryWait?
-    if inputs.checkingEnvironment {
+    if inputs.removingMacOS {
+      wait = .removingMacOS
+    } else if inputs.checkingEnvironment {
       wait = .verifying
     } else if inputs.creatingAccount {
       wait = .creatingAccount
@@ -69,9 +74,10 @@ struct RecoveryPrimaryAction: Equatable {
         title: inputs.accountAlreadyStarted ? "Continue" : "Create Account",
         isEnabled: wait == nil && inputs.accountFormValid, wait: wait)
     case .complete:
+      let restartBlocked = !inputs.offersAccount && inputs.removalIncomplete
       return RecoveryPrimaryAction(
         title: inputs.offersAccount ? "Create Recovery Account" : "Restart",
-        isEnabled: wait == nil, wait: wait)
+        isEnabled: wait == nil && !restartBlocked, wait: wait)
     }
   }
 }

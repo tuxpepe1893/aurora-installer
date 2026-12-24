@@ -3150,7 +3150,9 @@ class J715PreflightScript(unittest.TestCase):
                       user_uid="99999999-1111-4222-8333-444444444444",
                       include_account_target=True, include_target_data_uuid=True,
                       data_uuid_override=None, data_info_group_override=None,
-                      data_info_container_override=None, apfs_list_extra_data=False):
+                      data_info_container_override=None, apfs_list_extra_data=False,
+                      sys_info_fail=False, data_role="Data", extra_users=None,
+                      malformed_nvram=False):
         with tempfile.TemporaryDirectory() as d:
             bindir = os.path.join(d, "bin")
             os.makedirs(bindir)
@@ -3206,7 +3208,7 @@ class J715PreflightScript(unittest.TestCase):
             # Real macOS `diskutil apfs list -plist` omits APFSVolumeGroupID on volume rows.
             apfs_vols = [
                 {"APFSVolumeUUID": sys_uuid, "Roles": ["System"], "Name": "Aurora"},
-                {"APFSVolumeUUID": data_uuid, "Roles": ["Data"], "Name": "Aurora - Data"},
+                {"APFSVolumeUUID": data_uuid, "Roles": [data_role], "Name": "Aurora - Data"},
             ]
             if apfs_list_extra_data:
                 apfs_vols.append(
@@ -3228,16 +3230,22 @@ class J715PreflightScript(unittest.TestCase):
                     "APFSCryptoUserType": recovery_type,
                     "VolumeOwner": False,
                 })
+            if extra_users:
+                users.extend(extra_users)
             users_plist = os.path.join(d, "users.plist")
             with open(users_plist, "wb") as f:
                 plistlib.dump({"Users": users}, f)
 
             nvram_plist = os.path.join(d, "nvram.plist")
-            nvram_data = {"boot-args": ""}
-            if fmm_token:
-                nvram_data["fmm-mobileme-token-FMM"] = b"\x01"
-            with open(nvram_plist, "wb") as f:
-                plistlib.dump(nvram_data, f)
+            if malformed_nvram:
+                with open(nvram_plist, "wb") as f:
+                    f.write(b"<not-a-valid-plist>garbage")
+            else:
+                nvram_data = {"boot-args": ""}
+                if fmm_token:
+                    nvram_data["fmm-mobileme-token-FMM"] = b"\x01"
+                with open(nvram_plist, "wb") as f:
+                    plistlib.dump(nvram_data, f)
 
             hw_plist = os.path.join(d, "hw.plist")
             hw_items = [{}] if al_status is None else [{"activation_lock_status": al_status}]
@@ -3269,6 +3277,8 @@ args = sys.argv[1:]
 if args[:2] == ["info", "-plist"] and len(args) >= 3:
     target = args[2]
     if target == {vol!r}:
+        if {bool(sys_info_fail)!r}:
+            sys.exit(1)
         src = {info_sys_plist!r}
     elif target.upper() == {data_uuid!r}.upper():
         src = {info_data_plist!r}
@@ -3307,9 +3317,17 @@ with open(path, "rb") as f:
 """)
             write_stub("plutil", f"""#!{sys.executable}
 import json, plistlib, sys
-# Minimal plutil -extract <keypath> raw [-expect <type>] -o - <file>
 args = sys.argv[1:]
-if args[0] != "-extract":
+if args and args[0] == "-lint":
+    src = args[-1]
+    with open(src, "rb") as f:
+        raw = f.read()
+    try:
+        plistlib.loads(raw)
+        sys.exit(0)
+    except Exception:
+        sys.exit(1)
+if not args or args[0] != "-extract":
     sys.exit(1)
 keypath = args[1]
 src = args[-1]
@@ -3432,6 +3450,35 @@ else:
         rc, out, _ = self.run_preflight(data_info_container_override="disk9")
         self.assertEqual(rc, 1)
         self.assertIn("failed container/group binding", out)
+
+        # R3-16: System diskutil info failure MUST NOT pass via metadata-only group; non-Data role fails.
+        rc, out, _ = self.run_preflight(sys_info_fail=True)
+        self.assertEqual(rc, 1)
+        self.assertIn("could not read live APFSContainerReference", out)
+        rc, out, _ = self.run_preflight(data_role="Preboot")
+        self.assertEqual(rc, 1)
+        self.assertIn("failed container/group binding", out)
+
+        # R3-17: Malformed/duplicate APFS user inventory MUST exit 1 (never 0 or 10).
+        rc, out, _ = self.run_preflight(
+            recovery_type=None,
+            extra_users=[{"APFSCryptoUserUUID": "77777777-1111-4222-8333-444444444444", "VolumeOwner": False}])
+        self.assertEqual(rc, 1)
+        self.assertIn("incomplete, malformed, or contains duplicate", out)
+        rc, out, _ = self.run_preflight(
+            recovery_type=None,
+            extra_users=[{
+                "APFSCryptoUserUUID": "99999999-1111-4222-8333-444444444444",
+                "APFSCryptoUserType": "PersonalRecovery",
+                "VolumeOwner": False,
+            }])
+        self.assertEqual(rc, 1)
+        self.assertIn("incomplete, malformed, or contains duplicate", out)
+
+        # R3-18: Malformed NVRAM output MUST fail closed (never fmm_ok=1).
+        rc, out, _ = self.run_preflight(malformed_nvram=True)
+        self.assertEqual(rc, 1)
+        self.assertIn("Find My / Activation Lock off:         FAIL", out)
 
     def test_preflight_preserves_lowercase_bsd_data_device(self):
         with tempfile.TemporaryDirectory() as d:
@@ -3594,7 +3641,7 @@ esac
     def test_detects_finalized_stub_and_handles_missing_recovery_record(self):
         with tempfile.TemporaryDirectory() as d:
             usb, vols, stub, orig_aura, calls_log = self.setup_mock_env(
-                d, dry_run_mode="missing_prk")
+                d, dry_run_mode="missing_prk", preflight_rc=10)
             res = subprocess.run(
                 ["sh", os.path.join(usb, "go")],
                 input="y\ny\n",
@@ -3612,6 +3659,19 @@ esac
                 "ARGV:--aura-command remove-macos --dry-run --accept-recovery-lockout-risk --accept-missing-recovery-key",
                 "ARGV:--aura-command remove-macos --accept-recovery-lockout-risk --accept-missing-recovery-key",
             ])
+
+        # R3-19: Conflicting diagnostics (preflight exit 0 vs Swift missing PRK) MUST NOT offer waiver!
+        with tempfile.TemporaryDirectory() as d:
+            usb, vols, stub, _, calls_log = self.setup_mock_env(
+                d, dry_run_mode="missing_prk", preflight_rc=0)
+            res = subprocess.run(
+                ["sh", os.path.join(usb, "go")],
+                input="y\ny\n",
+                env={**os.environ, "AURORA_USB_TEST_VOLUMES": vols, "TMPDIR": d},
+                capture_output=True, text=True)
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("conflicting diagnostics", res.stderr)
+            self.assertNotIn("Retry dry-run WITH --accept-missing-recovery-key?", res.stdout)
 
     def test_gui_restores_original_aura_wrapper_on_exit(self):
         with tempfile.TemporaryDirectory() as d:
@@ -3954,6 +4014,16 @@ exec {real_cp!r} "$@"
             backups = [n for n in os.listdir(d) if n.startswith("aurora-go-orig-aura.")]
             self.assertEqual(len(backups), 1)
 
+            # R3-20: Subsequent CLI run MUST refuse staging while <stub>/aura still references
+            #        the preserved Aurora-WholeDisk-Eval.app!
+            res_sub = subprocess.run(
+                ["sh", os.path.join(usb, "go")],
+                env={**os.environ, "AURORA_USB_TEST_VOLUMES": vols, "TMPDIR": d},
+                capture_output=True, text=True)
+            self.assertEqual(res_sub.returncode, 1)
+            self.assertIn("still references Aurora-WholeDisk-Eval.app", res_sub.stderr)
+            self.assertTrue(os.path.isdir(os.path.join(stub, "Aurora-WholeDisk-Eval.app")))
+
         with tempfile.TemporaryDirectory() as d:
             usb, vols, stub, orig_aura, _ = self.setup_mock_env(d, gui_delete_aura=True)
             res = subprocess.run(
@@ -4039,7 +4109,8 @@ class J715PrepareMacOSScript(unittest.TestCase):
     def _run_mock_macos_prepare(self, d, *, build_layout="swiftbuild", show_bin_path=True,
                                 extra_otool_lib=None, nvram_fail=False,
                                 fail_usb_codesign=False, precreate_usb_app=False,
-                                fail_activate_mv=False, precreate_stranded_old=False):
+                                fail_activate_mv=False, precreate_stranded_old=False,
+                                unwritable_logs=False):
         import tarfile
 
         usb = os.path.join(d, "AURORA1TR")
@@ -4054,6 +4125,9 @@ class J715PrepareMacOSScript(unittest.TestCase):
                 f.write("GOOD\n")
         if precreate_stranded_old:
             os.makedirs(os.path.join(usb, ".aurora-app-old.99999"), exist_ok=True)
+        if unwritable_logs:
+            os.makedirs(os.path.join(usb, "logs"), exist_ok=True)
+            os.chmod(os.path.join(usb, "logs"), 0o555)
 
         # Populate minimal source tree matching j715-prepare-macos.sh expectations.
         for rel, content in [
@@ -4260,10 +4334,10 @@ sys.exit(1)
             self.assertIn("DEFAULT Startup Disk", log_text)
             # codesign --verify must run on the USB temp sibling keeping exact `.app` name,
             # AFTER xattr -cr & dot_clean -m strip FAT32 AppleDouble metadata!
-            m_usb_xattr = re.search(r"xattr -cr .*\.aurora-app-new\.\d+/Aurora Installer\.app", trace)
-            m_usb_dot = re.search(r"dot_clean -m .*\.aurora-app-new\.\d+/Aurora Installer\.app", trace)
+            m_usb_xattr = re.search(r"xattr -cr .*\.aurora-app-new\.[A-Za-z0-9]+/Aurora Installer\.app", trace)
+            m_usb_dot = re.search(r"dot_clean -m .*\.aurora-app-new\.[A-Za-z0-9]+/Aurora Installer\.app", trace)
             m_usb_verify = re.search(
-                r"codesign --verify --deep --strict .*\.aurora-app-new\.\d+/Aurora Installer\.app",
+                r"codesign --verify --deep --strict .*\.aurora-app-new\.[A-Za-z0-9]+/Aurora Installer\.app",
                 trace)
             self.assertIsNotNone(m_usb_xattr, trace)
             self.assertIsNotNone(m_usb_dot, trace)
@@ -4283,6 +4357,8 @@ sys.exit(1)
             self.assertIn(".build/release/AuroraRecovery", log_text)
             self.assertIn("Find My Mac status is UNKNOWN", log_text)
             self.assertIn("stranded previous app backup", log_text)
+            # R3-21: Pre-existing stranded backup MUST NOT be deleted by new unique mktemp staging!
+            self.assertTrue(os.path.isdir(os.path.join(usb, ".aurora-app-old.99999")))
             self.assertNotIn("OK: fmm-mobileme-token-FMM not present", log_text)
             self.assertTrue(os.path.isfile(
                 os.path.join(usb, "Aurora Installer.app", "Contents", "MacOS", "OmarchyRecovery")))
@@ -4322,31 +4398,82 @@ sys.exit(1)
             self.assertIn("ERROR: Step 1 failed", log_text)
             self.assertFalse(os.path.exists(os.path.join(usb, "Aurora Installer.app")))
 
+        # R3-30: Unwritable logs/ directory reports unavailable log instead of claiming a saved path.
+        if os.geteuid() != 0:
+            with tempfile.TemporaryDirectory() as d:
+                try:
+                    res, usb, _, _ = self._run_mock_macos_prepare(
+                        d, build_layout="swiftbuild", show_bin_path=True, unwritable_logs=True)
+                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                    self.assertIn("Log could not be written", res.stdout)
+                    self.assertNotIn("Saved log:", res.stdout)
+                finally:
+                    logs_dir = os.path.join(d, "AURORA1TR", "logs")
+                    if os.path.isdir(logs_dir):
+                        os.chmod(logs_dir, 0o755)
+
 
 class J715FedoraFinishAndAutoFinalizer(unittest.TestCase):
     SCRIPT = os.path.join(HERE, "..", "tools", "whole-disk", "j715-fedora-finish.sh")
+    TEST_ESP_UUID = "9390BCEF-E228-4EA9-A63B-33C745DC0442"
+    TEST_REMOVED_UUID = "BC0BE725-522A-482A-A65E-2920C3DCF8D8"
+    TEST_CONTAINER_UUID = "22222222-2222-4222-8222-222222222222"
+    TEST_STORE_UUID = "19894DF2-B017-431A-90EB-F9D177CF75AC"
+
+    @classmethod
+    def _removed_record(cls, **overrides):
+        rec = {
+            "schema": 1,
+            "phase": "removed",
+            "espUUID": cls.TEST_ESP_UUID,
+            "removedPartitionUUID": cls.TEST_REMOVED_UUID,
+            "removedContainerUUID": cls.TEST_CONTAINER_UUID,
+            "installationStoreUUID": cls.TEST_STORE_UUID,
+            "removedOffset": 524312576,
+            "removedSize": 155384393728,
+            "freeOffset": 524312576,
+            "freeSize": 155384393728,
+        }
+        rec.update(overrides)
+        return rec
+
+    @classmethod
+    def _claimed_record(cls, phase="claimed", **overrides):
+        rec = {
+            "schema": 1,
+            "phase": phase,
+            "espUUID": cls.TEST_ESP_UUID,
+            "removedPartitionUUID": cls.TEST_REMOVED_UUID,
+        }
+        rec.update(overrides)
+        return rec
 
     @staticmethod
-    def _write_valid_swap_file(path):
+    def _write_valid_swap_file(path, total_bytes=None):
         import struct
         ps = os.sysconf("SC_PAGE_SIZE")
-        buf = bytearray(ps * 10)
-        buf[1024:1032] = struct.pack("<II", 1, 9)
-        buf[ps - 10:ps] = b"SWAPSPACE2"
+        size = total_bytes if total_bytes is not None else (64 * 1024 * 1024)
+        last_page = max(1, (size // ps) - 1)
+        hdr = bytearray(ps)
+        hdr[1024:1032] = struct.pack("<II", 1, last_page)
+        hdr[ps - 10:ps] = b"SWAPSPACE2"
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "wb") as f:
-            f.write(buf)
+            f.write(hdr)
+            f.truncate(size)
 
     def make_sandbox(self, d, *, with_removed=True, with_claimed_phase=None,
                      preflight_rc=0, record_check_rc=None, plan_rc=0,
-                     with_swap=True, swap_bytes=24 * 1024 * 1024 * 1024,
+                     with_swap=True, swap_bytes=64 * 1024 * 1024,
                      move_state="inactive", move_result="success",
                      claim_states=None, claim_result="success",
                      grow_state="inactive", grow_result="success",
                      fail_enable=False, fail_disable=False, fail_reboot=False,
-                     fail_sysctl=False, fail_mkswapfile=False,
-                     btrfs_leaves_partial=False, fail_swapon=False,
-                     systemctl_bus_fail=False, extra_swaps_line=""):
+                     reboot_signal=None, fail_sysctl=False, fail_mkswapfile=False,
+                     btrfs_leaves_partial=False, btrfs_undersized_bytes=None,
+                     fail_swapon=False, systemctl_bus_fail=False,
+                     move_initially_enabled=False, extra_swaps_line="",
+                     fstab_indent=""):
         root = os.path.join(d, "root")
         esp = os.path.join(d, "esp")
         usb = os.path.join(d, "usb")
@@ -4371,13 +4498,13 @@ class J715FedoraFinishAndAutoFinalizer(unittest.TestCase):
         if with_swap:
             with open(fstab, "w") as f:
                 f.write("UUID=1111 / btrfs defaults 0 1\n")
-                f.write(f"{swapfile} none swap defaults 0 0\n")
+                f.write(f"{fstab_indent}{swapfile} none swap defaults 0 0\n")
             with open(swaps, "w") as f:
                 f.write("Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n")
                 if extra_swaps_line:
                     f.write(extra_swaps_line + "\n")
                 f.write(f"{swapfile} file 25165820 0 -1\n")
-            self._write_valid_swap_file(swapfile)
+            self._write_valid_swap_file(swapfile, total_bytes=swap_bytes)
         else:
             with open(fstab, "w") as f:
                 f.write("UUID=1111 / btrfs defaults 0 1\n")
@@ -4388,10 +4515,10 @@ class J715FedoraFinishAndAutoFinalizer(unittest.TestCase):
 
         if with_removed:
             with open(os.path.join(esp, "aurora", "whole-disk", "removed.json"), "w") as f:
-                json.dump({"schema": 1, "phase": "removed"}, f)
+                json.dump(self._removed_record(), f)
         if with_claimed_phase is not None:
             with open(os.path.join(esp, "aurora", "whole-disk", "claimed.json"), "w") as f:
-                json.dump({"schema": 1, "phase": with_claimed_phase}, f)
+                json.dump(self._claimed_record(phase=with_claimed_phase), f)
 
         def write_stub(name, body):
             p = os.path.join(fakebin, name)
@@ -4479,13 +4606,26 @@ if args[:2] == ["filesystem", "mkswapfile"]:
     if {bool(fail_mkswapfile)!r}:
         print("mock mkswapfile failure", file=sys.stderr)
         sys.exit(1)
+    size_spec = args[args.index("--size") + 1] if "--size" in args else "64m"
+    mult = 1
+    if size_spec.endswith("g"):
+        mult, num = 1073741824, int(size_spec[:-1])
+    elif size_spec.endswith("m"):
+        mult, num = 1048576, int(size_spec[:-1])
+    elif size_spec.endswith("k"):
+        mult, num = 1024, int(size_spec[:-1])
+    else:
+        num = int(size_spec)
+    total = {btrfs_undersized_bytes!r} if {btrfs_undersized_bytes is not None!r} else (num * mult)
     ps = os.sysconf("SC_PAGE_SIZE")
-    buf = bytearray(ps * 10)
-    buf[1024:1032] = struct.pack("<II", 1, 9)
-    buf[ps - 10:ps] = b"SWAPSPACE2"
+    last_page = max(1, (total // ps) - 1)
+    hdr = bytearray(ps)
+    hdr[1024:1032] = struct.pack("<II", 1, last_page)
+    hdr[ps - 10:ps] = b"SWAPSPACE2"
     os.makedirs(os.path.dirname(target), exist_ok=True)
     with open(target, "wb") as f:
-        f.write(buf)
+        f.write(hdr)
+        f.truncate(total)
 sys.exit(0)
 """)
         write_stub("sysctl", f"""#!/bin/sh
@@ -4526,9 +4666,14 @@ if args and args[0] == "enable" and {bool(fail_enable)!r}:
 if args and args[0] == "disable" and {bool(fail_disable)!r}:
     print("mock disable failure", file=sys.stderr)
     sys.exit(1)
-if args and args[0] == "reboot" and {bool(fail_reboot)!r}:
-    print("mock reboot rejected", file=sys.stderr)
-    sys.exit(1)
+if args and args[0] == "reboot":
+    if {bool(fail_reboot)!r}:
+        print("mock reboot rejected", file=sys.stderr)
+        sys.exit(1)
+    if {reboot_signal!r} is not None:
+        import signal as _sig
+        os.kill(os.getppid(), getattr(_sig, {reboot_signal!r}))
+    sys.exit(0)
 if args and args[0] == "show":
     if {bool(systemctl_bus_fail)!r}:
         print("Failed to connect to bus", file=sys.stderr)
@@ -4568,6 +4713,10 @@ if args and args[0] == "is-enabled":
     if {bool(systemctl_bus_fail)!r}:
         print("System has not been booted with systemd as init system (PID 1).", file=sys.stderr)
         sys.exit(1)
+    unit = args[-1] if len(args) >= 2 else ""
+    if {bool(move_initially_enabled)!r} and unit == "aurora-whole-disk-move.service":
+        print("enabled")
+        sys.exit(0)
     print("disabled")
     sys.exit(1)
 sys.exit(0)
@@ -4757,7 +4906,7 @@ sys.exit(0)
 
             # --- BOOT 1: claim finishes with phase=root-shrunk -> triggers ONE reboot ---
             with open(os.path.join(sb["esp"], "aurora", "whole-disk", "claimed.json"), "w") as f:
-                json.dump({"schema": 1, "phase": "root-shrunk"}, f)
+                json.dump(self._claimed_record(phase="root-shrunk"), f)
             r_b1 = subprocess.run(["bash", finalizer], env=sb["env"],
                                   capture_output=True, text=True)
             self.assertEqual(r_b1.returncode, 0, r_b1.stdout + r_b1.stderr)
@@ -4779,7 +4928,7 @@ sys.exit(0)
             # --- BOOT 3: phase=claimed and removed.json unlinked -> restore swap & self-clean ---
             os.unlink(os.path.join(sb["esp"], "aurora", "whole-disk", "removed.json"))
             with open(os.path.join(sb["esp"], "aurora", "whole-disk", "claimed.json"), "w") as f:
-                json.dump({"schema": 1, "phase": "claimed"}, f)
+                json.dump(self._claimed_record(phase="claimed"), f)
             r_b3 = subprocess.run(["bash", finalizer], env=sb["env"],
                                   capture_output=True, text=True)
             self.assertEqual(r_b3.returncode, 0, r_b3.stdout + r_b3.stderr)
@@ -4816,7 +4965,7 @@ sys.exit(0)
             self.assertEqual(r_arm.returncode, 0, r_arm.stdout + r_arm.stderr)
             finalizer = os.path.join(sb["sbin_dir"], "aurora-j715-whole-disk-auto.sh")
             with open(os.path.join(sb["esp"], "aurora", "whole-disk", "claimed.json"), "w") as f:
-                json.dump({"schema": 1, "phase": "root-shrunk"}, f)
+                json.dump(self._claimed_record(phase="root-shrunk"), f)
             r_fail = subprocess.run(["bash", finalizer], env=sb["env"],
                                     capture_output=True, text=True)
             self.assertEqual(r_fail.returncode, 1)
@@ -4837,7 +4986,7 @@ sys.exit(0)
             with open(sb["swaps"], "w") as f:
                 f.write("Filename\tType\tSize\tUsed\tPriority\n")
             with open(os.path.join(sb["state_dir"], "state.env"), "w") as f:
-                f.write("SWAP_SIZE_SPEC='24g'\n")
+                f.write("SWAP_SIZE_SPEC='64m'\nSWAP_HAD_FSTAB_ENTRY='1'\nSWAP_WAS_REMOVED='1'\n")
             with open(os.path.join(sb["state_dir"], "fstab.pre-reclaim"), "w") as f:
                 f.write("stale\n")
 
@@ -4883,7 +5032,7 @@ sys.exit(0)
             finalizer = os.path.join(sb["sbin_dir"], "aurora-j715-whole-disk-auto.sh")
             # Boot 1: claim succeeded with root-shrunk, but move failed -> MUST NOT reboot!
             with open(os.path.join(sb["esp"], "aurora", "whole-disk", "claimed.json"), "w") as f:
-                json.dump({"schema": 1, "phase": "root-shrunk"}, f)
+                json.dump(self._claimed_record(phase="root-shrunk"), f)
             r_b1 = subprocess.run(["bash", finalizer], env=sb["env"],
                                   capture_output=True, text=True)
             self.assertEqual(r_b1.returncode, 1)
@@ -4893,7 +5042,7 @@ sys.exit(0)
             # Boot 3: claimed + removed absent, but move failed -> MUST NOT self-clean!
             os.unlink(os.path.join(sb["esp"], "aurora", "whole-disk", "removed.json"))
             with open(os.path.join(sb["esp"], "aurora", "whole-disk", "claimed.json"), "w") as f:
-                json.dump({"schema": 1, "phase": "claimed"}, f)
+                json.dump(self._claimed_record(phase="claimed"), f)
             r_b3 = subprocess.run(["bash", finalizer], env=sb["env"],
                                   capture_output=True, text=True)
             self.assertEqual(r_b3.returncode, 1)
@@ -4953,7 +5102,7 @@ sys.exit(0)
             finalizer = os.path.join(sb["sbin_dir"], "aurora-j715-whole-disk-auto.sh")
             os.unlink(os.path.join(sb["esp"], "aurora", "whole-disk", "removed.json"))
             with open(os.path.join(sb["esp"], "aurora", "whole-disk", "claimed.json"), "w") as f:
-                json.dump({"schema": 1, "phase": "claimed"}, f)
+                json.dump(self._claimed_record(phase="claimed"), f)
             r_b3 = subprocess.run(["bash", finalizer], env=sb["env"],
                                   capture_output=True, text=True)
             self.assertEqual(r_b3.returncode, 1)
@@ -5030,7 +5179,7 @@ sys.exit(0)
             r_bad = subprocess.run(["bash", sb["script"], "--restore-swap-only"],
                                    env=sb["env"], capture_output=True, text=True)
             self.assertEqual(r_bad.returncode, 1)
-            self.assertIn("unreadable or malformed", r_bad.stderr)
+            self.assertIn("INVALID_CLAIMED", r_bad.stderr)
             self.assertFalse(os.path.exists(sb["swapfile"]))
 
             # Unmounted ESP check (AURORA_AUTO_REQUIRE_ESP_MOUNT=1 on tmpdir non-mountpoint).
@@ -5118,8 +5267,8 @@ sys.exit(0)
             with open(sb["fstab"]) as f:
                 self.assertIn(f"# {sb['swapfile']} ", f.read())
 
-        # 4. F06: Boot 3 self_cleanup MUST preserve state.env and NOT write completed.json if
-        #         override teardown (sysctl --system) fails!
+        # 4. F06 + R3-11: Boot 3 self_cleanup MUST preserve state.env, NOT write completed.json,
+        #                 AND retain sysctl-restore-pending so retry re-runs sysctl --system!
         with tempfile.TemporaryDirectory() as d:
             sb = self.make_sandbox(d, with_removed=True, preflight_rc=0, fail_sysctl=True)
             r_arm = subprocess.run(["bash", sb["script"], "--yes", "--no-reboot"],
@@ -5128,13 +5277,28 @@ sys.exit(0)
             finalizer = os.path.join(sb["sbin_dir"], "aurora-j715-whole-disk-auto.sh")
             os.unlink(os.path.join(sb["esp"], "aurora", "whole-disk", "removed.json"))
             with open(os.path.join(sb["esp"], "aurora", "whole-disk", "claimed.json"), "w") as f:
-                json.dump({"schema": 1, "phase": "claimed"}, f)
+                json.dump(self._claimed_record(phase="claimed"), f)
             r_b3 = subprocess.run(["bash", finalizer], env=sb["env"],
                                   capture_output=True, text=True)
             self.assertEqual(r_b3.returncode, 1)
             self.assertIn("Self-cleanup INCOMPLETE", r_b3.stdout + r_b3.stderr)
             self.assertTrue(os.path.exists(os.path.join(sb["state_dir"], "state.env")))
+            self.assertTrue(os.path.exists(os.path.join(sb["state_dir"], "sysctl-restore-pending")))
             self.assertFalse(os.path.exists(os.path.join(sb["state_dir"], "completed.json")))
+
+            # Now fix sysctl and retry --restore-swap-only -> sysctl --system MUST re-run!
+            sysctl_stub = os.path.join(os.path.dirname(sb["env"]["PATH"].split(":")[0]), "fakebin", "sysctl")
+            with open(sysctl_stub, "w") as f:
+                f.write(f"#!/bin/sh\necho \"sysctl $*\" >> {sb['actions_log']!r}\nexit 0\n")
+            os.chmod(sysctl_stub, 0o755)
+            with open(sb["actions_log"]) as f:
+                before_sysctl = f.read().count("sysctl --system")
+            r_retry = subprocess.run(["bash", sb["script"], "--restore-swap-only"],
+                                     env=sb["env"], capture_output=True, text=True)
+            self.assertEqual(r_retry.returncode, 0, r_retry.stdout + r_retry.stderr)
+            with open(sb["actions_log"]) as f:
+                self.assertGreater(f.read().count("sysctl --system"), before_sysctl)
+            self.assertFalse(os.path.exists(os.path.join(sb["state_dir"], "sysctl-restore-pending")))
 
         # 5. F17: Boot 3 MUST refuse when grow-luks / claim status is unknown (D-Bus failure).
         with tempfile.TemporaryDirectory() as d:
@@ -5146,7 +5310,7 @@ sys.exit(0)
             finalizer = os.path.join(sb["sbin_dir"], "aurora-j715-whole-disk-auto.sh")
             os.unlink(os.path.join(sb["esp"], "aurora", "whole-disk", "removed.json"))
             with open(os.path.join(sb["esp"], "aurora", "whole-disk", "claimed.json"), "w") as f:
-                json.dump({"schema": 1, "phase": "claimed"}, f)
+                json.dump(self._claimed_record(phase="claimed"), f)
             r_b3 = subprocess.run(["bash", finalizer], env=sb["env"],
                                   capture_output=True, text=True)
             self.assertEqual(r_b3.returncode, 1)
@@ -5200,6 +5364,202 @@ sys.exit(0)
                                   env=sb["env"], capture_output=True, text=True)
             self.assertEqual(r_st.returncode, 0, r_st.stderr)
             self.assertIn("unknown (systemd unavailable)", r_st.stdout)
+
+    def test_round3_hardening_reboot_signals_mutex_receipts_fstab_ownership_undersized(self):
+        import fcntl
+
+        # 1. R3-15 / #212: Shutdown SIGTERM and SIGHUP delivered during `systemctl reboot`
+        #    MUST NOT invoke rollback_on_exit or delete Boot 2 safety drop-ins!
+        for sig_name in ("SIGTERM", "SIGHUP"):
+            with tempfile.TemporaryDirectory() as d:
+                sb = self.make_sandbox(
+                    d, with_removed=True, preflight_rc=0, reboot_signal=sig_name)
+                r = subprocess.run(["bash", sb["script"], "--yes"],
+                                   env=sb["env"], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, f"{sig_name}: {r.stdout + r.stderr}")
+                self.assertNotIn("rolling back", r.stdout + r.stderr)
+                self.assertFalse(os.path.exists(sb["swapfile"]))
+                self.assertTrue(os.path.isfile(os.path.join(sb["state_dir"], "state.env")))
+                self.assertTrue(os.path.isfile(os.path.join(
+                    sb["systemd_dir"], "systemd-growfs-root.service.d", "99-aurora-whole-disk-defer.conf")))
+                self.assertTrue(os.path.isfile(os.path.join(
+                    sb["sysctl_dir"], "99-zz-aurora-whole-disk-no-hung-panic.conf")))
+                self.assertTrue(os.path.isfile(os.path.join(
+                    sb["system_conf_dir"], "99-zz-aurora-whole-disk-watchdog.conf")))
+
+        # 2. R3-02: --restore-swap-only MUST fail closed when systemctl bus query returns unknown.
+        with tempfile.TemporaryDirectory() as d:
+            sb = self.make_sandbox(d, with_removed=False, systemctl_bus_fail=True)
+            os.unlink(sb["swapfile"])
+            r_bus = subprocess.run(["bash", sb["script"], "--restore-swap-only"],
+                                   env=sb["env"], capture_output=True, text=True)
+            self.assertEqual(r_bus.returncode, 1)
+            self.assertIn("Could not query systemd ActiveState", r_bus.stderr)
+            self.assertFalse(os.path.exists(sb["swapfile"]))
+
+        # 3. R3-03: Embedded finalizer MUST acquire the same flock mutex and refuse when held.
+        with tempfile.TemporaryDirectory() as d:
+            sb = self.make_sandbox(d, with_removed=True, preflight_rc=0)
+            r_arm = subprocess.run(["bash", sb["script"], "--yes", "--no-reboot"],
+                                   env=sb["env"], capture_output=True, text=True)
+            self.assertEqual(r_arm.returncode, 0, r_arm.stdout + r_arm.stderr)
+            finalizer = os.path.join(sb["sbin_dir"], "aurora-j715-whole-disk-auto.sh")
+            lock_path = sb["state_dir"] + ".lock"
+            with open(lock_path, "w") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    r_lk = subprocess.run(["bash", finalizer], env=sb["env"],
+                                          capture_output=True, text=True)
+                    self.assertEqual(r_lk.returncode, 1)
+                    self.assertIn("holds lock", r_lk.stdout + r_lk.stderr)
+                finally:
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+        # 4. R3-05 + R3-13: Malformed/sentinel/newline/wrong-UUID/contradictory claimed.json
+        #    MUST fail closed uniformly across --dry-run, execute, and --restore-swap-only!
+        bad_claims = [
+            self._claimed_record(phase="ABSENT"),
+            self._claimed_record(phase="claimed\n"),
+            {"schema": 1, "phase": "claimed"},  # missing espUUID & removedPartitionUUID
+            self._claimed_record(phase="claimed", espUUID="11111111-1111-4111-8111-111111111111"),
+            self._claimed_record(phase="root-shrunk"),  # INCOMPLETE_CLAIMED without removed.json
+        ]
+        for bad_obj in bad_claims:
+            with tempfile.TemporaryDirectory() as d:
+                sb = self.make_sandbox(d, with_removed=False)
+                env_exp = {**sb["env"], "AURORA_AUTO_EXPECTED_ESP_UUID": self.TEST_ESP_UUID}
+                with open(os.path.join(sb["esp"], "aurora", "whole-disk", "claimed.json"), "w") as f:
+                    json.dump(bad_obj, f)
+                for flag in (["--dry-run"], ["--restore-swap-only"], ["--yes", "--no-reboot"]):
+                    r = subprocess.run(["bash", sb["script"], *flag],
+                                       env=env_exp, capture_output=True, text=True)
+                    self.assertEqual(r.returncode, 1, f"{bad_obj} {flag}: {r.stdout + r.stderr}")
+
+        # 5. R3-06: Leading-whitespace active swap entry in /etc/fstab is cleanly commented before
+        #    deleting swapfile and cleanly uncommented on restore!
+        with tempfile.TemporaryDirectory() as d:
+            sb = self.make_sandbox(d, with_removed=True, preflight_rc=0, fstab_indent="   ")
+            r_arm = subprocess.run(["bash", sb["script"], "--yes", "--no-reboot"],
+                                   env=sb["env"], capture_output=True, text=True)
+            self.assertEqual(r_arm.returncode, 0, r_arm.stdout + r_arm.stderr)
+            with open(sb["fstab"]) as f:
+                ft_armed = f.read()
+            self.assertIn(f"   # {sb['swapfile']} ", ft_armed)
+            r_cancel = subprocess.run(["bash", sb["script"], "--restore-swap-only"],
+                                      env=sb["env"], capture_output=True, text=True)
+            self.assertEqual(r_cancel.returncode, 0, r_cancel.stdout + r_cancel.stderr)
+            with open(sb["fstab"]) as f:
+                ft_restored = f.read()
+            self.assertIn(f"   {sb['swapfile']} none swap", ft_restored)
+            self.assertNotIn("# ", ft_restored)
+
+        # 6. R3-08: Missing /etc/fstab when had_fstab=1 MUST fail restore and keep state.env!
+        with tempfile.TemporaryDirectory() as d:
+            sb = self.make_sandbox(d, with_removed=True, preflight_rc=0)
+            r_arm = subprocess.run(["bash", sb["script"], "--yes", "--no-reboot"],
+                                   env=sb["env"], capture_output=True, text=True)
+            self.assertEqual(r_arm.returncode, 0, r_arm.stdout + r_arm.stderr)
+            os.unlink(sb["fstab"])
+            finalizer = os.path.join(sb["sbin_dir"], "aurora-j715-whole-disk-auto.sh")
+            os.unlink(os.path.join(sb["esp"], "aurora", "whole-disk", "removed.json"))
+            with open(os.path.join(sb["esp"], "aurora", "whole-disk", "claimed.json"), "w") as f:
+                json.dump(self._claimed_record(phase="claimed"), f)
+            r_b3 = subprocess.run(["bash", finalizer], env=sb["env"],
+                                  capture_output=True, text=True)
+            self.assertEqual(r_b3.returncode, 1)
+            self.assertTrue(os.path.exists(os.path.join(sb["state_dir"], "state.env")))
+
+        # 7. R3-10: --restore-swap-only honors persisted MOVE_WAS_ENABLED=1 & CREATED_EXP_FLAG=0!
+        with tempfile.TemporaryDirectory() as d:
+            sb = self.make_sandbox(
+                d, with_removed=True, preflight_rc=0, move_initially_enabled=True)
+            exp_flag = os.path.join(sb["etc_dir"], "whole-disk-experimental")
+            with open(exp_flag, "w") as f:
+                f.write("")
+            r_arm = subprocess.run(["bash", sb["script"], "--yes", "--no-reboot"],
+                                   env=sb["env"], capture_output=True, text=True)
+            self.assertEqual(r_arm.returncode, 0, r_arm.stdout + r_arm.stderr)
+            r_cancel = subprocess.run(["bash", sb["script"], "--restore-swap-only"],
+                                      env=sb["env"], capture_output=True, text=True)
+            self.assertEqual(r_cancel.returncode, 0, r_cancel.stdout + r_cancel.stderr)
+            # Pre-existing experimental flag and move.service MUST be preserved!
+            self.assertTrue(os.path.exists(exp_flag))
+            with open(sb["actions_log"]) as f:
+                acts = f.read()
+            self.assertNotIn("systemctl disable aurora-whole-disk-move.service", acts)
+            self.assertIn("systemctl disable aurora-whole-disk-claim.service", acts)
+
+        # 8. R3-12: Unmanaged-swap Boot 3 writes managedSwap:false and idempotent re-run is a no-op!
+        with tempfile.TemporaryDirectory() as d:
+            sb = self.make_sandbox(d, with_removed=True, preflight_rc=0, with_swap=False)
+            r_arm = subprocess.run(["bash", sb["script"], "--yes", "--no-reboot"],
+                                   env=sb["env"], capture_output=True, text=True)
+            self.assertEqual(r_arm.returncode, 0, r_arm.stdout + r_arm.stderr)
+            finalizer = os.path.join(sb["sbin_dir"], "aurora-j715-whole-disk-auto.sh")
+            os.unlink(os.path.join(sb["esp"], "aurora", "whole-disk", "removed.json"))
+            with open(os.path.join(sb["esp"], "aurora", "whole-disk", "claimed.json"), "w") as f:
+                json.dump(self._claimed_record(phase="claimed"), f)
+            r_b3 = subprocess.run(["bash", finalizer], env=sb["env"],
+                                  capture_output=True, text=True)
+            self.assertEqual(r_b3.returncode, 0, r_b3.stdout + r_b3.stderr)
+            with open(os.path.join(sb["state_dir"], "completed.json")) as f:
+                comp = json.load(f)
+            self.assertFalse(comp["managedSwap"])
+            self.assertFalse(os.path.exists(sb["swapfile"]))
+            # Re-running Step 3 must be a clean no-op without creating a 24g swapfile!
+            r_idem = subprocess.run(["bash", sb["script"], "--yes"],
+                                    env=sb["env"], capture_output=True, text=True)
+            self.assertEqual(r_idem.returncode, 0, r_idem.stdout + r_idem.stderr)
+            self.assertFalse(os.path.exists(sb["swapfile"]))
+
+        # 9. R3-14: Boot 1 Branch A refuses if grow-luks.json exists or grow_result != success!
+        with tempfile.TemporaryDirectory() as d:
+            sb = self.make_sandbox(
+                d, with_removed=True, preflight_rc=0, grow_result="exit-code")
+            r_arm = subprocess.run(["bash", sb["script"], "--yes", "--no-reboot"],
+                                   env=sb["env"], capture_output=True, text=True)
+            self.assertEqual(r_arm.returncode, 0, r_arm.stdout + r_arm.stderr)
+            finalizer = os.path.join(sb["sbin_dir"], "aurora-j715-whole-disk-auto.sh")
+            with open(os.path.join(sb["esp"], "aurora", "whole-disk", "claimed.json"), "w") as f:
+                json.dump(self._claimed_record(phase="root-shrunk"), f)
+            r_b1 = subprocess.run(["bash", finalizer], env=sb["env"],
+                                  capture_output=True, text=True)
+            self.assertEqual(r_b1.returncode, 1)
+            with open(sb["actions_log"]) as f:
+                self.assertNotIn("systemctl --no-block reboot", f.read())
+
+        # 10. R3-31: Valid SWAPSPACE2-signed but UNDERSIZED swapfile is rejected by
+        #     verify_swapfile_valid and leaves /etc/fstab commented!
+        with tempfile.TemporaryDirectory() as d:
+            sb = self.make_sandbox(
+                d, with_removed=True, preflight_rc=2,
+                swap_bytes=64 * 1024 * 1024, btrfs_undersized_bytes=4 * 1024 * 1024)
+            r_under = subprocess.run(["bash", sb["script"], "--yes", "--no-reboot"],
+                                     env=sb["env"], capture_output=True, text=True)
+            self.assertNotEqual(r_under.returncode, 0)
+            self.assertIn("failed size/signature verification", r_under.stdout + r_under.stderr)
+            self.assertIn("Rollback INCOMPLETE", r_under.stdout + r_under.stderr)
+            with open(sb["fstab"]) as f:
+                self.assertIn(f"# {sb['swapfile']} ", f.read())
+
+        # 11. R3-07: self_cleanup catches completed.json write/mv failure even under `if ! self_cleanup`
+        #     and preserves state.env instead of silently reporting success!
+        with tempfile.TemporaryDirectory() as d:
+            sb = self.make_sandbox(d, with_removed=True, preflight_rc=0, with_swap=False)
+            r_arm = subprocess.run(["bash", sb["script"], "--yes", "--no-reboot"],
+                                   env=sb["env"], capture_output=True, text=True)
+            self.assertEqual(r_arm.returncode, 0, r_arm.stdout + r_arm.stderr)
+            finalizer = os.path.join(sb["sbin_dir"], "aurora-j715-whole-disk-auto.sh")
+            os.unlink(os.path.join(sb["esp"], "aurora", "whole-disk", "removed.json"))
+            with open(os.path.join(sb["esp"], "aurora", "whole-disk", "claimed.json"), "w") as f:
+                json.dump(self._claimed_record(phase="claimed"), f)
+            # Block completed.json atomic rename by placing a non-empty directory there.
+            os.makedirs(os.path.join(sb["state_dir"], "completed.json", "blocker"))
+            r_b3 = subprocess.run(["bash", finalizer], env=sb["env"],
+                                  capture_output=True, text=True)
+            self.assertEqual(r_b3.returncode, 1)
+            self.assertTrue(os.path.exists(os.path.join(sb["state_dir"], "state.env")))
+            self.assertIn("Failed to publish", r_b3.stdout + r_b3.stderr)
 
 
 if __name__ == "__main__":

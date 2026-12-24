@@ -62,6 +62,7 @@ AURA_BACKUP=""
 AURA_BACKUP_OK=0
 AURA_EXISTED_ORIG=0
 AURA_ORIG_PATH=""
+PRK_ONLY_BLOCK=0
 CLEANUP_FAILED=0
 CLEANED_UP=0
 MOCK_MODE=0
@@ -130,6 +131,29 @@ file_contains() {
     return 1
 }
 
+# Compare two small text files for line-by-line equality using shell builtins only.
+files_identical() {
+    _fi_a="$1"
+    _fi_b="$2"
+    [ -r "$_fi_a" ] && [ -r "$_fi_b" ] || return 1
+    _fi_la=""
+    _fi_lb=""
+    exec 7<"$_fi_a" 8<"$_fi_b"
+    while true; do
+        _fi_ra=0
+        _fi_rb=0
+        IFS= read -r _fi_la <&7 || _fi_ra=1
+        IFS= read -r _fi_lb <&8 || _fi_rb=1
+        if [ "$_fi_ra" -ne "$_fi_rb" ] || [ "$_fi_la" != "$_fi_lb" ]; then
+            exec 7<&- 8<&-
+            return 1
+        fi
+        [ "$_fi_ra" -eq 0 ] || break
+    done
+    exec 7<&- 8<&-
+    return 0
+}
+
 # shellcheck disable=SC2329  # invoked via trap
 cleanup() {
     [ "$CLEANED_UP" -eq 0 ] || return 0
@@ -143,39 +167,49 @@ cleanup() {
     fi
     # If GUI launch invoked RecoveryActions.installCommand(), it overwrote
     # <stub>/aura to point at Aurora-WholeDisk-Eval.app. Restore the original
-    # aura wrapper before deleting the temporary staged app; NEVER delete an
-    # originally-present <stub>/aura or its backup on ambiguous/failed restore.
+    # aura wrapper before deleting the temporary staged app; fail closed on
+    # missing backup, ambiguous/unrecognized wrapper, or failed restoration.
     _keep_staged_for_aura=0
     if [ "$AURA_EXISTED_ORIG" -eq 1 ]; then
-        if [ "$AURA_BACKUP_OK" -eq 1 ] && [ -n "$AURA_BACKUP" ] && [ -f "$AURA_BACKUP" ]; then
-            if [ -n "$AURA_ORIG_PATH" ] && [ -f "$AURA_ORIG_PATH" ] && [ -r "$AURA_ORIG_PATH" ]; then
-                if file_contains "$AURA_ORIG_PATH" "Aurora-WholeDisk-Eval.app"; then
-                    if cp "$AURA_BACKUP" "$AURA_ORIG_PATH" 2>/dev/null; then
-                        chmod 0755 "$AURA_ORIG_PATH" 2>/dev/null || true
-                        rm -f "$AURA_BACKUP" 2>/dev/null || true
-                    else
-                        echo "ERROR: failed to restore original $AURA_ORIG_PATH; backup preserved at $AURA_BACKUP and staged app kept at $STAGED_APP" >&2
-                        _keep_staged_for_aura=1
-                        CLEANUP_FAILED=1
-                    fi
-                else
-                    rm -f "$AURA_BACKUP" 2>/dev/null || true
-                fi
-            else
-                echo "WARNING: $AURA_ORIG_PATH is missing or unreadable during cleanup; preserving backup at $AURA_BACKUP" >&2
-                if [ -n "$AURA_ORIG_PATH" ] && cp "$AURA_BACKUP" "$AURA_ORIG_PATH" 2>/dev/null; then
+        if [ "$AURA_BACKUP_OK" -ne 1 ] || [ -z "$AURA_BACKUP" ] || [ ! -f "$AURA_BACKUP" ]; then
+            echo "ERROR: backup of original $AURA_ORIG_PATH is missing; preserving $STAGED_APP to avoid leaving $AURA_ORIG_PATH broken." >&2
+            _keep_staged_for_aura=1
+            CLEANUP_FAILED=1
+        elif [ -n "$AURA_ORIG_PATH" ] && [ -f "$AURA_ORIG_PATH" ] && [ -r "$AURA_ORIG_PATH" ]; then
+            if file_contains "$AURA_ORIG_PATH" "Aurora-WholeDisk-Eval.app"; then
+                if cp "$AURA_BACKUP" "$AURA_ORIG_PATH" 2>/dev/null && files_identical "$AURA_BACKUP" "$AURA_ORIG_PATH"; then
                     chmod 0755 "$AURA_ORIG_PATH" 2>/dev/null || true
-                    echo "NOTE: Restored missing $AURA_ORIG_PATH from backup (backup also preserved at $AURA_BACKUP)." >&2
+                    rm -f "$AURA_BACKUP" 2>/dev/null || true
                 else
-                    echo "ERROR: could not restore missing/unreadable $AURA_ORIG_PATH; backup preserved at $AURA_BACKUP" >&2
+                    echo "ERROR: failed to restore original $AURA_ORIG_PATH; backup preserved at $AURA_BACKUP and staged app kept at $STAGED_APP" >&2
                     _keep_staged_for_aura=1
                     CLEANUP_FAILED=1
                 fi
+            elif files_identical "$AURA_BACKUP" "$AURA_ORIG_PATH"; then
+                rm -f "$AURA_BACKUP" 2>/dev/null || true
+            else
+                echo "WARNING: $AURA_ORIG_PATH differs unexpectedly from its original backup; preserving backup at $AURA_BACKUP and staged app at $STAGED_APP." >&2
+                _keep_staged_for_aura=1
+                CLEANUP_FAILED=1
+            fi
+        else
+            echo "WARNING: $AURA_ORIG_PATH is missing or unreadable during cleanup; preserving backup at $AURA_BACKUP" >&2
+            if [ -n "$AURA_ORIG_PATH" ] && cp "$AURA_BACKUP" "$AURA_ORIG_PATH" 2>/dev/null; then
+                chmod 0755 "$AURA_ORIG_PATH" 2>/dev/null || true
+                echo "NOTE: Restored missing $AURA_ORIG_PATH from backup (backup also preserved at $AURA_BACKUP)." >&2
+            else
+                echo "ERROR: could not restore missing/unreadable $AURA_ORIG_PATH; backup preserved at $AURA_BACKUP" >&2
+                _keep_staged_for_aura=1
+                CLEANUP_FAILED=1
             fi
         fi
     elif [ -n "$AURA_ORIG_PATH" ] && [ -f "$AURA_ORIG_PATH" ]; then
         if file_contains "$AURA_ORIG_PATH" "Aurora-WholeDisk-Eval.app"; then
-            rm -f "$AURA_ORIG_PATH" 2>/dev/null || true
+            if ! rm -f "$AURA_ORIG_PATH" 2>/dev/null || [ -e "$AURA_ORIG_PATH" ]; then
+                echo "ERROR: failed to remove temporary $AURA_ORIG_PATH; keeping $STAGED_APP in place." >&2
+                _keep_staged_for_aura=1
+                CLEANUP_FAILED=1
+            fi
         fi
     fi
     if [ "$STAGED_BY_US" -eq 1 ] && [ -n "$STAGED_APP" ] && [ -e "$STAGED_APP" ]; then
@@ -220,7 +254,7 @@ run_logged() {
     _rl_usb="$2"
     shift 2
     _rl_rc=0
-    RUN_LOG_SAVED_PATH="$_rl_tmp"
+    RUN_LOG_SAVED_PATH=""
     rm -f "$_rl_tmp" 2>/dev/null || true
     if command -v tee >/dev/null 2>&1; then
         rm -f "$RC_TMPFILE" 2>/dev/null || true
@@ -249,14 +283,17 @@ run_logged() {
             echo "WARNING: failed to read temp log $_rl_tmp after command." >&2
         fi
     fi
-    if [ -r "$_rl_tmp" ] && [ -d "$LOGS_DIR" ] && [ -w "$LOGS_DIR" ]; then
-        if cp "$_rl_tmp" "$_rl_usb" 2>/dev/null; then
-            RUN_LOG_SAVED_PATH="$_rl_usb"
+    if [ -r "$_rl_tmp" ]; then
+        RUN_LOG_SAVED_PATH="$_rl_tmp"
+        if [ -d "$LOGS_DIR" ] && [ -w "$LOGS_DIR" ]; then
+            if cp "$_rl_tmp" "$_rl_usb" 2>/dev/null; then
+                RUN_LOG_SAVED_PATH="$_rl_usb"
+            else
+                echo "WARNING: could not mirror log to USB ($_rl_usb); temp copy retained at $_rl_tmp." >&2
+            fi
         else
-            echo "WARNING: could not mirror log to USB ($_rl_usb); temp copy retained at $_rl_tmp." >&2
+            echo "WARNING: USB logs directory ($LOGS_DIR) is not writable; captured to temp log $_rl_tmp." >&2
         fi
-    elif [ -r "$_rl_tmp" ]; then
-        echo "WARNING: USB logs directory ($LOGS_DIR) is not writable; captured to temp log $_rl_tmp." >&2
     fi
     return "$_rl_rc"
 }
@@ -422,8 +459,8 @@ if [ ! -d "$LOGS_DIR" ]; then
     fi
 fi
 TS="$(ts_now)"
-PREFLIGHT_LOG="${LOGS_DIR}/preflight-${TS}.log"
-DRYRUN_LOG="${LOGS_DIR}/dry-run-${TS}.log"
+PREFLIGHT_LOG="${LOGS_DIR}/preflight-${TS}-$$.log"
+DRYRUN_LOG="${LOGS_DIR}/dry-run-${TS}-$$.log"
 
 # 2. Auto-detect Aurora stub volume.
 echo "[1/4] Detecting internal Aurora stub volume..."
@@ -445,6 +482,7 @@ if [ -d "$LOGS_DIR" ] && [ -w "$LOGS_DIR" ]; then
 else
     PF_TMP_LOG="${TMP_ROOT}/aurora-go-preflight.$$.log"
     PF_ACTIVE_LOG="$PF_TMP_LOG"
+    KEEP_PF_TMP_LOG=1
     echo "WARNING: USB logs directory ($LOGS_DIR) is not writable; using temporary preflight log $PF_ACTIVE_LOG." >&2
 fi
 bash "$PREFLIGHT_SCRIPT" --volume "$STUB_VOL" --log "$PF_ACTIVE_LOG" || PREFLIGHT_RC=$?
@@ -454,7 +492,6 @@ fi
 echo "Preflight exit code: $PREFLIGHT_RC"
 
 if [ "$MODE" = "preflight" ]; then
-    [ -n "$PF_TMP_LOG" ] && KEEP_PF_TMP_LOG=1
     echo
     echo "Preflight-only mode complete. Full log: $PF_ACTIVE_LOG"
     exit "$PREFLIGHT_RC"
@@ -465,8 +502,8 @@ fi
 # truncated/incomplete preflight log). Only an explicit PRK-only block (exit 10
 # with positive PASS lines for all 3 mandatory gates) may proceed to the CLI
 # waiver flow.
+PRK_ONLY_BLOCK=0
 if [ "$PREFLIGHT_RC" -ne 0 ]; then
-    _prk_only=0
     if [ "$PREFLIGHT_RC" -eq 10 ] && [ -r "$PF_ACTIVE_LOG" ] &&
        file_contains "$PF_ACTIVE_LOG" "Paired 1TR (bputil -d -v):             PASS" &&
        file_contains "$PF_ACTIVE_LOG" "Local APFS VolumeOwner:                PASS" &&
@@ -475,17 +512,15 @@ if [ "$PREFLIGHT_RC" -ne 0 ]; then
        ! file_contains "$PF_ACTIVE_LOG" "Paired 1TR (bputil -d -v):             FAIL" &&
        ! file_contains "$PF_ACTIVE_LOG" "Local APFS VolumeOwner:                FAIL" &&
        ! file_contains "$PF_ACTIVE_LOG" "Find My / Activation Lock off:         FAIL"; then
-        _prk_only=1
+        PRK_ONLY_BLOCK=1
     fi
-    if [ "$_prk_only" -ne 1 ]; then
-        [ -n "$PF_TMP_LOG" ] && KEEP_PF_TMP_LOG=1
+    if [ "$PRK_ONLY_BLOCK" -ne 1 ]; then
         echo >&2
         echo "ERROR: Preflight failed a mandatory safety gate (or preflight summary was incomplete/truncated; exit $PREFLIGHT_RC)." >&2
         echo "       Aborting safely before staging or deleting macOS. Review: $PF_ACTIVE_LOG" >&2
         exit "$PREFLIGHT_RC"
     fi
     if [ "$MODE" = "gui" ]; then
-        [ -n "$PF_TMP_LOG" ] && KEEP_PF_TMP_LOG=1
         echo >&2
         echo "ERROR: All mandatory preflight gates PASSED, but FileVault PRK/iCloudRecovery is absent (#423)." >&2
         echo "       GUI mode (--gui) cannot waive a missing FileVault recovery key (acceptMissingRecoveryKey=false)." >&2
@@ -519,12 +554,25 @@ fi
 # Acquire an atomic per-stub staging lock so concurrent launcher invocations
 # cannot overwrite or delete each other's staged Aurora-WholeDisk-Eval.app.
 STUB_LOCK_DIR="${STUB_VOL}/.aurora-whole-disk-eval.lock"
-if ! mkdir "$STUB_LOCK_DIR" 2>/dev/null; then
-    echo "ERROR: another launcher instance holds staging lock $STUB_LOCK_DIR." >&2
-    echo "       Wait for it to finish (or remove the stale lock directory if no other launcher is running)." >&2
+_lock_err=""
+if ! _lock_err="$(mkdir "$STUB_LOCK_DIR" 2>&1)"; then
+    if [ -d "$STUB_LOCK_DIR" ]; then
+        echo "ERROR: another launcher instance holds staging lock $STUB_LOCK_DIR." >&2
+        echo "       Wait for it to finish (or remove the stale lock directory if no other launcher is running)." >&2
+    else
+        echo "ERROR: could not create staging lock $STUB_LOCK_DIR (${_lock_err:-check read-only volume, permissions, or free space})." >&2
+    fi
     exit 1
 fi
 LOCK_HELD=1
+
+# Never overwrite or delete a previously preserved Aurora-WholeDisk-Eval.app if
+# <stub>/aura still references it from an interrupted/failed GUI cleanup (R3-20).
+if [ -f "${STUB_VOL}/aura" ] && file_contains "${STUB_VOL}/aura" "Aurora-WholeDisk-Eval.app"; then
+    echo "ERROR: ${STUB_VOL}/aura still references Aurora-WholeDisk-Eval.app from an earlier incomplete GUI cleanup." >&2
+    echo "       Restore original ${STUB_VOL}/aura first before staging again; existing app left untouched." >&2
+    exit 1
+fi
 
 STAGED_APP="${STUB_VOL}/Aurora-WholeDisk-Eval.app"
 if [ -e "$STAGED_APP" ]; then
@@ -565,7 +613,7 @@ if [ "$MODE" = "gui" ]; then
     echo
     echo "[4/4] Launching staged experimental app GUI..."
     echo "      Use Utilities -> Remove macOS... inside the app."
-    echo "      Temporary app will be removed when the GUI exits."
+    echo "      Temporary app will be removed when the GUI exits (unless <stub>/aura restore fails)."
     GUI_RC=0
     "$STAGED_BIN" || GUI_RC=$?
     cleanup
@@ -586,12 +634,20 @@ run_logged "$DRYRUN_TMP_LOG" "$DRYRUN_LOG" \
 DRYRUN_SAVED_LOG="$RUN_LOG_SAVED_PATH"
 
 if [ "$DRYRUN_RC" -ne 0 ]; then
-    if file_contains "$DRYRUN_TMP_LOG" "FileVault recovery record" ||
+    if [ -r "$DRYRUN_TMP_LOG" ] && {
+       file_contains "$DRYRUN_TMP_LOG" "FileVault recovery record" ||
        file_contains "$DRYRUN_TMP_LOG" "recovery record" ||
        file_contains "$DRYRUN_TMP_LOG" "PersonalRecovery" ||
        file_contains "$DRYRUN_TMP_LOG" "iCloudRecovery" ||
        file_contains "$DRYRUN_TMP_LOG" "recovery key" ||
-       file_contains "$DRYRUN_TMP_LOG" "accept-missing-recovery-key"; then
+       file_contains "$DRYRUN_TMP_LOG" "accept-missing-recovery-key"; }; then
+        if [ "$PRK_ONLY_BLOCK" -ne 1 ]; then
+            [ -n "$DRYRUN_SAVED_LOG" ] && [ "$DRYRUN_SAVED_LOG" = "$DRYRUN_TMP_LOG" ] && KEEP_DRYRUN_TMP_LOG=1
+            echo >&2
+            echo "ERROR: Dry-run reported a missing FileVault recovery record, but preflight did NOT return the expected PRK-only status (exit $PREFLIGHT_RC)." >&2
+            echo "       Refusing waiver retry on conflicting diagnostics; inspect preflight ($PF_ACTIVE_LOG) and dry-run (${DRYRUN_SAVED_LOG:-<unavailable>})." >&2
+            exit "$DRYRUN_RC"
+        fi
         echo
         echo "================================================================"
         echo "  WARNING (aurora-installer #423 / DFU Lockout Risk)"
@@ -609,30 +665,27 @@ if [ "$DRYRUN_RC" -ne 0 ]; then
                 --accept-recovery-lockout-risk --accept-missing-recovery-key || DRYRUN_RC=$?
             DRYRUN_SAVED_LOG="$RUN_LOG_SAVED_PATH"
         else
-            [ "$DRYRUN_SAVED_LOG" = "$DRYRUN_TMP_LOG" ] && KEEP_DRYRUN_TMP_LOG=1
-            [ -n "$PF_TMP_LOG" ] && KEEP_PF_TMP_LOG=1
-            echo "Aborted safely. Nothing was modified. Log: $DRYRUN_SAVED_LOG"
+            [ -n "$DRYRUN_SAVED_LOG" ] && [ "$DRYRUN_SAVED_LOG" = "$DRYRUN_TMP_LOG" ] && KEEP_DRYRUN_TMP_LOG=1
+            echo "Aborted safely. This dry run made no changes. Log: ${DRYRUN_SAVED_LOG:-<unavailable>}"
             exit "$DRYRUN_RC"
         fi
     fi
 fi
 
 if [ "$DRYRUN_RC" -ne 0 ]; then
-    [ "$DRYRUN_SAVED_LOG" = "$DRYRUN_TMP_LOG" ] && KEEP_DRYRUN_TMP_LOG=1
-    [ -n "$PF_TMP_LOG" ] && KEEP_PF_TMP_LOG=1
+    [ -n "$DRYRUN_SAVED_LOG" ] && [ "$DRYRUN_SAVED_LOG" = "$DRYRUN_TMP_LOG" ] && KEEP_DRYRUN_TMP_LOG=1
     echo >&2
-    echo "ERROR: dry-run failed (exit $DRYRUN_RC). Nothing was deleted." >&2
-    echo "       Review: $DRYRUN_SAVED_LOG" >&2
+    echo "ERROR: dry-run failed (exit $DRYRUN_RC). This dry run made no changes; follow any recovery instructions above." >&2
+    echo "       Review: ${DRYRUN_SAVED_LOG:-<unavailable>}" >&2
     exit "$DRYRUN_RC"
 fi
 
-[ "$DRYRUN_SAVED_LOG" = "$DRYRUN_TMP_LOG" ] && KEEP_DRYRUN_TMP_LOG=1
-[ -n "$PF_TMP_LOG" ] && KEEP_PF_TMP_LOG=1
+[ -n "$DRYRUN_SAVED_LOG" ] && [ "$DRYRUN_SAVED_LOG" = "$DRYRUN_TMP_LOG" ] && KEEP_DRYRUN_TMP_LOG=1
 
 echo
 echo "Dry-run PASSED cleanly. Review the plan above before continuing."
 echo "Preflight log: $PF_ACTIVE_LOG"
-echo "Dry-run log:   $DRYRUN_SAVED_LOG"
+echo "Dry-run log:   ${DRYRUN_SAVED_LOG:-<unavailable>}"
 echo "Note: live remove-macos runs directly on this terminal (not captured to USB logs/) for interactive password entry."
 echo
 if ! ask_yes_no "Proceed to remove macOS now?"; then

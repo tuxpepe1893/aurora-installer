@@ -387,8 +387,10 @@ extension RecoveryActions {
       try MacOSRemoval.verifyRemoved(plan, after: after)
       // Apply the same startup-volume and gap checks on the first run and resume.
       try check(
-        try MacOSRemoval.resume(journal: journal, installation: installation, now: after) == .finish,
-        "The removal could not be verified. Don’t restart. Save Window → Installer Log (or Terminal output).")
+        try MacOSRemoval.resume(journal: journal, installation: installation, now: after)
+          == .finish,
+        "The removal could not be verified. Don’t restart. Save Window → Installer Log (or Terminal output)."
+      )
       try publishWholeDiskClaim(journal, bootMode: installation.bootMode)
     } catch let incomplete as MacOSRemovalIncompleteFailure {
       throw incomplete
@@ -453,11 +455,17 @@ extension RecoveryActions {
     try saveJournal(done)
   }
 
-  private static func readJSONObject(at url: URL) -> [String: Any]? {
-    guard let data = try? Data(contentsOf: url),
-      let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-    else { return nil }
-    return object
+  private static func readReceipt(at url: URL) -> MacOSRemoval.ReceiptLoad {
+    do {
+      guard try entryExists(url) else { return .absent }
+      let data = try Data(contentsOf: url)
+      guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        return .unreadable("not a JSON object")
+      }
+      return .record(object)
+    } catch {
+      return .unreadable(error.localizedDescription)
+    }
   }
 
   /// A deletion interrupted after its journal was written: finish it only when
@@ -466,9 +474,9 @@ extension RecoveryActions {
     throws
     -> String?
   {
-    guard try entryExists(wholeDiskJournal) else { return nil }
     let journal: [String: Any]
     do {
+      guard try entryExists(wholeDiskJournal) else { return nil }
       let data = try RecoveryAccountInstaller.protectedRead(wholeDiskJournal, limit: 1 << 16)
       guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
         throw RecoveryFailure(message: "not an object")
@@ -477,7 +485,7 @@ extension RecoveryActions {
     } catch {
       throw MacOSRemovalIncompleteFailure(
         message:
-          "The macOS removal record is unreadable (\(error.localizedDescription)). Do not assume macOS survived untouched: inspect the disk layout, save Window → Installer Log (or Terminal output), and ask for help."
+          "The macOS removal record couldn’t be checked or read (\(error.localizedDescription)). Do not assume macOS survived untouched: inspect the disk layout, save Window → Installer Log (or Terminal output), and ask for help."
       )
     }
     let now: WholeDiskLayout
@@ -498,11 +506,11 @@ extension RecoveryActions {
     if outcome == .complete {
       do {
         let espURL = try esp()
-        let removedObj = readJSONObject(at: espURL.appendingPathComponent(claimRecordPath))
-        let claimedObj = readJSONObject(
+        let removedReceipt = readReceipt(at: espURL.appendingPathComponent(claimRecordPath))
+        let claimedReceipt = readReceipt(
           at: espURL.appendingPathComponent("aurora/whole-disk/claimed.json"))
         try MacOSRemoval.verifyCompletedHandoffReceipt(
-          journal: journal, removedRecord: removedObj, claimedRecord: claimedObj)
+          journal: journal, removed: removedReceipt, claimed: claimedReceipt)
       } catch let incomplete as MacOSRemovalIncompleteFailure {
         throw incomplete
       } catch {

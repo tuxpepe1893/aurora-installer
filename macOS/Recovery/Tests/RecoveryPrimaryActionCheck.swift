@@ -45,9 +45,20 @@
     precondition(resolve(complete).wait == .restarting && !resolve(complete).isEnabled)
     complete = Inputs(stage: .complete, offersAccount: true)
     precondition(resolve(complete).title == "Create Recovery Account")
+    // Removing macOS disables primary buttons with .removingMacOS wait; an
+    // incomplete removal keeps Restart disabled until verified complete (R3-01).
+    complete = Inputs(stage: .complete, removingMacOS: true)
+    precondition(
+      resolve(complete) == .init(title: "Restart", isEnabled: false, wait: .removingMacOS))
+    complete = Inputs(stage: .complete, removalIncomplete: true)
+    precondition(resolve(complete) == .init(title: "Restart", isEnabled: false, wait: nil))
+    complete = Inputs(stage: .complete, removalIncomplete: true, offersAccount: true)
+    precondition(
+      resolve(complete) == .init(title: "Create Recovery Account", isEnabled: true, wait: nil))
 
     // Every wait has something to tell VoiceOver.
-    for wait in [RecoveryWait.verifying, .preparing, .creatingAccount, .restarting] {
+    for wait in [RecoveryWait.verifying, .preparing, .creatingAccount, .restarting, .removingMacOS]
+    {
       precondition(wait.announcement.hasSuffix("…") && wait.announcement.count > 3)
     }
 

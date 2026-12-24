@@ -164,10 +164,12 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
     debugButton?.title = model.debugEnabled ? "Disable Debug" : "Enable Debug"
     proxyButton?.title = model.proxyEnabled ? "Disable Proxy" : "Enable Proxy"
     // The toggles start from the firmware's current flags, read after launch.
-    debugButton?.isEnabled = !model.preparingTools
-    proxyButton?.isEnabled = !model.preparingTools
+    debugButton?.isEnabled = !model.preparingTools && !model.removingMacOS
+    proxyButton?.isEnabled = !model.preparingTools && !model.removingMacOS
     skipButton?.title = model.restartingWithoutAccount ? "Restarting…" : "Skip, Restart Now"
-    skipButton?.isEnabled = !model.creatingAccount && !model.restartingWithoutAccount
+    skipButton?.isEnabled =
+      !model.creatingAccount && !model.restartingWithoutAccount && !model.removingMacOS
+      && !model.macOSRemovalIncomplete
     if let field = accountUsernameField {
       field.isEnabled =
         !model.accountAlreadyStarted && !model.creatingAccount && !model.restartingWithoutAccount
@@ -232,6 +234,8 @@ final class InstallerView: NSViewController, NSTextFieldDelegate, NSMenuItemVali
       creatingAccount: model.creatingAccount,
       restartingWithoutAccount: model.restartingWithoutAccount,
       restartingCompletedSetup: model.restartingCompletedSetup,
+      removingMacOS: model.removingMacOS,
+      removalIncomplete: model.macOSRemovalIncomplete,
       accountAlreadyStarted: model.accountAlreadyStarted,
       accountFormValid: model.canCreateAccount, offersAccount: offersAccount)
   }

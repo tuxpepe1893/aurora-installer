@@ -797,28 +797,45 @@ enum MacOSRemoval {
           return "Dry run: macOS is gone. The removal record and EFI partition were left unchanged."
         }
         try publishClaim()
-        return "The interrupted removal of macOS is complete. Restart into Fedora Aurora and run Step 3 (bash /run/media/$USER/AURORA1TR/3-FINISH-IN-FEDORA.sh)."
+        return
+          "The interrupted removal of macOS is complete. Restart into Fedora Aurora and run Step 3 (bash /run/media/$USER/AURORA1TR/3-FINISH-IN-FEDORA.sh)."
       }
     }
+  }
+
+  /// Result of reading one ESP handoff receipt file, keeping genuine absence
+  /// (`ENOENT`) separate from unreadable or malformed files so a terminal
+  /// `claimed.json` can never mask a corrupt or conflicting `removed.json`.
+  enum ReceiptLoad {
+    case absent
+    case unreadable(String)
+    case record([String: Any])
+  }
+
+  /// Strict canonical 36-byte non-zero UUID parsing (rejects embedded NULs,
+  /// trailing bytes, or all-zero placeholder UUIDs).
+  private static func canonicalUUID(_ value: Any?) -> String? {
+    guard let raw = value as? String, raw.utf8.count == 36,
+      let id = UUID(uuidString: raw), id.uuidString == raw.uppercased(),
+      id.uuidString != "00000000-0000-0000-0000-000000000000"
+    else { return nil }
+    return id.uuidString
   }
 
   /// Validates that an ESP handoff receipt (`removed.json` or terminal
   /// `claimed.json`) still matches a completed removal journal before
   /// announcing Step 3 readiness. Intermediate `claimed.json` phases (such as
   /// `root-shrunk` or `moved-root`) are only valid while a full matching
-  /// `removed.json` is still present.
+  /// `removed.json` is still present. Standalone terminal `claimed.json` is
+  /// accepted ONLY when `removed.json` is genuinely absent (`ENOENT`).
   static func verifyCompletedHandoffReceipt(
-    journal: [String: Any], removedRecord: [String: Any]?, claimedRecord: [String: Any]?
+    journal: [String: Any], removed: ReceiptLoad, claimed: ReceiptLoad
   ) throws {
-    func uuidField(_ record: [String: Any], _ key: String) -> String? {
-      guard let raw = record[key] as? String, let id = UUID(uuidString: raw) else { return nil }
-      return id.uuidString
-    }
     guard diskInteger(journal["schema"]) == 1,
-      let expectedRemoved = uuidField(journal, "removedPartitionUUID"),
-      let expectedContainer = uuidField(journal, "removedContainerUUID"),
-      let expectedStore = uuidField(journal, "installationStoreUUID"),
-      let expectedESP = uuidField(journal, "espUUID"),
+      let expectedRemoved = canonicalUUID(journal["removedPartitionUUID"]),
+      let expectedContainer = canonicalUUID(journal["removedContainerUUID"]),
+      let expectedStore = canonicalUUID(journal["installationStoreUUID"]),
+      let expectedESP = canonicalUUID(journal["espUUID"]),
       let expectedRemovedOffset = diskInteger(journal["removedOffset"]),
       let expectedRemovedSize = diskInteger(journal["removedSize"]), expectedRemovedSize > 0,
       let expectedFreeOffset = diskInteger(journal["freeOffset"]),
@@ -829,25 +846,38 @@ enum MacOSRemoval {
           "The completed macOS removal journal is missing partition identity or extent fields. Inspect the EFI partition and disk layout before rebooting."
       )
     }
-    if let removedRecord,
-      diskInteger(removedRecord["schema"]) == 1,
-      removedRecord["phase"] as? String == "removed",
-      uuidField(removedRecord, "removedPartitionUUID") == expectedRemoved,
-      uuidField(removedRecord, "removedContainerUUID") == expectedContainer,
-      uuidField(removedRecord, "installationStoreUUID") == expectedStore,
-      uuidField(removedRecord, "espUUID") == expectedESP,
-      diskInteger(removedRecord["removedOffset"]) == expectedRemovedOffset,
-      diskInteger(removedRecord["removedSize"]) == expectedRemovedSize,
-      diskInteger(removedRecord["freeOffset"]) == expectedFreeOffset,
-      diskInteger(removedRecord["freeSize"]) == expectedFreeSize
-    {
+    switch removed {
+    case .record(let removedRecord):
+      guard diskInteger(removedRecord["schema"]) == 1,
+        removedRecord["phase"] as? String == "removed",
+        canonicalUUID(removedRecord["removedPartitionUUID"]) == expectedRemoved,
+        canonicalUUID(removedRecord["removedContainerUUID"]) == expectedContainer,
+        canonicalUUID(removedRecord["installationStoreUUID"]) == expectedStore,
+        canonicalUUID(removedRecord["espUUID"]) == expectedESP,
+        diskInteger(removedRecord["removedOffset"]) == expectedRemovedOffset,
+        diskInteger(removedRecord["removedSize"]) == expectedRemovedSize,
+        diskInteger(removedRecord["freeOffset"]) == expectedFreeOffset,
+        diskInteger(removedRecord["freeSize"]) == expectedFreeSize
+      else {
+        throw MacOSRemovalRefusal(
+          message:
+            "aurora/whole-disk/removed.json on the EFI partition does not match the completed macOS removal journal. Do not assume Fedora is ready for Step 3; inspect the EFI partition and disk layout before rebooting."
+        )
+      }
       return
+    case .unreadable(let reason):
+      throw MacOSRemovalRefusal(
+        message:
+          "aurora/whole-disk/removed.json on the EFI partition is unreadable or malformed (\(reason)). Do not assume Fedora is ready for Step 3; inspect the EFI partition and disk layout before rebooting."
+      )
+    case .absent:
+      break
     }
-    if let claimedRecord,
+    if case .record(let claimedRecord) = claimed,
       diskInteger(claimedRecord["schema"]) == 1,
       claimedRecord["phase"] as? String == "claimed",
-      uuidField(claimedRecord, "removedPartitionUUID") == expectedRemoved,
-      uuidField(claimedRecord, "espUUID") == expectedESP
+      canonicalUUID(claimedRecord["removedPartitionUUID"]) == expectedRemoved,
+      canonicalUUID(claimedRecord["espUUID"]) == expectedESP
     {
       return
     }
@@ -869,8 +899,7 @@ enum MacOSRemoval {
       )
     }
     func uuid(_ key: String) -> String? {
-      guard let raw = journal[key] as? String, let id = UUID(uuidString: raw) else { return nil }
-      return id.uuidString
+      canonicalUUID(journal[key])
     }
     guard diskInteger(journal["schema"]) == 1, let phase = journal["phase"] as? String,
       ["deleting", "complete"].contains(phase)
