@@ -294,12 +294,12 @@ if clm_exists:
         c_layout = clm_obj.get("layout")
         if (not c_claimed_uuid
                 or c_claimed_uuid in (c_esp, c_part)
-                or not isinstance(c_node, str) or not c_node.startswith("/")
-                or len(c_node) <= 1 or "\x00" in c_node or "\n" in c_node or "\r" in c_node
+                or not isinstance(c_node, str) or not c_node.startswith("/dev/")
+                or len(c_node) <= 5 or "\x00" in c_node or "\n" in c_node or "\r" in c_node
                 or not pos_int(c_size)):
             print("INVALID_CLAIMED")
             sys.exit(0)
-        if c_layout is not None and c_layout not in {"one-root", "two-devices", "initramfs"}:
+        if c_layout is not None and (not isinstance(c_layout, str) or c_layout not in {"one-root", "two-devices", "initramfs"}):
             print("INVALID_CLAIMED")
             sys.exit(0)
 
@@ -644,7 +644,7 @@ restore_swapfile() {
         log "ERROR: $swapfile is a symlink; refusing to modify or delete it."
         return 1
     fi
-    if [[ ! -r "$SWAPS_FILE" ]]; then
+    if [[ ! -f "$SWAPS_FILE" || ! -r "$SWAPS_FILE" ]]; then
         log "ERROR: Cannot read $SWAPS_FILE while restoring $swapfile."
         return 1
     fi
@@ -821,21 +821,44 @@ self_cleanup() {
 }
 
 verify_boot2_protective_dropins() {
-    local f missing=0
-    for f in "$GROWFS_ROOT_DROPIN" "$GROWFS_AT_DROPIN" "$SYSCTL_DROPIN" "$WATCHDOG_DROPIN"; do
-        if [[ ! -f "$f" || -L "$f" || ! -s "$f" ]]; then
-            log "ERROR: Protective Boot 2 drop-in missing or invalid: $f"
-            missing=1
-        fi
-    done
-    if (( missing != 0 )); then
-        return 1
-    fi
-    if ! grep -Fq "ConditionPathExists=!${STATE_DIR}/state.env" "$GROWFS_ROOT_DROPIN" 2>/dev/null || \
-       ! grep -Fq "ConditionPathExists=!${STATE_DIR}/state.env" "$GROWFS_AT_DROPIN" 2>/dev/null || \
-       ! grep -Eq '^[[:space:]]*kernel\.hung_task_panic[[:space:]]*=[[:space:]]*0[[:space:]]*$' "$SYSCTL_DROPIN" 2>/dev/null || \
-       ! grep -Eq '^[[:space:]]*RuntimeWatchdogSec[[:space:]]*=[[:space:]]*0[[:space:]]*$' "$WATCHDOG_DROPIN" 2>/dev/null; then
-        log "ERROR: Protective Boot 2 drop-in content check failed."
+    if ! "$PYTHON_BIN" -I -B - "$STATE_DIR" "$GROWFS_ROOT_DROPIN" "$GROWFS_AT_DROPIN" "$SYSCTL_DROPIN" "$WATCHDOG_DROPIN" <<'PY'
+import os, stat, sys
+
+state_dir, growfs_root, growfs_at, sysctl_dropin, watchdog_dropin = sys.argv[1:6]
+expected_growfs = f"[Unit]\nConditionPathExists=!{state_dir}/state.env\n".encode("utf-8")
+expected_sysctl = (
+    "# Temporary override while aurora-whole-disk Boot 2 FIFREEZE copies encrypted root.\n"
+    "kernel.hung_task_panic = 0\n"
+).encode("utf-8")
+expected_watchdog = "[Manager]\nRuntimeWatchdogSec=0\n".encode("utf-8")
+
+checks = [
+    (growfs_root, expected_growfs),
+    (growfs_at, expected_growfs),
+    (sysctl_dropin, expected_sysctl),
+    (watchdog_dropin, expected_watchdog),
+]
+for path, want in checks:
+    fd = -1
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            print(f"not a regular file: {path}", file=sys.stderr)
+            sys.exit(1)
+        data = os.read(fd, len(want) + 64)
+    except OSError as e:
+        print(f"unreadable drop-in {path}: {e}", file=sys.stderr)
+        sys.exit(1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if data != want:
+        print(f"unexpected contents in drop-in: {path}", file=sys.stderr)
+        sys.exit(1)
+PY
+    then
+        log "ERROR: Protective Boot 2 drop-in verification failed (missing, symlink, or modified)."
         return 1
     fi
     local cur_hung=""
@@ -1389,12 +1412,12 @@ if clm_exists:
         c_layout = clm_obj.get("layout")
         if (not c_claimed_uuid
                 or c_claimed_uuid in (c_esp, c_part)
-                or not isinstance(c_node, str) or not c_node.startswith("/")
-                or len(c_node) <= 1 or "\x00" in c_node or "\n" in c_node or "\r" in c_node
+                or not isinstance(c_node, str) or not c_node.startswith("/dev/")
+                or len(c_node) <= 5 or "\x00" in c_node or "\n" in c_node or "\r" in c_node
                 or not pos_int(c_size)):
             print("INVALID_CLAIMED")
             sys.exit(0)
-        if c_layout is not None and c_layout not in {"one-root", "two-devices", "initramfs"}:
+        if c_layout is not None and (not isinstance(c_layout, str) or c_layout not in {"one-root", "two-devices", "initramfs"}):
             print("INVALID_CLAIMED")
             sys.exit(0)
 
@@ -1641,8 +1664,13 @@ root_swap_entries() {
             root_src="$(realpath "$root_src" 2>/dev/null || printf '%s' "$root_src")"
         fi
     fi
-    if [[ ! -r "$SWAPS_FILE" ]]; then
+    if [[ ! -f "$SWAPS_FILE" || ! -r "$SWAPS_FILE" ]]; then
         echo "ERROR: Cannot read swap inventory ($SWAPS_FILE)." >&2
+        return 1
+    fi
+    local raw_swaps=""
+    if ! raw_swaps="$(cat "$SWAPS_FILE" 2>/dev/null)"; then
+        echo "ERROR: Failed reading swap inventory ($SWAPS_FILE)." >&2
         return 1
     fi
     while IFS= read -r line; do
@@ -1661,7 +1689,7 @@ root_swap_entries() {
                 printf '%s\n' "$path"
             fi
         fi
-    done < "$SWAPS_FILE"
+    done <<< "$raw_swaps"
 }
 
 escape_ere() {
@@ -1968,7 +1996,7 @@ restore_swap_explicit() {
             return 1
         fi
         # 1. Verify/recreate swapfile and probe activation via swapon FIRST before editing /etc/fstab.
-        if [[ ! -r "$SWAPS_FILE" ]]; then
+        if [[ ! -f "$SWAPS_FILE" || ! -r "$SWAPS_FILE" ]]; then
             log "ERROR: Cannot read $SWAPS_FILE while restoring $SWAPFILE."
             return 1
         fi
@@ -2487,63 +2515,71 @@ rollback_on_exit() {
         fi
 
         # 1. Restore/verify swapfile and activate via swapon FIRST before re-enabling /etc/fstab!
-        local rb_swap_ready=1 rb_created_by_us=0
+        local rb_swap_ready=1 rb_created_by_us=0 rb_sw_rc=0
         if (( SWAP_WAS_REMOVED == 1 || SWAP_EXISTED_ORIG == 1 || SWAP_WAS_ACTIVE == 1 || SWAP_HAD_FSTAB == 1 )); then
             if [[ -L "$SWAPFILE" ]]; then
                 log "ERROR: Rollback refused because $SWAPFILE is a symlink!"
                 rb_swap_ready=0
                 rb_errors=1
-            elif [[ ! -r "$SWAPS_FILE" ]]; then
+            elif [[ ! -f "$SWAPS_FILE" || ! -r "$SWAPS_FILE" ]]; then
                 log "ERROR: Rollback cannot read $SWAPS_FILE to inspect $SWAPFILE!"
                 rb_swap_ready=0
                 rb_errors=1
-            elif ! grep -Eq "^${rb_swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
-                if [[ -e "$SWAPFILE" ]] && ! verify_swapfile_valid "$SWAPFILE" "$SWAP_SIZE_BYTES"; then
-                    if (( SWAP_WAS_REMOVED == 1 )); then
-                        log "Rollback: removing incomplete/invalid swapfile $SWAPFILE before recreation..."
-                        rm -f "$SWAPFILE" || rb_errors=1
-                    else
-                        log "ERROR: Rollback found unrecognized non-swap file at $SWAPFILE (not deleted by Step 3); refusing to delete it."
-                        rb_swap_ready=0
-                        rb_errors=1
-                    fi
-                fi
-                if (( rb_swap_ready == 1 )) && [[ ! -e "$SWAPFILE" ]]; then
-                    log "Rollback: recreating $SWAPFILE (size=$SWAP_SIZE_SPEC)..."
-                    mkdir -p "$(dirname "$SWAPFILE")" 2>/dev/null || true
-                    rb_created_by_us=1
-                    if ! btrfs filesystem mkswapfile --size "$SWAP_SIZE_SPEC" "$SWAPFILE" >> "$LOG_FILE" 2>&1; then
-                        log "ERROR: Rollback failed to recreate swapfile $SWAPFILE!"
-                        rm -f "$SWAPFILE" 2>/dev/null || true
-                        rb_swap_ready=0
-                        rb_errors=1
-                    fi
-                fi
-                if (( rb_swap_ready == 1 )) && ! verify_swapfile_valid "$SWAPFILE" "$SWAP_SIZE_BYTES"; then
-                    log "ERROR: Rollback swapfile $SWAPFILE failed size/signature verification!"
-                    if (( rb_created_by_us == 1 )); then
-                        rm -f "$SWAPFILE" 2>/dev/null || true
-                    fi
+            else
+                rb_sw_rc=0
+                grep -Eq "^${rb_swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null || rb_sw_rc=$?
+                if (( rb_sw_rc > 1 )); then
+                    log "ERROR: Rollback failed to inspect $SWAPS_FILE (grep rc=$rb_sw_rc)!"
                     rb_swap_ready=0
                     rb_errors=1
-                fi
-                if (( rb_swap_ready == 1 )); then
-                    if command -v restorecon >/dev/null 2>&1; then
-                        restorecon -v "$SWAPFILE" >> "$LOG_FILE" 2>&1 || true
+                elif (( rb_sw_rc == 1 )); then
+                    if [[ -e "$SWAPFILE" ]] && ! verify_swapfile_valid "$SWAPFILE" "$SWAP_SIZE_BYTES"; then
+                        if (( SWAP_WAS_REMOVED == 1 )); then
+                            log "Rollback: removing incomplete/invalid swapfile $SWAPFILE before recreation..."
+                            rm -f "$SWAPFILE" || rb_errors=1
+                        else
+                            log "ERROR: Rollback found unrecognized non-swap file at $SWAPFILE (not deleted by Step 3); refusing to delete it."
+                            rb_swap_ready=0
+                            rb_errors=1
+                        fi
                     fi
-                    if (( SWAP_WAS_ACTIVE == 1 || SWAP_HAD_FSTAB == 1 )); then
-                        if ! swapon "$SWAPFILE" >> "$LOG_FILE" 2>&1; then
-                            log "ERROR: Rollback failed to activate $SWAPFILE via swapon; leaving $FSTAB disabled."
+                    if (( rb_swap_ready == 1 )) && [[ ! -e "$SWAPFILE" ]]; then
+                        log "Rollback: recreating $SWAPFILE (size=$SWAP_SIZE_SPEC)..."
+                        mkdir -p "$(dirname "$SWAPFILE")" 2>/dev/null || true
+                        rb_created_by_us=1
+                        if ! btrfs filesystem mkswapfile --size "$SWAP_SIZE_SPEC" "$SWAPFILE" >> "$LOG_FILE" 2>&1; then
+                            log "ERROR: Rollback failed to recreate swapfile $SWAPFILE!"
+                            rm -f "$SWAPFILE" 2>/dev/null || true
                             rb_swap_ready=0
                             rb_errors=1
-                        elif ! grep -Eq "^${rb_swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
-                            log "ERROR: Rollback could not confirm $SWAPFILE active in $SWAPS_FILE!"
-                            rb_swap_ready=0
-                            rb_errors=1
-                        elif (( SWAP_WAS_ACTIVE == 0 )); then
-                            if ! swapoff "$SWAPFILE" >> "$LOG_FILE" 2>&1 || ! swap_is_absent_from_proc "$rb_swap_ere"; then
-                                log "ERROR: Rollback failed to deactivate originally inactive $SWAPFILE via swapoff!"
+                        fi
+                    fi
+                    if (( rb_swap_ready == 1 )) && ! verify_swapfile_valid "$SWAPFILE" "$SWAP_SIZE_BYTES"; then
+                        log "ERROR: Rollback swapfile $SWAPFILE failed size/signature verification!"
+                        if (( rb_created_by_us == 1 )); then
+                            rm -f "$SWAPFILE" 2>/dev/null || true
+                        fi
+                        rb_swap_ready=0
+                        rb_errors=1
+                    fi
+                    if (( rb_swap_ready == 1 )); then
+                        if command -v restorecon >/dev/null 2>&1; then
+                            restorecon -v "$SWAPFILE" >> "$LOG_FILE" 2>&1 || true
+                        fi
+                        if (( SWAP_WAS_ACTIVE == 1 || SWAP_HAD_FSTAB == 1 )); then
+                            if ! swapon "$SWAPFILE" >> "$LOG_FILE" 2>&1; then
+                                log "ERROR: Rollback failed to activate $SWAPFILE via swapon; leaving $FSTAB disabled."
+                                rb_swap_ready=0
                                 rb_errors=1
+                            elif ! grep -Eq "^${rb_swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
+                                log "ERROR: Rollback could not confirm $SWAPFILE active in $SWAPS_FILE!"
+                                rb_swap_ready=0
+                                rb_errors=1
+                            elif (( SWAP_WAS_ACTIVE == 0 )); then
+                                if ! swapoff "$SWAPFILE" >> "$LOG_FILE" 2>&1 || ! swap_is_absent_from_proc "$rb_swap_ere"; then
+                                    log "ERROR: Rollback failed to deactivate originally inactive $SWAPFILE via swapoff!"
+                                    rb_errors=1
+                                fi
                             fi
                         fi
                     fi
@@ -2634,7 +2670,7 @@ if [[ -e "$FSTAB" ]]; then
         SWAP_HAD_FSTAB=1
     fi
 fi
-if [[ ! -r "$SWAPS_FILE" ]]; then
+if [[ ! -f "$SWAPS_FILE" || ! -r "$SWAPS_FILE" ]]; then
     log "ERROR: Cannot read $SWAPS_FILE to inspect active swap state; aborting before any mutation."
     exit 1
 fi
@@ -2679,9 +2715,20 @@ write_state_env
 ROLLBACK_ARMED=1
 
 # 1. Disable swapfile cleanly (tag-comment fstab + swapoff + daemon-reload, NEVER mask alone).
-if (( SWAP_WAS_ACTIVE == 1 )) && grep -Eq "^${SWAPFILE_ERE}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
-    log "[1/5] Turning off swapfile: swapoff $SWAPFILE"
-    swapoff "$SWAPFILE"
+if (( SWAP_WAS_ACTIVE == 1 )); then
+    if [[ ! -f "$SWAPS_FILE" || ! -r "$SWAPS_FILE" ]]; then
+        log "ERROR: $SWAPS_FILE became unreadable before swapoff; aborting."
+        exit 1
+    fi
+    _pre_off_rc=0
+    grep -Eq "^${SWAPFILE_ERE}[[:space:]]" "$SWAPS_FILE" 2>/dev/null || _pre_off_rc=$?
+    if (( _pre_off_rc > 1 )); then
+        log "ERROR: Failed to inspect $SWAPS_FILE before swapoff (grep rc=$_pre_off_rc); aborting."
+        exit 1
+    elif (( _pre_off_rc == 0 )); then
+        log "[1/5] Turning off swapfile: swapoff $SWAPFILE"
+        swapoff "$SWAPFILE"
+    fi
 fi
 if (( SWAP_HAD_FSTAB == 1 )); then
     if [[ ! -f "$FSTAB" || ! -r "$FSTAB" ]]; then

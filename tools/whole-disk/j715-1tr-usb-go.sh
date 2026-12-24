@@ -138,6 +138,33 @@ file_contains() {
     return 1
 }
 
+# Like file_contains, but skips lines inside `--- begin `..`--- end `
+# diagnostic blocks so embedded OS logs can never false-match preflight markers.
+preflight_outside_blocks_contains() {
+    _pob_file="$1"
+    _pob_needle="$2"
+    _pob_line=""
+    _pob_in_block=0
+    [ -r "$_pob_file" ] || return 1
+    while IFS= read -r _pob_line || [ -n "$_pob_line" ]; do
+        case "$_pob_line" in
+            "--- begin "*)
+                _pob_in_block=1
+                continue
+                ;;
+            "--- end "*)
+                _pob_in_block=0
+                continue
+                ;;
+        esac
+        [ "$_pob_in_block" -eq 0 ] || continue
+        case "$_pob_line" in
+            *"$_pob_needle"*) return 0 ;;
+        esac
+    done < "$_pob_file"
+    return 1
+}
+
 # Verify the exact final line of a file equals the expected string (POSIX builtins).
 file_last_line_equals() {
     _fll_file="$1"
@@ -550,7 +577,7 @@ rm -f "$PF_TMP_LOG" 2>/dev/null || true
 bash "$PREFLIGHT_SCRIPT" --volume "$STUB_VOL" --log "$PF_TMP_LOG" || PREFLIGHT_RC=$?
 PF_LOG_PARTIAL=0
 if [ -r "$PF_TMP_LOG" ]; then
-    if file_contains "$PF_TMP_LOG" "Diagnostic log saved at (partial" ||
+    if preflight_outside_blocks_contains "$PF_TMP_LOG" "Diagnostic log saved at (partial" ||
        ! file_last_line_equals "$PF_TMP_LOG" "== PREFLIGHT LOG COMPLETE"; then
         PF_LOG_PARTIAL=1
     fi
@@ -607,28 +634,28 @@ AL_UNVERIFIED_BLOCK=0
 if [ "$PREFLIGHT_RC" -ne 0 ]; then
     _waivable_ok=0
     if [ "$PREFLIGHT_RC" -eq 10 ] && [ -r "$PF_ACTIVE_LOG" ] &&
-       file_contains "$PF_ACTIVE_LOG" "Paired 1TR (bputil -d -v):             PASS" &&
-       file_contains "$PF_ACTIVE_LOG" "Local APFS VolumeOwner:                PASS" &&
-       ! file_contains "$PF_ACTIVE_LOG" "Paired 1TR (bputil -d -v):             FAIL" &&
-       ! file_contains "$PF_ACTIVE_LOG" "Local APFS VolumeOwner:                FAIL" &&
-       ! file_contains "$PF_ACTIVE_LOG" "Find My / Activation Lock off:         FAIL"; then
+       preflight_outside_blocks_contains "$PF_ACTIVE_LOG" "Paired 1TR (bputil -d -v):             PASS" &&
+       preflight_outside_blocks_contains "$PF_ACTIVE_LOG" "Local APFS VolumeOwner:                PASS" &&
+       ! preflight_outside_blocks_contains "$PF_ACTIVE_LOG" "Paired 1TR (bputil -d -v):             FAIL" &&
+       ! preflight_outside_blocks_contains "$PF_ACTIVE_LOG" "Local APFS VolumeOwner:                FAIL" &&
+       ! preflight_outside_blocks_contains "$PF_ACTIVE_LOG" "Find My / Activation Lock off:         FAIL"; then
         _prk_valid=0
-        if file_contains "$PF_ACTIVE_LOG" "FileVault PRK / iCloudRecovery:        FAIL" &&
-           ! file_contains "$PF_ACTIVE_LOG" "FileVault PRK / iCloudRecovery:        PASS"; then
+        if preflight_outside_blocks_contains "$PF_ACTIVE_LOG" "FileVault PRK / iCloudRecovery:        FAIL" &&
+           ! preflight_outside_blocks_contains "$PF_ACTIVE_LOG" "FileVault PRK / iCloudRecovery:        PASS"; then
             PRK_MISSING_BLOCK=1
             _prk_valid=1
-        elif file_contains "$PF_ACTIVE_LOG" "FileVault PRK / iCloudRecovery:        PASS" &&
-             ! file_contains "$PF_ACTIVE_LOG" "FileVault PRK / iCloudRecovery:        FAIL"; then
+        elif preflight_outside_blocks_contains "$PF_ACTIVE_LOG" "FileVault PRK / iCloudRecovery:        PASS" &&
+             ! preflight_outside_blocks_contains "$PF_ACTIVE_LOG" "FileVault PRK / iCloudRecovery:        FAIL"; then
             PRK_MISSING_BLOCK=0
             _prk_valid=1
         fi
         _fmm_valid=0
-        if file_contains "$PF_ACTIVE_LOG" "Find My / Activation Lock off:         WARN (NVRAM clean; system_profiler absent in 1TR)" &&
-           ! file_contains "$PF_ACTIVE_LOG" "Find My / Activation Lock off:         PASS"; then
+        if preflight_outside_blocks_contains "$PF_ACTIVE_LOG" "Find My / Activation Lock off:         WARN (NVRAM clean; system_profiler absent in 1TR)" &&
+           ! preflight_outside_blocks_contains "$PF_ACTIVE_LOG" "Find My / Activation Lock off:         PASS"; then
             AL_UNVERIFIED_BLOCK=1
             _fmm_valid=1
-        elif file_contains "$PF_ACTIVE_LOG" "Find My / Activation Lock off:         PASS" &&
-             ! file_contains "$PF_ACTIVE_LOG" "Find My / Activation Lock off:         WARN"; then
+        elif preflight_outside_blocks_contains "$PF_ACTIVE_LOG" "Find My / Activation Lock off:         PASS" &&
+             ! preflight_outside_blocks_contains "$PF_ACTIVE_LOG" "Find My / Activation Lock off:         WARN"; then
             AL_UNVERIFIED_BLOCK=0
             _fmm_valid=1
         fi

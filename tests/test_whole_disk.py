@@ -3354,7 +3354,7 @@ with open({hw_plist!r}, "rb") as f:
             if have_bless:
                 write_stub("bless", f"""#!{sys.executable}
 import plistlib, sys
-sys.stdout.buffer.write(plistlib.dumps({{"BootVolume": {vol!r}}}))
+sys.stdout.buffer.write(plistlib.dumps({{"Boot Volume": {vol!r}}}))
 """)
             write_stub("md5", f"""#!{sys.executable}
 import hashlib, sys
@@ -3572,7 +3572,14 @@ else:
         self.assertIn("--- begin diskutil info -plist stub (", log_text)
         self.assertIn("--- begin bless --getBoot --plist ---", log_text)
         self.assertIn("<string>EFI</string>", log_text)
-        self.assertIn("BootVolume", log_text)
+        self.assertIn("Boot Volume", log_text)
+
+        # Round 2 P2-01: When system_profiler is absent and diagnostic commands fail,
+        # stale canonical NVRAM XML must NEVER leak into diagnostic capture blocks!
+        rc, out, log_text = self.run_preflight(have_system_profiler=False, include_raw_plists=False)
+        self.assertEqual(rc, 10, out)
+        diag_part = log_text.split("== 4. #423 Diagnostic capture")[1]
+        self.assertNotIn("boot-args", diag_part)
 
     def test_preflight_preserves_lowercase_bsd_data_device(self):
         with tempfile.TemporaryDirectory() as d:
@@ -3638,6 +3645,8 @@ class J715UsbGoLauncher(unittest.TestCase):
                 "--- begin log show (last 2h: KeyRecoveryAssistant, storagekitd, diskarbitrationd) ---",
                 "2026-12-24 19:56:48 CACHE_DELETE_ERROR: Bad volume /Volumes/AURORA1TR",
                 "2026-12-24 19:56:49 RawCamera ERROR: synthetic embedded noise",
+                "  Find My / Activation Lock off:         FAIL",
+                "  Diagnostic log saved at (partial — synthetic noise inside log block)",
                 "--- end log show (rc=0) ---",
             ])
         pf_lines.extend([
@@ -6057,16 +6066,21 @@ sys.exit(0)
                 self.assertNotIn(sb["swapfile"], f.read())
             self.assertTrue(os.path.isfile(os.path.join(sb["state_dir"], "completed.json")))
 
-        # 21. P2-01: Incomplete/malformed terminal claimed.json (e.g., 4-field stub missing
-        #     claimedPartitionUUID/claimedNode/claimedSize, invalid layout, or colliding UUID)
-        #     MUST classify as INVALID_CLAIMED in both main script and embedded finalizer!
+        # 21. P2-01 + Round 2 P2-02: Incomplete/malformed terminal claimed.json (missing
+        #     claimedPartitionUUID/claimedNode/claimedSize, non-/dev/ node, list/dict layout
+        #     that would raise TypeError if unguarded, or colliding UUID) MUST classify cleanly
+        #     as INVALID_CLAIMED in both main script and embedded finalizer!
         incomplete_claims = [
             {"schema": 1, "phase": "claimed", "espUUID": self.TEST_ESP_UUID,
              "removedPartitionUUID": self.TEST_REMOVED_UUID},
             self._claimed_record(phase="claimed", claimedSize=0),
             self._claimed_record(phase="claimed", claimedSize=True),
             self._claimed_record(phase="claimed", claimedNode="nvme0n1p6"),
+            self._claimed_record(phase="claimed", claimedNode="/."),
+            self._claimed_record(phase="claimed", claimedNode="/tmp/x"),
             self._claimed_record(phase="claimed", layout="bogus-layout"),
+            self._claimed_record(phase="claimed", layout=[]),
+            self._claimed_record(phase="claimed", layout={}),
             self._claimed_record(phase="claimed", claimedPartitionUUID=self.TEST_ESP_UUID),
         ]
         for bad_term in incomplete_claims:
@@ -6078,9 +6092,24 @@ sys.exit(0)
                                        env=sb["env"], capture_output=True, text=True)
                 self.assertEqual(r_dry.returncode, 1, bad_term)
                 self.assertIn("INVALID_CLAIMED", r_dry.stderr)
+                self.assertNotIn("TypeError", r_dry.stderr)
 
-        # 22. P2-02: Unreadable /proc/swaps MUST fail closed in --dry-run, execute, and
-        #     --restore-swap-only (and report unknown in --status)!
+        # 22. P2-02 + Round 2 P2-03: Unreadable /proc/swaps (0000 OR directory EISDIR) MUST
+        #     fail closed in --dry-run, execute, and --restore-swap-only (and report unknown in --status)!
+        with tempfile.TemporaryDirectory() as d:
+            sb = self.make_sandbox(d, with_removed=True, preflight_rc=0)
+            os.unlink(sb["swaps"])
+            os.makedirs(sb["swaps"])
+            r_dry_dir = subprocess.run(["bash", sb["script"], "--dry-run"],
+                                       env=sb["env"], capture_output=True, text=True)
+            self.assertEqual(r_dry_dir.returncode, 1)
+            self.assertIn("could not inspect active swaps", r_dry_dir.stderr)
+            r_exec_dir = subprocess.run(["bash", sb["script"], "--yes", "--no-reboot"],
+                                        env=sb["env"], capture_output=True, text=True)
+            self.assertEqual(r_exec_dir.returncode, 1)
+            self.assertIn("Cannot read", r_exec_dir.stdout + r_exec_dir.stderr)
+            self.assertTrue(os.path.isfile(sb["swapfile"]))
+
         if os.geteuid() != 0:
             with tempfile.TemporaryDirectory() as d:
                 sb = self.make_sandbox(d, with_removed=True, preflight_rc=0)
@@ -6104,9 +6133,10 @@ sys.exit(0)
                 finally:
                     os.chmod(sb["swaps"], 0o644)
 
-        # 23. P2-03 + P3-05:
+        # 23. P2-03 + Round 2 P2-04 + P3-05:
         #     (a) Failing `sysctl -w kernel.hung_task_panic=0` refuses arming & rolls back!
-        #     (b) Boot 1 finalizer refuses reboot into Boot 2 if ANY protective drop-in is missing!
+        #     (b) Boot 1 finalizer refuses reboot into Boot 2 if ANY protective drop-in is
+        #         missing, commented out (#ConditionPathExists), or overridden (RuntimeWatchdogSec=30s)!
         #     (c) Dangling symlink at shrunk-reboot-count fails closed in Boot 1 finalizer!
         with tempfile.TemporaryDirectory() as d:
             sb = self.make_sandbox(d, with_removed=True, preflight_rc=0)
@@ -6133,8 +6163,28 @@ sys.exit(0)
             finalizer = os.path.join(sb["sbin_dir"], "aurora-j715-whole-disk-auto.sh")
             with open(os.path.join(sb["esp"], "aurora", "whole-disk", "claimed.json"), "w") as f:
                 json.dump(self._claimed_record(phase="root-shrunk"), f)
-            # Remove watchdog drop-in -> Boot 1 finalizer MUST refuse reboot into Boot 2!
+            # Round 2 P2-04: Overridden watchdog drop-in (trailing RuntimeWatchdogSec=30s) MUST refuse!
             wd_dropin = os.path.join(sb["system_conf_dir"], "99-zz-aurora-whole-disk-watchdog.conf")
+            with open(wd_dropin, "w") as f:
+                f.write("[Manager]\nRuntimeWatchdogSec=0\nRuntimeWatchdogSec=30s\n")
+            r_ovr = subprocess.run(["bash", finalizer], env=sb["env"],
+                                   capture_output=True, text=True)
+            self.assertEqual(r_ovr.returncode, 1)
+            self.assertIn("Protective Boot 2 drop-in", r_ovr.stdout + r_ovr.stderr)
+            # Round 2 P2-04: Commented-out growfs drop-in MUST refuse!
+            with open(wd_dropin, "w") as f:
+                f.write("[Manager]\nRuntimeWatchdogSec=0\n")
+            growfs_root = os.path.join(
+                sb["systemd_dir"], "systemd-growfs-root.service.d", "99-aurora-whole-disk-defer.conf")
+            with open(growfs_root, "w") as f:
+                f.write(f"[Unit]\n#ConditionPathExists=!{sb['state_dir']}/state.env\n")
+            r_cmt = subprocess.run(["bash", finalizer], env=sb["env"],
+                                   capture_output=True, text=True)
+            self.assertEqual(r_cmt.returncode, 1)
+            self.assertIn("Protective Boot 2 drop-in", r_cmt.stdout + r_cmt.stderr)
+            # Restore growfs drop-in, remove watchdog drop-in -> MUST refuse!
+            with open(growfs_root, "w") as f:
+                f.write(f"[Unit]\nConditionPathExists=!{sb['state_dir']}/state.env\n")
             os.unlink(wd_dropin)
             r_nodrop = subprocess.run(["bash", finalizer], env=sb["env"],
                                       capture_output=True, text=True)

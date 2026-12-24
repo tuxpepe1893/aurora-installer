@@ -188,12 +188,14 @@ TMP_DATA_INFO="${TMP_BASE}.datainfo.plist"
 TMP_APFS="${TMP_BASE}.apfs.plist"
 TMP_USERS="${TMP_BASE}.users.plist"
 TMP_NVRAM="${TMP_BASE}.nvram.plist"
+TMP_NVRAM_XML="${TMP_BASE}.nvram.xml"
 TMP_HW="${TMP_BASE}.hw.xml"
+TMP_HW_XML="${TMP_BASE}.hw.canon.xml"
 TMP_LIST="${TMP_BASE}.list.plist"
 TMP_OUT="${TMP_BASE}.out.txt"
 # shellcheck disable=SC2329  # invoked via trap
 cleanup() {
-    rm -f "$TMP_INFO" "$TMP_DATA_INFO" "$TMP_APFS" "$TMP_USERS" "$TMP_NVRAM" "$TMP_HW" "$TMP_LIST" "$TMP_OUT"
+    rm -f "$TMP_INFO" "$TMP_DATA_INFO" "$TMP_APFS" "$TMP_USERS" "$TMP_NVRAM" "$TMP_NVRAM_XML" "$TMP_HW" "$TMP_HW_XML" "$TMP_LIST" "$TMP_OUT"
 }
 trap cleanup EXIT
 
@@ -251,6 +253,7 @@ ACCOUNT_GROUP=""
 INSTALL_CONFIG_GROUP=""
 INSTALL_CONFIG_ESP=""
 GROUP_MISMATCH=0
+SYS_INFO_OK=0
 SYS_INFO_FAILED=0
 DATA_BINDING_FAILED=0
 say ""
@@ -258,7 +261,9 @@ say "== Target installation discovery"
 if [ -n "$SYS" ] && [ -d "$SYS" ]; then
     say "  system volume: $SYS"
     if [ "$HAVE_DISKUTIL" -eq 1 ] && [ "$HAVE_PLUTIL" -eq 1 ]; then
+        rm -f "$TMP_INFO" 2>/dev/null || true
         if diskutil info -plist "$SYS" > "$TMP_INFO" 2>/dev/null && [ -s "$TMP_INFO" ]; then
+            SYS_INFO_OK=1
             CONTAINER=$(plist_extract_stdin "$TMP_INFO" "APFSContainerReference" string || true)
             GROUP=$(plist_extract_stdin "$TMP_INFO" "APFSVolumeGroupID" string || true)
         fi
@@ -699,9 +704,9 @@ else
         if [ "$HAVE_PLUTIL" -eq 1 ]; then
             if ! plutil -lint "$TMP_NVRAM" >/dev/null 2>&1; then
                 nvram_plist_ok=0
-            elif plutil -convert xml1 -o "$TMP_OUT" "$TMP_NVRAM" >/dev/null 2>&1 && [ -s "$TMP_OUT" ]; then
+            elif plutil -convert xml1 -o "$TMP_NVRAM_XML" "$TMP_NVRAM" >/dev/null 2>&1 && [ -s "$TMP_NVRAM_XML" ]; then
                 # Canonical xml1 strips XML comments and normalizes character entities.
-                nvram_src="$TMP_OUT"
+                nvram_src="$TMP_NVRAM_XML"
             fi
         fi
         if [ "$nvram_plist_ok" -ne 1 ]; then
@@ -819,8 +824,8 @@ else
                 say "  FAIL: system_profiler SPHardwareDataType -xml did not return a valid property list"
             else
                 hw_xml="$TMP_HW"
-                if plutil -convert xml1 -o "$TMP_OUT" "$TMP_HW" >/dev/null 2>&1 && [ -s "$TMP_OUT" ]; then
-                    hw_xml="$TMP_OUT"
+                if plutil -convert xml1 -o "$TMP_HW_XML" "$TMP_HW" >/dev/null 2>&1 && [ -s "$TMP_HW_XML" ]; then
+                    hw_xml="$TMP_HW_XML"
                 fi
                 # Determine exact top-level root <array> section count independently
                 # so a failed lookup on section 1+ can never terminate the loop early (R5-08).
@@ -929,8 +934,15 @@ capture_diag_cmd() {
     shift
     local cmd_rc=0
     { echo "--- begin $label ---"; } >> "$LOG" 2>/dev/null || LOG_WRITE_FAILED=1
+    rm -f "$TMP_OUT" 2>/dev/null || true
+    if [ -e "$TMP_OUT" ] || ! : > "$TMP_OUT" 2>/dev/null; then
+        { echo "(diagnostic capture failed: could not prepare temp file $TMP_OUT)"; } >> "$LOG" 2>/dev/null || LOG_WRITE_FAILED=1
+        { echo "--- end $label (rc=1) ---"; } >> "$LOG" 2>/dev/null || LOG_WRITE_FAILED=1
+        return 1
+    fi
     "$@" > "$TMP_OUT" 2>&1 || cmd_rc=$?
     log_file_contents "$TMP_OUT" || true
+    rm -f "$TMP_OUT" 2>/dev/null || true
     { echo "--- end $label (rc=$cmd_rc) ---"; } >> "$LOG" 2>/dev/null || LOG_WRITE_FAILED=1
     return "$cmd_rc"
 }
@@ -938,15 +950,21 @@ capture_diag_cmd() {
 if [ "$HAVE_DISKUTIL" -eq 1 ]; then
     list_rc=0
     { echo "--- begin diskutil list -plist internal physical ---"; } >> "$LOG" 2>/dev/null || LOG_WRITE_FAILED=1
-    diskutil list -plist internal physical > "$TMP_LIST" 2>&1 || list_rc=$?
-    log_file_contents "$TMP_LIST" || true
+    rm -f "$TMP_LIST" 2>/dev/null || true
+    if [ -e "$TMP_LIST" ] || ! : > "$TMP_LIST" 2>/dev/null; then
+        list_rc=1
+        { echo "(diagnostic capture failed: could not prepare temp file $TMP_LIST)"; } >> "$LOG" 2>/dev/null || LOG_WRITE_FAILED=1
+    else
+        diskutil list -plist internal physical > "$TMP_LIST" 2>&1 || list_rc=$?
+        log_file_contents "$TMP_LIST" || true
+    fi
     { echo "--- end diskutil list -plist internal physical (rc=$list_rc) ---"; } >> "$LOG" 2>/dev/null || LOG_WRITE_FAILED=1
 
     capture_diag_cmd "diskutil apfs list -plist" diskutil apfs list -plist || true
     capture_diag_cmd "diskutil apfs listVolumeGroups -plist" diskutil apfs listVolumeGroups -plist || true
 
     if [ -n "$SYS" ]; then
-        if [ -s "$TMP_INFO" ]; then
+        if [ "$SYS_INFO_OK" -eq 1 ] && [ -s "$TMP_INFO" ]; then
             { echo "--- begin diskutil info -plist stub ($SYS) ---"; } >> "$LOG" 2>/dev/null || LOG_WRITE_FAILED=1
             log_file_contents "$TMP_INFO" || true
             { echo "--- end diskutil info -plist stub ($SYS) (rc=0) ---"; } >> "$LOG" 2>/dev/null || LOG_WRITE_FAILED=1

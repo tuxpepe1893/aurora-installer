@@ -455,7 +455,7 @@ FMM_CLEAN=0
 AL_DISABLED=0
 FMM_RC=0
 FMM_NVRAM="$(nvram -p 2>/dev/null)" || FMM_RC=$?
-if [ "$FMM_RC" -ne 0 ] || [ -z "$FMM_NVRAM" ]; then
+if [ "$FMM_RC" -ne 0 ] || [ -z "${FMM_NVRAM//[[:space:]]/}" ]; then
     log_msg "WARNING: Could not read NVRAM (nvram -p exit $FMM_RC); Find My Mac status is UNKNOWN."
     log_msg "Confirm Find My Mac is OFF in System Settings -> [Your Name] -> iCloud -> Find My Mac."
 else
@@ -472,19 +472,31 @@ else
     esac
 fi
 AL_CHECKED=0
+AL_CONFLICT=0
 if system_profiler SPHardwareDataType > "$WORK/hw.txt" 2>/dev/null; then
-    AL_STATUS="$(awk -F': ' '/Activation Lock Status:/ { print $2; exit }' "$WORK/hw.txt" || true)"
-    if [ -n "$AL_STATUS" ]; then
-        AL_CHECKED=1
-        log_msg "Activation Lock Status: $AL_STATUS"
-        case "$AL_STATUS" in
-            Disabled|disabled)
-                AL_DISABLED=1
-                ;;
-            *)
-                log_msg "WARNING: Activation Lock is not Disabled! Turn off Find My Mac first!"
-                ;;
-        esac
+    AL_LINES="$(awk -F': ' '/Activation Lock Status:/ { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2 }' "$WORK/hw.txt" || true)"
+    if [ -n "$AL_LINES" ]; then
+        AL_COUNT=0
+        AL_DISABLED_COUNT=0
+        while IFS= read -r _al_val; do
+            [ -n "$_al_val" ] || continue
+            AL_CHECKED=1
+            AL_COUNT=$((AL_COUNT + 1))
+            log_msg "Activation Lock Status: $_al_val"
+            case "$_al_val" in
+                Disabled|disabled)
+                    AL_DISABLED_COUNT=$((AL_DISABLED_COUNT + 1))
+                    ;;
+                *)
+                    AL_CONFLICT=1
+                    ;;
+            esac
+        done <<< "$AL_LINES"
+        if [ "$AL_COUNT" -ge 1 ] && [ "$AL_CONFLICT" -eq 0 ] && [ "$AL_DISABLED_COUNT" -eq "$AL_COUNT" ]; then
+            AL_DISABLED=1
+        elif [ "$AL_CHECKED" -eq 1 ]; then
+            log_msg "WARNING: Activation Lock is not Disabled (or conflicting statuses reported)! Turn off Find My Mac first!"
+        fi
     fi
 fi
 if [ "$AL_CHECKED" -eq 0 ]; then
