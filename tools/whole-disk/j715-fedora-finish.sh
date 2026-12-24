@@ -74,6 +74,7 @@ SYSTEMD_DIR="${AURORA_AUTO_SYSTEMD_DIR:-/etc/systemd/system}"
 SYSCTL_DIR="${AURORA_AUTO_SYSCTL_DIR:-/etc/sysctl.d}"
 SYSTEM_CONF_DIR="${AURORA_AUTO_SYSTEM_CONF_DIR:-/etc/systemd/system.conf.d}"
 SBIN_DIR="${AURORA_AUTO_SBIN_DIR:-/usr/local/sbin}"
+WHOLE_DISK_PY="${AURORA_AUTO_WHOLE_DISK_PY:-/usr/lib/aurora-whole-disk/aurora_whole_disk.py}"
 POLL_SEC="${AURORA_AUTO_POLL_SEC:-2}"
 MAX_WAIT_SEC="${AURORA_AUTO_MAX_WAIT_SEC:-10800}"
 REBOOT_DELAY="${AURORA_AUTO_REBOOT_DELAY:-10}"
@@ -100,20 +101,37 @@ log() {
     printf '%s\n' "$msg" >> "$LOG_FILE" 2>/dev/null || true
 }
 
-find_esp() {
+escape_ere() {
+    printf '%s' "$1" | sed 's/[.[\\*^$+?(){}|]/\\&/g'
+}
+
+resolve_verified_esp() {
     if [[ -n "${AURORA_AUTO_ESP:-}" ]]; then
+        [[ -d "$AURORA_AUTO_ESP" ]] || return 1
+        if [[ "${AURORA_AUTO_REQUIRE_ESP_MOUNT:-0}" == "1" ]]; then
+            command -v mountpoint >/dev/null 2>&1 && mountpoint -q "$AURORA_AUTO_ESP" || return 1
+        fi
         printf '%s\n' "$AURORA_AUTO_ESP"
         return 0
     fi
+    if [[ -f "$WHOLE_DISK_PY" && -d /proc/device-tree/chosen ]] && grep -q "def esp_mount(" "$WHOLE_DISK_PY" 2>/dev/null; then
+        local resolved=""
+        resolved="$("$PYTHON_BIN" -I -B - "$WHOLE_DISK_PY" <<'PY' 2>/dev/null
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("aurora_whole_disk", sys.argv[1])
+wd = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(wd)
+chosen = wd.read_chosen("/proc/device-tree/chosen")
+print(wd.esp_mount(chosen["esp"]))
+PY
+)" || return 1
+        [[ -n "$resolved" && -d "$resolved" ]] || return 1
+        printf '%s\n' "$resolved"
+        return 0
+    fi
     local cand
-    for cand in /boot/efi /boot /efi; do
-        if [[ -f "$cand/aurora/whole-disk/removed.json" || -f "$cand/aurora/whole-disk/claimed.json" ]]; then
-            printf '%s\n' "$cand"
-            return 0
-        fi
-    done
     for cand in /boot/efi /efi /boot; do
-        if [[ -d "$cand" ]]; then
+        if [[ -d "$cand" ]] && command -v mountpoint >/dev/null 2>&1 && mountpoint -q "$cand"; then
             printf '%s\n' "$cand"
             return 0
         fi
@@ -121,34 +139,51 @@ find_esp() {
     return 1
 }
 
-read_json_field() {
-    local file="$1" key="$2"
-    [[ -f "$file" ]] || return 1
-    "$PYTHON_BIN" -B - "$file" "$key" <<'PY'
+inspect_claimed_json() {
+    local esp="$1"
+    local file="$esp/aurora/whole-disk/claimed.json"
+    if [[ ! -e "$file" ]]; then
+        printf 'ABSENT\n'
+        return 0
+    fi
+    [[ -r "$file" ]] || return 1
+    "$PYTHON_BIN" -B - "$file" <<'PY'
 import json, sys
 try:
     with open(sys.argv[1], "r", encoding="utf-8") as f:
         obj = json.load(f)
 except Exception:
     sys.exit(1)
-val = obj.get(sys.argv[2])
-if val is None:
+if not isinstance(obj, dict):
     sys.exit(1)
-print(val)
+schema = obj.get("schema")
+phase = obj.get("phase")
+if type(schema) is not int or schema != 1 or not isinstance(phase, str) or not phase:
+    sys.exit(1)
+print(phase)
 PY
 }
 
 unit_prop() {
-    local unit="$1" prop="$2"
-    systemctl show -p "$prop" --value "$unit" 2>/dev/null || echo "unknown"
+    local unit="$1" prop="$2" out=""
+    if ! out="$(systemctl show -p "$prop" --value "$unit" 2>/dev/null)" || [[ -z "$out" ]]; then
+        echo "unknown"
+        return 1
+    fi
+    printf '%s\n' "$out"
+    return 0
 }
 
 wait_for_unit_idle() {
-    local unit="$1" elapsed=0 active="" sub=""
+    local unit="$1" elapsed=0 active="" sub="" res=""
     while true; do
-        active="$(unit_prop "$unit" ActiveState)"
-        sub="$(unit_prop "$unit" SubState)"
+        active="$(unit_prop "$unit" ActiveState || true)"
+        sub="$(unit_prop "$unit" SubState || true)"
         case "$active" in
+            unknown)
+                log "ERROR: Could not query systemd status for $unit (ActiveState=unknown)."
+                return 1
+                ;;
             activating|active|deactivating|reloading)
                 if (( elapsed >= MAX_WAIT_SEC )); then
                     log "ERROR: timed out after ${elapsed}s waiting for $unit (ActiveState=$active SubState=$sub)"
@@ -161,11 +196,89 @@ wait_for_unit_idle() {
                 elapsed=$(( elapsed + POLL_SEC ))
                 ;;
             *)
-                log "$unit finished (ActiveState=$active SubState=$sub Result=$(unit_prop "$unit" Result))"
+                res="$(unit_prop "$unit" Result || true)"
+                log "$unit finished (ActiveState=$active SubState=$sub Result=$res)"
                 return 0
                 ;;
         esac
     done
+}
+
+verify_swapfile_valid() {
+    local swapfile="$1" expected_bytes="${2:-0}" actual_bytes=0 blkid_bin="" fs_type=""
+    [[ -f "$swapfile" && ! -L "$swapfile" ]] || return 1
+    actual_bytes="$(stat -c %s "$swapfile" 2>/dev/null || echo 0)"
+    if ! [[ "$actual_bytes" =~ ^[0-9]+$ ]] || (( actual_bytes <= 0 )); then
+        return 1
+    fi
+    if [[ "$expected_bytes" =~ ^[0-9]+$ ]] && (( expected_bytes > 0 && actual_bytes < expected_bytes )); then
+        return 1
+    fi
+    if command -v blkid >/dev/null 2>&1; then
+        blkid_bin="blkid"
+    elif [[ -x /usr/sbin/blkid ]]; then
+        blkid_bin="/usr/sbin/blkid"
+    fi
+    if [[ -n "$blkid_bin" ]]; then
+        fs_type="$("$blkid_bin" -p -o value -s TYPE "$swapfile" 2>/dev/null || true)"
+        [[ "$fs_type" == "swap" ]]
+        return $?
+    fi
+    "$PYTHON_BIN" -B - "$swapfile" <<'PY'
+import os, struct, sys
+ps = os.sysconf("SC_PAGE_SIZE")
+with open(sys.argv[1], "rb") as f:
+    hdr = f.read(ps)
+if len(hdr) < ps or hdr[ps - 10:ps] != b"SWAPSPACE2":
+    sys.exit(1)
+ver, last_page = struct.unpack("<II", hdr[1024:1032])
+sys.exit(0 if ver == 1 and last_page >= 1 else 1)
+PY
+}
+
+restore_fstab_swap_entry() {
+    local swapfile="$1"
+    local swap_ere
+    swap_ere="$(escape_ere "$swapfile")"
+    [[ -f "$FSTAB" ]] || return 1
+    if grep -Eq "^${swap_ere}[[:space:]]" "$FSTAB"; then
+        log "$swapfile entry is already active in $FSTAB"
+        return 0
+    fi
+    if grep -Eq "^#[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB"; then
+        log "Re-enabling $swapfile in $FSTAB"
+        if ! sed -i -E "s|^#[[:space:]]*${swap_ere}[[:space:]]|${swapfile} |" "$FSTAB"; then
+            log "ERROR: Failed to uncomment $swapfile in $FSTAB."
+            return 1
+        fi
+        if command -v restorecon >/dev/null 2>&1; then
+            restorecon -v "$FSTAB" >> "$LOG_FILE" 2>&1 || true
+        fi
+    elif [[ -s "$STATE_DIR/fstab.pre-reclaim" ]] && grep -Eq "^${swap_ere}[[:space:]]" "$STATE_DIR/fstab.pre-reclaim"; then
+        if [[ -n "${FSTAB_BACKUP_SHA256:-}" ]] && command -v sha256sum >/dev/null 2>&1; then
+            local got_sha=""
+            got_sha="$(sha256sum "$STATE_DIR/fstab.pre-reclaim" | awk '{print $1}')"
+            if [[ "$got_sha" != "$FSTAB_BACKUP_SHA256" ]]; then
+                log "ERROR: $STATE_DIR/fstab.pre-reclaim checksum mismatch; refusing unverified backup."
+                return 1
+            fi
+        fi
+        local saved_line=""
+        saved_line="$(grep -Em1 "^${swap_ere}[[:space:]]" "$STATE_DIR/fstab.pre-reclaim")"
+        log "Re-adding saved $swapfile entry to $FSTAB from verified backup"
+        printf '%s\n' "$saved_line" >> "$FSTAB"
+        if command -v restorecon >/dev/null 2>&1; then
+            restorecon -v "$FSTAB" >> "$LOG_FILE" 2>&1 || true
+        fi
+    else
+        log "ERROR: No commented $swapfile entry in $FSTAB and no verified backup line available."
+        return 1
+    fi
+    if ! grep -Eq "^${swap_ere}[[:space:]]" "$FSTAB"; then
+        log "ERROR: $swapfile entry is not active in $FSTAB after restore."
+        return 1
+    fi
+    return 0
 }
 
 dump_diagnostics() {
@@ -207,115 +320,170 @@ mirror_log_to_usb() {
 }
 
 remove_temp_boot_overrides() {
-    local removed_sysctl=0
-    rm -f "$GROWFS_ROOT_DROPIN" "$GROWFS_AT_DROPIN"
+    local rc=0 removed_sysctl=0
+    if [[ -e "$GROWFS_ROOT_DROPIN" ]]; then
+        rm -f "$GROWFS_ROOT_DROPIN" || rc=1
+        [[ ! -e "$GROWFS_ROOT_DROPIN" ]] || rc=1
+    fi
+    if [[ -e "$GROWFS_AT_DROPIN" ]]; then
+        rm -f "$GROWFS_AT_DROPIN" || rc=1
+        [[ ! -e "$GROWFS_AT_DROPIN" ]] || rc=1
+    fi
     rmdir "${SYSTEMD_DIR}/systemd-growfs-root.service.d" 2>/dev/null || true
     rmdir "${SYSTEMD_DIR}/systemd-growfs@.service.d" 2>/dev/null || true
     if [[ -e "$SYSCTL_DROPIN" ]]; then
-        rm -f "$SYSCTL_DROPIN"
+        rm -f "$SYSCTL_DROPIN" || rc=1
+        [[ ! -e "$SYSCTL_DROPIN" ]] || rc=1
         removed_sysctl=1
     fi
-    rm -f "$WATCHDOG_DROPIN"
-    if (( removed_sysctl == 1 )) && command -v sysctl >/dev/null 2>&1; then
-        sysctl --system >> "$LOG_FILE" 2>&1 || true
+    if [[ -e "$WATCHDOG_DROPIN" ]]; then
+        rm -f "$WATCHDOG_DROPIN" || rc=1
+        [[ ! -e "$WATCHDOG_DROPIN" ]] || rc=1
     fi
-    systemctl daemon-reload >/dev/null 2>&1 || true
+    if (( removed_sysctl == 1 )) && command -v sysctl >/dev/null 2>&1; then
+        if ! sysctl --system >> "$LOG_FILE" 2>&1; then
+            log "ERROR: sysctl --system failed while restoring defaults."
+            rc=1
+        fi
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        if ! systemctl daemon-reload >/dev/null 2>&1; then
+            log "ERROR: systemctl daemon-reload failed after removing temporary overrides."
+            rc=1
+        fi
+    fi
+    return "$rc"
 }
 
 restore_swapfile() {
     local swapfile="${SWAPFILE_PATH:-/var/swap/swapfile}"
     local size_spec="${SWAP_SIZE_SPEC:-24g}"
+    local expected_bytes="${SWAP_SIZE_BYTES:-0}"
     local was_removed="${SWAP_WAS_REMOVED:-0}"
     local existed_orig="${SWAP_EXISTED_ORIG:-$was_removed}"
     local was_active_orig="${SWAP_WAS_ACTIVE_ORIG:-0}"
     local had_fstab="${SWAP_HAD_FSTAB_ENTRY:-0}"
     local swap_ere
-    swap_ere="$(printf '%s' "$swapfile" | sed 's/[.[\\*^$+?(){}|]/\\&/g')"
+    swap_ere="$(escape_ere "$swapfile")"
 
-    if [[ ( "$was_removed" == "1" || "$existed_orig" == "1" ) && ! -e "$swapfile" ]]; then
-        log "Recreating Btrfs swapfile: $swapfile (size=$size_spec)"
-        mkdir -p "$(dirname "$swapfile")"
-        if ! btrfs filesystem mkswapfile --size "$size_spec" "$swapfile"; then
-            log "ERROR: Failed to recreate swapfile $swapfile"
+    if [[ "$was_removed" != "1" && "$existed_orig" != "1" && "$was_active_orig" != "1" && "$had_fstab" != "1" ]]; then
+        log "No swapfile was managed by Step 3; nothing to restore."
+        return 0
+    fi
+
+    # 1. Ensure a valid swapfile exists and activate it FIRST before committing /etc/fstab.
+    if ! grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
+        if [[ -e "$swapfile" ]]; then
+            if ! verify_swapfile_valid "$swapfile" "$expected_bytes"; then
+                log "WARNING: Existing inactive swapfile $swapfile is incomplete or invalid; removing and recreating..."
+                rm -f "$swapfile"
+            else
+                log "Valid swapfile already exists at $swapfile"
+            fi
+        fi
+        if [[ ! -e "$swapfile" ]]; then
+            log "Recreating Btrfs swapfile: $swapfile (size=$size_spec)"
+            mkdir -p "$(dirname "$swapfile")"
+            if ! btrfs filesystem mkswapfile --size "$size_spec" "$swapfile"; then
+                log "ERROR: Failed to recreate swapfile $swapfile"
+                rm -f "$swapfile" 2>/dev/null || true
+                return 1
+            fi
+        fi
+        if ! verify_swapfile_valid "$swapfile" "$expected_bytes"; then
+            log "ERROR: Swapfile $swapfile failed size/signature verification after creation."
+            rm -f "$swapfile" 2>/dev/null || true
             return 1
         fi
         if command -v restorecon >/dev/null 2>&1; then
             restorecon -v "$swapfile" >> "$LOG_FILE" 2>&1 || true
         fi
-    elif [[ -e "$swapfile" ]]; then
-        log "Swapfile already exists at $swapfile"
-        if command -v restorecon >/dev/null 2>&1; then
-            restorecon -v "$swapfile" >> "$LOG_FILE" 2>&1 || true
-        fi
-    fi
-
-    if [[ ( "$was_removed" == "1" || "$existed_orig" == "1" ) && ! -e "$swapfile" ]]; then
-        log "ERROR: Expected swapfile $swapfile is still missing after restore."
-        return 1
-    fi
-
-    if [[ "$had_fstab" == "1" && -f "$FSTAB" ]]; then
-        if grep -Eq "^#[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB"; then
-            log "Re-enabling $swapfile in $FSTAB"
-            sed -i -E "s|^#[[:space:]]*${swap_ere}[[:space:]]|${swapfile} |" "$FSTAB"
-            if command -v restorecon >/dev/null 2>&1; then
-                restorecon -v "$FSTAB" >> "$LOG_FILE" 2>&1 || true
+        if [[ "$had_fstab" == "1" || "$was_active_orig" == "1" ]]; then
+            log "Activating swapfile: swapon $swapfile"
+            if ! swapon "$swapfile"; then
+                log "ERROR: swapon $swapfile failed; leaving $FSTAB swap entry disabled."
+                return 1
+            fi
+            if ! grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
+                log "ERROR: $swapfile is not active in $SWAPS_FILE after swapon; leaving $FSTAB swap entry disabled."
+                return 1
             fi
         fi
-        if ! grep -Eq "^${swap_ere}[[:space:]]" "$FSTAB"; then
-            log "ERROR: $swapfile entry is not active in $FSTAB after restore."
+    else
+        log "Swapfile $swapfile is already active"
+    fi
+
+    # 2. ONLY AFTER swap activation is verified, restore /etc/fstab and reload systemd.
+    if [[ "$had_fstab" == "1" && -f "$FSTAB" ]]; then
+        if ! restore_fstab_swap_entry "$swapfile"; then
             return 1
         fi
         systemctl daemon-reload
-    fi
-
-    if [[ "$had_fstab" == "1" || "$was_active_orig" == "1" ]]; then
-        if [[ ! -e "$swapfile" ]]; then
-            log "ERROR: Cannot activate missing swapfile $swapfile"
-            return 1
-        fi
-        if ! grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
-            log "Activating swapfile: swapon $swapfile"
-            if ! swapon "$swapfile"; then
-                log "ERROR: swapon $swapfile failed."
-                return 1
-            fi
-        else
-            log "Swapfile $swapfile is already active"
-        fi
-        if ! grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
-            log "ERROR: $swapfile is not active in $SWAPS_FILE after swapon."
-            return 1
-        fi
     fi
     return 0
 }
 
 self_cleanup() {
     local esp="$1"
+    local cleanup_rc=0
+
+    log "Removing temporary growfs/sysctl/watchdog overrides"
+    if ! remove_temp_boot_overrides; then
+        log "ERROR: Failed to remove temporary growfs/sysctl/watchdog overrides."
+        cleanup_rc=1
+    fi
+
+    if [[ ! -f "$esp/aurora/whole-disk/grow-luks.json" && ! -f "$esp/aurora/whole-disk/removed.json" ]]; then
+        log "Disabling aurora-whole-disk boot services and removing experimental opt-in flag"
+        if ! systemctl disable aurora-whole-disk-move.service aurora-whole-disk-claim.service >> "$LOG_FILE" 2>&1; then
+            log "ERROR: Failed to disable aurora-whole-disk-move/claim services."
+            cleanup_rc=1
+        fi
+        if [[ -e "$ETC_DIR/whole-disk-experimental" ]]; then
+            if ! rm -f "$ETC_DIR/whole-disk-experimental" || [[ -e "$ETC_DIR/whole-disk-experimental" ]]; then
+                log "ERROR: Failed to remove $ETC_DIR/whole-disk-experimental."
+                cleanup_rc=1
+            fi
+        fi
+    fi
+
+    log "Self-cleaning aurora-j715-whole-disk-auto.service and helper script"
+    if ! systemctl disable aurora-j715-whole-disk-auto.service >> "$LOG_FILE" 2>&1; then
+        log "ERROR: Failed to disable aurora-j715-whole-disk-auto.service."
+        cleanup_rc=1
+    fi
+    if [[ -e "$SYSTEMD_DIR/aurora-j715-whole-disk-auto.service" ]]; then
+        if ! rm -f "$SYSTEMD_DIR/aurora-j715-whole-disk-auto.service" || [[ -e "$SYSTEMD_DIR/aurora-j715-whole-disk-auto.service" ]]; then
+            log "ERROR: Failed to remove $SYSTEMD_DIR/aurora-j715-whole-disk-auto.service."
+            cleanup_rc=1
+        fi
+    fi
+    if [[ -e "$SBIN_DIR/aurora-j715-whole-disk-auto.sh" ]]; then
+        if ! rm -f "$SBIN_DIR/aurora-j715-whole-disk-auto.sh" || [[ -e "$SBIN_DIR/aurora-j715-whole-disk-auto.sh" ]]; then
+            log "ERROR: Failed to remove $SBIN_DIR/aurora-j715-whole-disk-auto.sh."
+            cleanup_rc=1
+        fi
+    fi
+    if ! systemctl daemon-reload >> "$LOG_FILE" 2>&1; then
+        log "ERROR: systemctl daemon-reload failed during self_cleanup."
+        cleanup_rc=1
+    fi
+
+    if (( cleanup_rc != 0 )); then
+        log "ERROR: Self-cleanup INCOMPLETE; preserving $STATE_DIR/state.env (not writing completed.json). Resolve errors above and re-run --restore-swap-only."
+        mirror_log_to_usb
+        return 1
+    fi
+
     local completed_json="$STATE_DIR/completed.json"
     local now_iso
     now_iso="$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo unknown)"
     mkdir -p "$STATE_DIR"
     printf '{"status":"completed","completedAt":"%s"}\n' "$now_iso" > "${completed_json}.tmp"
     mv -f "${completed_json}.tmp" "$completed_json"
-    rm -f "$STATE_DIR/state.env" "$STATE_DIR/shrunk-reboot-count" "$STATE_DIR/fstab.pre-reclaim"
-
-    log "Removing temporary growfs/sysctl/watchdog overrides"
-    remove_temp_boot_overrides
-
-    if [[ ! -f "$esp/aurora/whole-disk/grow-luks.json" && ! -f "$esp/aurora/whole-disk/removed.json" ]]; then
-        log "Disabling aurora-whole-disk boot services and removing experimental opt-in flag"
-        systemctl disable aurora-whole-disk-move.service aurora-whole-disk-claim.service >/dev/null 2>&1 || true
-        rm -f "$ETC_DIR/whole-disk-experimental"
-    fi
-
-    log "Self-cleaning aurora-j715-whole-disk-auto.service and helper script"
-    systemctl disable aurora-j715-whole-disk-auto.service >/dev/null 2>&1 || true
-    rm -f "$SYSTEMD_DIR/aurora-j715-whole-disk-auto.service"
-    rm -f "$SBIN_DIR/aurora-j715-whole-disk-auto.sh"
-    systemctl daemon-reload >/dev/null 2>&1 || true
+    rm -f "$STATE_DIR/state.env" "$STATE_DIR/state.env.tmp" "$STATE_DIR/shrunk-reboot-count" "$STATE_DIR/fstab.pre-reclaim" "$STATE_DIR/fstab.pre-reclaim.tmp"
     sync 2>/dev/null || true
+    return 0
 }
 
 main() {
@@ -328,8 +496,8 @@ main() {
     source "$state_file"
 
     local esp
-    if ! esp="$(find_esp)"; then
-        log "ERROR: Could not locate EFI System Partition mountpoint."
+    if ! esp="$(resolve_verified_esp)"; then
+        log "ERROR: Could not verify mounted EFI System Partition."
         dump_diagnostics
         exit 1
     fi
@@ -349,24 +517,29 @@ main() {
         exit 1
     fi
 
-    local move_active move_result claim_active claim_result grow_active
-    move_active="$(unit_prop "aurora-whole-disk-move.service" ActiveState)"
-    move_result="$(unit_prop "aurora-whole-disk-move.service" Result)"
-    claim_active="$(unit_prop "aurora-whole-disk-claim.service" ActiveState)"
-    claim_result="$(unit_prop "aurora-whole-disk-claim.service" Result)"
-    grow_active="$(unit_prop "aurora-whole-disk-grow-luks.service" ActiveState)"
+    local move_active move_result claim_active claim_result grow_active grow_result
+    move_active="$(unit_prop "aurora-whole-disk-move.service" ActiveState || true)"
+    move_result="$(unit_prop "aurora-whole-disk-move.service" Result || true)"
+    claim_active="$(unit_prop "aurora-whole-disk-claim.service" ActiveState || true)"
+    claim_result="$(unit_prop "aurora-whole-disk-claim.service" Result || true)"
+    grow_active="$(unit_prop "aurora-whole-disk-grow-luks.service" ActiveState || true)"
+    grow_result="$(unit_prop "aurora-whole-disk-grow-luks.service" Result || true)"
 
     local removed_json="$esp/aurora/whole-disk/removed.json"
     local claimed_json="$esp/aurora/whole-disk/claimed.json"
     local grow_json="$esp/aurora/whole-disk/grow-luks.json"
     local phase=""
-    if [[ -f "$claimed_json" ]]; then
-        phase="$(read_json_field "$claimed_json" phase || true)"
+    if ! phase="$(inspect_claimed_json "$esp")"; then
+        log "ERROR: $claimed_json is unreadable or malformed; refusing to reboot or clean up."
+        dump_diagnostics
+        mirror_log_to_usb
+        exit 1
     fi
-    log "Observed state: phase='${phase:-none}' removed.json=$([[ -f "$removed_json" ]] && echo present || echo absent) grow-luks.json=$([[ -f "$grow_json" ]] && echo present || echo absent) move=${move_active}/${move_result} claim=${claim_active}/${claim_result} grow=${grow_active}"
+    [[ "$phase" != "ABSENT" ]] || phase=""
+    log "Observed state: phase='${phase:-none}' removed.json=$([[ -f "$removed_json" ]] && echo present || echo absent) grow-luks.json=$([[ -f "$grow_json" ]] && echo present || echo absent) move=${move_active}/${move_result} claim=${claim_active}/${claim_result} grow=${grow_active}/${grow_result}"
 
     # Branch A: Boot 1 finished moving & shrinking Btrfs -> reboot once into Boot 2 encrypted move.
-    if [[ "$phase" == "root-shrunk" && -f "$removed_json" && "$move_active" != "failed" && "$move_result" == "success" && "$claim_active" != "failed" && "$claim_result" == "success" ]]; then
+    if [[ "$phase" == "root-shrunk" && -f "$removed_json" && "$move_active" == "inactive" && "$move_result" == "success" && "$claim_active" == "inactive" && "$claim_result" == "success" ]]; then
         local counter_file="$STATE_DIR/shrunk-reboot-count"
         local count=0
         if [[ -f "$counter_file" ]]; then
@@ -393,8 +566,8 @@ main() {
         exec systemctl --no-block reboot
     fi
 
-    # Branch B: Boot 3 complete -> restore swapfile (verified!), log completion, self-clean.
-    if [[ "$phase" == "claimed" && ! -f "$removed_json" && ! -f "$grow_json" && "$move_active" != "failed" && "$move_result" == "success" && "$claim_active" != "failed" && "$grow_active" != "failed" ]]; then
+    # Branch B: Boot 3 complete -> restore swapfile (verified!), verify teardown, log completion.
+    if [[ "$phase" == "claimed" && ! -f "$removed_json" && ! -f "$grow_json" && "$move_active" == "inactive" && "$move_result" == "success" && "$claim_active" == "inactive" && "$claim_result" == "success" && "$grow_active" == "inactive" && "$grow_result" == "success" ]]; then
         log "Boot 3 whole-disk claim complete (phase=claimed, removed.json cleared). Restoring swapfile and finishing..."
         if ! restore_swapfile; then
             log "ERROR: Swapfile restoration failed; preserving $STATE_DIR/state.env and temporary overrides for manual recovery (--restore-swap-only)."
@@ -408,14 +581,17 @@ main() {
             lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINT 2>&1 || true
             btrfs filesystem usage -h "$ROOT_MNT" 2>&1 || true
         } >> "$LOG_FILE" 2>&1
-        log "Whole-disk reclaim and swapfile restore SUCCEEDED."
+        if ! self_cleanup "$esp"; then
+            dump_diagnostics
+            exit 1
+        fi
+        log "Whole-disk reclaim, swapfile restore, and cleanup SUCCEEDED."
         mirror_log_to_usb
-        self_cleanup "$esp"
         exit 0
     fi
 
     # Branch C: Failure or unexpected state — NEVER reboot.
-    log "ERROR: Reclaim did not reach an expected handoff/completion state (phase='${phase:-none}', move=${move_active}/${move_result}, claim=${claim_active}/${claim_result}, grow=${grow_active}). Refusing to reboot."
+    log "ERROR: Reclaim did not reach an expected handoff/completion state (phase='${phase:-none}', move=${move_active}/${move_result}, claim=${claim_active}/${claim_result}, grow=${grow_active}/${grow_result}). Refusing to reboot."
     dump_diagnostics
     mirror_log_to_usb
     exit 1
@@ -489,6 +665,14 @@ SBIN_DIR="${AURORA_AUTO_SBIN_DIR:-/usr/local/sbin}"
 WHOLE_DISK_BIN="${AURORA_AUTO_WHOLE_DISK_BIN:-/usr/bin/aurora-whole-disk}"
 WHOLE_DISK_PY="${AURORA_AUTO_WHOLE_DISK_PY:-/usr/lib/aurora-whole-disk/aurora_whole_disk.py}"
 REBOOT_DELAY="${AURORA_AUTO_REBOOT_DELAY:-10}"
+LOCK_FILE="${AURORA_AUTO_LOCK_FILE:-}"
+if [[ -z "$LOCK_FILE" ]]; then
+    if [[ "${AURORA_AUTO_SKIP_SUDO:-0}" == "1" ]]; then
+        LOCK_FILE="${STATE_DIR}.lock"
+    else
+        LOCK_FILE="/run/aurora-whole-disk-auto.lock"
+    fi
+fi
 PYTHON_BIN="${AURORA_AUTO_PYTHON:-}"
 if [[ -z "$PYTHON_BIN" ]]; then
     if [[ -x /usr/bin/python3 ]]; then
@@ -518,6 +702,18 @@ log() {
     fi
 }
 
+acquire_lock() {
+    if ! command -v flock >/dev/null 2>&1; then
+        return 0
+    fi
+    mkdir -p "$(dirname "$LOCK_FILE")" 2>/dev/null || true
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+        echo "ERROR: Another instance of 3-FINISH-IN-FEDORA.sh is already running (lock: $LOCK_FILE)." >&2
+        exit 1
+    fi
+}
+
 mirror_log_to_usb() {
     if [[ -d "$USB_LOGS_DIR" && -w "$USB_LOGS_DIR" && -f "$LOG_FILE" ]]; then
         local ts dst
@@ -533,19 +729,39 @@ mirror_log_to_usb() {
 }
 
 remove_temp_boot_overrides() {
-    local removed_sysctl=0
-    rm -f "$GROWFS_ROOT_DROPIN" "$GROWFS_AT_DROPIN"
+    local rc=0 removed_sysctl=0
+    if [[ -e "$GROWFS_ROOT_DROPIN" ]]; then
+        rm -f "$GROWFS_ROOT_DROPIN" || rc=1
+        [[ ! -e "$GROWFS_ROOT_DROPIN" ]] || rc=1
+    fi
+    if [[ -e "$GROWFS_AT_DROPIN" ]]; then
+        rm -f "$GROWFS_AT_DROPIN" || rc=1
+        [[ ! -e "$GROWFS_AT_DROPIN" ]] || rc=1
+    fi
     rmdir "${SYSTEMD_DIR}/systemd-growfs-root.service.d" 2>/dev/null || true
     rmdir "${SYSTEMD_DIR}/systemd-growfs@.service.d" 2>/dev/null || true
     if [[ -e "$SYSCTL_DROPIN" ]]; then
-        rm -f "$SYSCTL_DROPIN"
+        rm -f "$SYSCTL_DROPIN" || rc=1
+        [[ ! -e "$SYSCTL_DROPIN" ]] || rc=1
         removed_sysctl=1
     fi
-    rm -f "$WATCHDOG_DROPIN"
-    if (( removed_sysctl == 1 )) && command -v sysctl >/dev/null 2>&1; then
-        sysctl --system >> "$LOG_FILE" 2>&1 || true
+    if [[ -e "$WATCHDOG_DROPIN" ]]; then
+        rm -f "$WATCHDOG_DROPIN" || rc=1
+        [[ ! -e "$WATCHDOG_DROPIN" ]] || rc=1
     fi
-    systemctl daemon-reload >/dev/null 2>&1 || true
+    if (( removed_sysctl == 1 )) && command -v sysctl >/dev/null 2>&1; then
+        if ! sysctl --system >> "$LOG_FILE" 2>&1; then
+            log "ERROR: sysctl --system failed while restoring defaults."
+            rc=1
+        fi
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        if ! systemctl daemon-reload >/dev/null 2>&1; then
+            log "ERROR: systemctl daemon-reload failed after removing temporary overrides."
+            rc=1
+        fi
+    fi
+    return "$rc"
 }
 
 find_esp() {
@@ -569,6 +785,65 @@ find_esp() {
     return 1
 }
 
+resolve_verified_esp() {
+    if [[ -n "${AURORA_AUTO_ESP:-}" ]]; then
+        [[ -d "$AURORA_AUTO_ESP" ]] || return 1
+        if [[ "${AURORA_AUTO_REQUIRE_ESP_MOUNT:-0}" == "1" ]]; then
+            command -v mountpoint >/dev/null 2>&1 && mountpoint -q "$AURORA_AUTO_ESP" || return 1
+        fi
+        printf '%s\n' "$AURORA_AUTO_ESP"
+        return 0
+    fi
+    if [[ -f "$WHOLE_DISK_PY" && -d /proc/device-tree/chosen ]] && grep -q "def esp_mount(" "$WHOLE_DISK_PY" 2>/dev/null; then
+        local resolved=""
+        resolved="$("$PYTHON_BIN" -I -B - "$WHOLE_DISK_PY" <<'PY' 2>/dev/null
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("aurora_whole_disk", sys.argv[1])
+wd = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(wd)
+chosen = wd.read_chosen("/proc/device-tree/chosen")
+print(wd.esp_mount(chosen["esp"]))
+PY
+)" || return 1
+        [[ -n "$resolved" && -d "$resolved" ]] || return 1
+        printf '%s\n' "$resolved"
+        return 0
+    fi
+    local cand
+    for cand in /boot/efi /efi /boot; do
+        if [[ -d "$cand" ]] && command -v mountpoint >/dev/null 2>&1 && mountpoint -q "$cand"; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+inspect_claimed_json() {
+    local esp="$1"
+    local file="$esp/aurora/whole-disk/claimed.json"
+    if [[ ! -e "$file" ]]; then
+        printf 'ABSENT\n'
+        return 0
+    fi
+    [[ -r "$file" ]] || return 1
+    "$PYTHON_BIN" -B - "$file" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        obj = json.load(f)
+except Exception:
+    sys.exit(1)
+if not isinstance(obj, dict):
+    sys.exit(1)
+schema = obj.get("schema")
+phase = obj.get("phase")
+if type(schema) is not int or schema != 1 or not isinstance(phase, str) or not phase:
+    sys.exit(1)
+print(phase)
+PY
+}
+
 read_json_field() {
     local file="$1" key="$2"
     [[ -r "$file" ]] || return 1
@@ -584,6 +859,106 @@ if val is None:
     sys.exit(1)
 print(val)
 PY
+}
+
+verify_swapfile_valid() {
+    local swapfile="$1" expected_bytes="${2:-0}" actual_bytes=0 blkid_bin="" fs_type=""
+    [[ -f "$swapfile" && ! -L "$swapfile" ]] || return 1
+    actual_bytes="$(stat -c %s "$swapfile" 2>/dev/null || echo 0)"
+    if ! [[ "$actual_bytes" =~ ^[0-9]+$ ]] || (( actual_bytes <= 0 )); then
+        return 1
+    fi
+    if [[ "$expected_bytes" =~ ^[0-9]+$ ]] && (( expected_bytes > 0 && actual_bytes < expected_bytes )); then
+        return 1
+    fi
+    if command -v blkid >/dev/null 2>&1; then
+        blkid_bin="blkid"
+    elif [[ -x /usr/sbin/blkid ]]; then
+        blkid_bin="/usr/sbin/blkid"
+    fi
+    if [[ -n "$blkid_bin" ]]; then
+        fs_type="$("$blkid_bin" -p -o value -s TYPE "$swapfile" 2>/dev/null || true)"
+        [[ "$fs_type" == "swap" ]]
+        return $?
+    fi
+    "$PYTHON_BIN" -B - "$swapfile" <<'PY'
+import os, struct, sys
+ps = os.sysconf("SC_PAGE_SIZE")
+with open(sys.argv[1], "rb") as f:
+    hdr = f.read(ps)
+if len(hdr) < ps or hdr[ps - 10:ps] != b"SWAPSPACE2":
+    sys.exit(1)
+ver, last_page = struct.unpack("<II", hdr[1024:1032])
+sys.exit(0 if ver == 1 and last_page >= 1 else 1)
+PY
+}
+
+restore_fstab_swap_entry() {
+    local swapfile="$1"
+    local swap_ere
+    swap_ere="$(escape_ere "$swapfile")"
+    [[ -f "$FSTAB" ]] || return 1
+    if grep -Eq "^${swap_ere}[[:space:]]" "$FSTAB"; then
+        log "$swapfile entry is already active in $FSTAB"
+        return 0
+    fi
+    if grep -Eq "^#[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB"; then
+        log "Re-enabling $swapfile in $FSTAB"
+        if ! sed -i -E "s|^#[[:space:]]*${swap_ere}[[:space:]]|${swapfile} |" "$FSTAB"; then
+            log "ERROR: Failed to uncomment $swapfile in $FSTAB."
+            return 1
+        fi
+        if command -v restorecon >/dev/null 2>&1; then
+            restorecon -v "$FSTAB" >> "$LOG_FILE" 2>&1 || true
+        fi
+    elif [[ -s "$STATE_DIR/fstab.pre-reclaim" ]] && grep -Eq "^${swap_ere}[[:space:]]" "$STATE_DIR/fstab.pre-reclaim"; then
+        if [[ -n "${FSTAB_BACKUP_SHA256:-}" ]] && command -v sha256sum >/dev/null 2>&1; then
+            local got_sha=""
+            got_sha="$(sha256sum "$STATE_DIR/fstab.pre-reclaim" | awk '{print $1}')"
+            if [[ "$got_sha" != "$FSTAB_BACKUP_SHA256" ]]; then
+                log "ERROR: $STATE_DIR/fstab.pre-reclaim checksum mismatch; refusing unverified backup."
+                return 1
+            fi
+        fi
+        local saved_line=""
+        saved_line="$(grep -Em1 "^${swap_ere}[[:space:]]" "$STATE_DIR/fstab.pre-reclaim")"
+        log "Re-adding saved $swapfile entry to $FSTAB from verified backup"
+        printf '%s\n' "$saved_line" >> "$FSTAB"
+        if command -v restorecon >/dev/null 2>&1; then
+            restorecon -v "$FSTAB" >> "$LOG_FILE" 2>&1 || true
+        fi
+    else
+        log "ERROR: No commented $swapfile entry in $FSTAB and no verified backup line available."
+        return 1
+    fi
+    if ! grep -Eq "^${swap_ere}[[:space:]]" "$FSTAB"; then
+        log "ERROR: $swapfile entry is not active in $FSTAB after restore."
+        return 1
+    fi
+    return 0
+}
+
+run_whole_disk_plan() {
+    if [[ ! -x "$WHOLE_DISK_BIN" || ! -f "$WHOLE_DISK_PY" ]]; then
+        echo "ERROR: aurora-whole-disk is not installed ($WHOLE_DISK_BIN / $WHOLE_DISK_PY)." >&2
+        return 1
+    fi
+    # Invoke Python directly with -I -B so isolated mode (-I) does not ignore
+    # PYTHONDONTWRITEBYTECODE and write .pyc files under /usr/lib/aurora-whole-disk/.
+    if grep -q "def main(" "$WHOLE_DISK_PY" 2>/dev/null; then
+        env AURORA_WHOLE_DISK_EXPERIMENTAL=1 "$PYTHON_BIN" -I -B "$WHOLE_DISK_PY" plan
+    else
+        env PYTHONDONTWRITEBYTECODE=1 AURORA_WHOLE_DISK_EXPERIMENTAL=1 "$WHOLE_DISK_BIN" plan
+    fi
+}
+
+is_already_armed() {
+    [[ -f "$STATE_DIR/state.env" || \
+       -f "$SYSTEMD_DIR/aurora-j715-whole-disk-auto.service" || \
+       -f "$GROWFS_ROOT_DROPIN" || \
+       -f "$GROWFS_AT_DROPIN" || \
+       -f "$SYSCTL_DROPIN" || \
+       -f "$WATCHDOG_DROPIN" ]]
 }
 
 validate_removed_json() {
@@ -697,10 +1072,27 @@ show_status() {
     echo "Auto state dir:  $auto_state"
     echo "Temp overrides:  growfs=$([[ -f "$GROWFS_ROOT_DROPIN" || -f "$GROWFS_AT_DROPIN" ]] && echo ACTIVE || echo absent) sysctl=$([[ -f "$SYSCTL_DROPIN" ]] && echo ACTIVE || echo absent) watchdog=$([[ -f "$WATCHDOG_DROPIN" ]] && echo ACTIVE || echo absent)"
     if command -v systemctl >/dev/null 2>&1; then
-        local u u_state
+        local u u_state u_rc
         for u in aurora-whole-disk-move.service aurora-whole-disk-claim.service aurora-j715-whole-disk-auto.service; do
-            u_state="$(systemctl is-enabled "$u" 2>/dev/null || true)"
-            [[ -n "$u_state" ]] || u_state="not-installed"
+            u_rc=0
+            u_state="$(systemctl is-enabled "$u" 2>&1)" || u_rc=$?
+            u_state="${u_state%%$'\n'*}"
+            case "$u_state" in
+                enabled|enabled-runtime|linked|linked-runtime|alias|masked|masked-runtime|static|indirect|disabled|generated|transient)
+                    ;;
+                *"No such file or directory"*|*"not found"*|*"does not exist"*)
+                    u_state="not-installed"
+                    ;;
+                *)
+                    if [[ ! -e "$SYSTEMD_DIR/$u" && ! -e "/usr/lib/systemd/system/$u" && ! -e "/lib/systemd/system/$u" ]]; then
+                        u_state="not-installed"
+                    elif (( u_rc != 0 )); then
+                        u_state="unknown (systemd unavailable)"
+                    else
+                        u_state="${u_state:-unknown}"
+                    fi
+                    ;;
+            esac
             printf 'Unit %-38s %s\n' "$u:" "$u_state"
         done
     fi
@@ -711,82 +1103,135 @@ show_status() {
 }
 
 restore_swap_explicit() {
-    local esp="" c_phase=""
-    esp="$(find_esp || true)"
-    # Refuse mid-migration swapfile restoration (partitions moved / shrink in flight).
-    if [[ -n "$esp" ]]; then
-        if [[ -f "$esp/aurora/whole-disk/grow-luks.json" ]]; then
-            echo "ERROR: Whole-disk LUKS growth is pending ($esp/aurora/whole-disk/grow-luks.json). Do NOT restore swapfile mid-migration." >&2
+    local esp="" c_state=""
+    if ! esp="$(resolve_verified_esp)"; then
+        echo "ERROR: Could not verify mounted EFI System Partition; refusing to disarm services or restore swapfile." >&2
+        return 1
+    fi
+    # Refuse if any migration worker is currently running or status cannot be queried.
+    if command -v systemctl >/dev/null 2>&1; then
+        local u active
+        for u in aurora-whole-disk-move.service aurora-whole-disk-claim.service aurora-whole-disk-grow-luks.service; do
+            active="$(systemctl show -p ActiveState --value "$u" 2>/dev/null || echo "unknown")"
+            case "$active" in
+                activating|active|deactivating|reloading)
+                    echo "ERROR: Whole-disk worker $u is currently active ($active). Do NOT restore swapfile or disarm while running." >&2
+                    return 1
+                    ;;
+            esac
+        done
+    fi
+    # Refuse mid-migration swapfile restoration (partitions moved / shrink in flight / malformed record).
+    if [[ -e "$esp/aurora/whole-disk/grow-luks.json" ]]; then
+        echo "ERROR: Whole-disk LUKS growth is pending ($esp/aurora/whole-disk/grow-luks.json). Do NOT restore swapfile mid-migration." >&2
+        return 1
+    fi
+    if ! c_state="$(inspect_claimed_json "$esp")"; then
+        echo "ERROR: $esp/aurora/whole-disk/claimed.json is unreadable or malformed. Refusing to disarm services or restore swapfile." >&2
+        return 1
+    fi
+    if [[ "$c_state" != "ABSENT" && "$c_state" != "claimed" ]]; then
+        echo "ERROR: Whole-disk migration is already in progress (phase='$c_state'). Do NOT restore swapfile mid-migration; inspect journalctl first." >&2
+        return 1
+    fi
+    if [[ -e "$esp/aurora/whole-disk/removed.json" ]]; then
+        if [[ "$c_state" == "claimed" ]]; then
+            echo "ERROR: Ambiguous ESP state: both removed.json and claimed.json (phase=claimed) exist. Refusing to disarm or restore swapfile." >&2
             return 1
         fi
-        if [[ -f "$esp/aurora/whole-disk/claimed.json" ]]; then
-            c_phase="$(read_json_field "$esp/aurora/whole-disk/claimed.json" phase || true)"
-            if [[ -n "$c_phase" && "$c_phase" != "claimed" ]]; then
-                echo "ERROR: Whole-disk migration is already in progress (phase='$c_phase'). Do NOT restore swapfile mid-migration; inspect journalctl first." >&2
-                return 1
-            fi
+        # Confirm disk geometry is still strictly at stage=initial before disarming.
+        if ! validate_removed_json "$esp/aurora/whole-disk/removed.json"; then
+            echo "ERROR: $esp/aurora/whole-disk/removed.json is invalid; refusing to disarm without verified initial geometry." >&2
+            return 1
+        fi
+        if ! run_pre_swap_validation "$esp" >/dev/null; then
+            echo "ERROR: Disk geometry is not confirmed at stage=initial; refusing to disarm or restore swapfile mid-migration." >&2
+            return 1
         fi
     fi
 
     LOG_ENABLED=1
     local size_spec="24g"
+    local expected_bytes="0"
     local had_fstab="1"
     if [[ -r "$STATE_DIR/state.env" ]]; then
         # shellcheck source=/dev/null
         source "$STATE_DIR/state.env"
         size_spec="${SWAP_SIZE_SPEC:-24g}"
+        expected_bytes="${SWAP_SIZE_BYTES:-0}"
         had_fstab="${SWAP_HAD_FSTAB_ENTRY:-1}"
     fi
 
-    # If migration was armed (e.g. via --no-reboot) but has NOT started moving
-    # partitions, disarm services & temporary overrides before restoring swap.
-    if [[ -z "$c_phase" || "$c_phase" == "claimed" ]]; then
-        if [[ -f "$ETC_DIR/whole-disk-experimental" || -f "$SYSTEMD_DIR/aurora-j715-whole-disk-auto.service" || -f "$GROWFS_ROOT_DROPIN" || -f "$SYSCTL_DROPIN" || -f "$WATCHDOG_DROPIN" ]]; then
-            log "Disarming unstarted/completed whole-disk services and temporary overrides..."
-            systemctl disable aurora-whole-disk-move.service aurora-whole-disk-claim.service aurora-j715-whole-disk-auto.service >/dev/null 2>&1 || true
-            rm -f "$ETC_DIR/whole-disk-experimental" "$SYSTEMD_DIR/aurora-j715-whole-disk-auto.service" "$SBIN_DIR/aurora-j715-whole-disk-auto.sh"
-            remove_temp_boot_overrides
+    # Disarm unstarted or completed whole-disk services & temporary overrides,
+    # verifying every cleanup step succeeds before discarding recovery state.
+    local disarm_rc=0
+    if [[ -f "$ETC_DIR/whole-disk-experimental" || -f "$SYSTEMD_DIR/aurora-j715-whole-disk-auto.service" || -f "$SBIN_DIR/aurora-j715-whole-disk-auto.sh" || -f "$GROWFS_ROOT_DROPIN" || -f "$GROWFS_AT_DROPIN" || -f "$SYSCTL_DROPIN" || -f "$WATCHDOG_DROPIN" || -f "$STATE_DIR/state.env" ]]; then
+        log "Disarming unstarted/completed whole-disk services and temporary overrides..."
+        if [[ -e "$SYSTEMD_DIR/aurora-j715-whole-disk-auto.service" ]]; then
+            systemctl disable aurora-j715-whole-disk-auto.service >> "$LOG_FILE" 2>&1 || disarm_rc=1
+        fi
+        systemctl disable aurora-whole-disk-move.service aurora-whole-disk-claim.service >> "$LOG_FILE" 2>&1 || disarm_rc=1
+        for f in "$ETC_DIR/whole-disk-experimental" "$SYSTEMD_DIR/aurora-j715-whole-disk-auto.service" "$SBIN_DIR/aurora-j715-whole-disk-auto.sh"; do
+            if [[ -e "$f" ]]; then
+                rm -f "$f" || disarm_rc=1
+                [[ ! -e "$f" ]] || disarm_rc=1
+            fi
+        done
+        if ! remove_temp_boot_overrides; then
+            disarm_rc=1
         fi
     fi
 
-    log "Running manual swapfile restore ($SWAPFILE, size=$size_spec)..."
-    if [[ ! -e "$SWAPFILE" ]]; then
-        mkdir -p "$(dirname "$SWAPFILE")"
-        btrfs filesystem mkswapfile --size "$size_spec" "$SWAPFILE"
-    fi
-    if [[ ! -e "$SWAPFILE" ]]; then
-        log "ERROR: Swapfile $SWAPFILE does not exist after creation."
-        return 1
-    fi
-    if command -v restorecon >/dev/null 2>&1; then
-        restorecon -v "$SWAPFILE" || true
-    fi
     local swap_ere
     swap_ere="$(escape_ere "$SWAPFILE")"
-    if [[ -f "$FSTAB" ]] && grep -Eq "^#[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB"; then
-        sed -i -E "s|^#[[:space:]]*${swap_ere}[[:space:]]|${SWAPFILE} |" "$FSTAB"
-        if command -v restorecon >/dev/null 2>&1; then
-            restorecon -v "$FSTAB" || true
+    log "Running manual swapfile restore ($SWAPFILE, size=$size_spec)..."
+    # 1. Verify/recreate swapfile and activate via swapon FIRST before editing /etc/fstab.
+    if ! grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
+        if [[ -e "$SWAPFILE" ]] && ! verify_swapfile_valid "$SWAPFILE" "$expected_bytes"; then
+            log "WARNING: Existing inactive swapfile $SWAPFILE is incomplete or invalid; removing and recreating..."
+            rm -f "$SWAPFILE"
         fi
-    elif [[ -f "$STATE_DIR/fstab.pre-reclaim" && -f "$FSTAB" ]] && grep -Eq "^${swap_ere}[[:space:]]" "$STATE_DIR/fstab.pre-reclaim"; then
-        cp "$STATE_DIR/fstab.pre-reclaim" "$FSTAB"
-        if command -v restorecon >/dev/null 2>&1; then
-            restorecon -v "$FSTAB" || true
+        if [[ ! -e "$SWAPFILE" ]]; then
+            mkdir -p "$(dirname "$SWAPFILE")"
+            if ! btrfs filesystem mkswapfile --size "$size_spec" "$SWAPFILE"; then
+                rm -f "$SWAPFILE" 2>/dev/null || true
+                log "ERROR: btrfs filesystem mkswapfile failed for $SWAPFILE."
+                return 1
+            fi
         fi
+        if ! verify_swapfile_valid "$SWAPFILE" "$expected_bytes"; then
+            rm -f "$SWAPFILE" 2>/dev/null || true
+            log "ERROR: Swapfile $SWAPFILE failed size/signature verification."
+            return 1
+        fi
+        if command -v restorecon >/dev/null 2>&1; then
+            restorecon -v "$SWAPFILE" || true
+        fi
+        if ! swapon "$SWAPFILE"; then
+            log "ERROR: swapon $SWAPFILE failed; leaving $FSTAB swap entry unchanged."
+            return 1
+        fi
+        if ! grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
+            log "ERROR: $SWAPFILE is not active in $SWAPS_FILE after swapon."
+            return 1
+        fi
+    else
+        log "Swapfile $SWAPFILE is already active"
     fi
-    if [[ "$had_fstab" == "1" && -f "$FSTAB" ]] && ! grep -Eq "^${swap_ere}[[:space:]]" "$FSTAB"; then
-        log "ERROR: $SWAPFILE entry is not active in $FSTAB after restore."
+
+    # 2. ONLY AFTER swap is verified active, commit /etc/fstab and daemon-reload.
+    if [[ "$had_fstab" == "1" && -f "$FSTAB" ]]; then
+        if ! restore_fstab_swap_entry "$SWAPFILE"; then
+            return 1
+        fi
+        systemctl daemon-reload
+    fi
+
+    if (( disarm_rc != 0 )); then
+        log "ERROR: Swapfile was restored, but disarming services/overrides was incomplete; preserving $STATE_DIR/state.env."
         return 1
     fi
-    systemctl daemon-reload
-    if ! grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
-        swapon "$SWAPFILE"
-    fi
-    if ! grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
-        log "ERROR: $SWAPFILE is not active in $SWAPS_FILE after swapon."
-        return 1
-    fi
-    rm -f "$STATE_DIR/state.env" "$STATE_DIR/shrunk-reboot-count" "$STATE_DIR/fstab.pre-reclaim"
+    rm -f "$STATE_DIR/state.env" "$STATE_DIR/state.env.tmp" "$STATE_DIR/shrunk-reboot-count" "$STATE_DIR/fstab.pre-reclaim" "$STATE_DIR/fstab.pre-reclaim.tmp"
     swapon --show 2>&1 || true
     log "Swapfile restore complete (disarmed and verified)."
 }
@@ -802,7 +1247,7 @@ run_pre_swap_validation() {
     fi
     # Read-only full record, ESP, GPT, and v2_stage verification BEFORE any
     # swapoff, fstab edit, swapfile deletion, or Btrfs balance.
-    "$PYTHON_BIN" -B - "$WHOLE_DISK_PY" "$ROOT_MNT" "$esp" <<'PY'
+    "$PYTHON_BIN" -I -B - "$WHOLE_DISK_PY" "$ROOT_MNT" "$esp" <<'PY'
 import importlib.util, os, sys
 
 py_path, root, esp = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -829,6 +1274,13 @@ v2 = (
     else None
 )
 st = wd.v2_stage(gpt, chosen, record, v2, devs)
+if st["stage"] != "initial":
+    print(
+        f"ERROR: Whole-disk migration has already progressed beyond initial stage "
+        f"(stage={st['stage']!r}). Refusing ordinary Step 3 execution; inspect --status / journalctl.",
+        file=sys.stderr,
+    )
+    sys.exit(2)
 print(f"Pre-swap validation PASSED: stage={st['stage']} encrypted={bool(crypt)}")
 PY
 }
@@ -842,10 +1294,11 @@ run_upstream_preflight() {
     fi
     # Exact read-only post-1TR preflight directly against aurora_whole_disk.py:
     # check_record -> v2_stage -> crypt_problem (or migrate_problem for plain Btrfs).
-    "$PYTHON_BIN" -B - "$WHOLE_DISK_PY" "$ROOT_MNT" "$esp" "$allow_active_swap" <<'PY'
+    "$PYTHON_BIN" -I -B - "$WHOLE_DISK_PY" "$ROOT_MNT" "$esp" "$allow_active_swap" "$SWAPFILE" "$SWAPS_FILE" <<'PY'
 import importlib.util, os, sys
 
-py_path, root, esp, allow_swap = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1"
+py_path, root, esp = sys.argv[1], sys.argv[2], sys.argv[3]
+allow_swap, managed_swap, swaps_path = sys.argv[4] == "1", sys.argv[5], sys.argv[6]
 spec = importlib.util.spec_from_file_location("aurora_whole_disk", py_path)
 wd = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(wd)
@@ -877,6 +1330,27 @@ if stage == "root-resize":
     print("Root is already moved and ready for final resize.")
     sys.exit(0)
 
+def managed_swap_only_problem(problem_text, target_nodes):
+    if not allow_swap or "swap" not in problem_text.lower():
+        return False
+    try:
+        with open(swaps_path, "r", encoding="utf-8") as f:
+            raw_swaps = f.read()
+    except OSError:
+        return False
+    managed_real = os.path.realpath(managed_swap)
+    kept_lines = []
+    for idx, line in enumerate(raw_swaps.splitlines()):
+        if idx == 0 or not line.strip():
+            kept_lines.append(line)
+            continue
+        entry_path = line.split()[0]
+        if entry_path == managed_swap or (os.path.exists(entry_path) and os.path.realpath(entry_path) == managed_real):
+            continue
+        kept_lines.append(line)
+    remaining = wd.swap_problem("\n".join(kept_lines) + "\n", wd.file_device, target_nodes)
+    return remaining is None
+
 root_part = next(p for p in gpt["parts"] if p["uuid"] == plan["root"]["uuid"])
 hole = plan["newRoot"]["size"]
 if crypt:
@@ -891,8 +1365,8 @@ if crypt:
         sys.exit(2)
     problem = wd.crypt_problem(root, crypt, root_part, hole)
     if problem:
-        if allow_swap and "swap" in problem.lower():
-            print(f"Dry-run note (expected before Step 3 executes): {problem}")
+        if managed_swap_only_problem(problem, {crypt["node"]}):
+            print(f"Dry-run note (expected managed swapfile before Step 3 executes): {problem}")
         else:
             print(f"PREFLIGHT REFUSED (crypt_problem): {problem}", file=sys.stderr)
             sys.exit(2)
@@ -903,8 +1377,8 @@ if crypt:
 else:
     problem = wd.migrate_problem(root, disk, gpt, root_part, hole)
     if problem:
-        if allow_swap and "swap" in problem.lower():
-            print(f"Dry-run note (expected before Step 3 executes): {problem}")
+        if managed_swap_only_problem(problem, {root_part["node"]}):
+            print(f"Dry-run note (expected managed swapfile before Step 3 executes): {problem}")
         else:
             print(f"PREFLIGHT REFUSED (migrate_problem): {problem}", file=sys.stderr)
             sys.exit(2)
@@ -919,6 +1393,7 @@ if [[ "$MODE" == "status" ]]; then
 fi
 
 if [[ "$MODE" == "restore-swap-only" ]]; then
+    acquire_lock
     restore_swap_explicit
     exit 0
 fi
@@ -930,38 +1405,55 @@ if [[ "$MODE" == "dry-run" ]]; then
         echo "Dry-run note: incomplete without root (run with sudo for full ESP/GPT/aurora-whole-disk preflight inspection)."
         exit 0
     fi
-    ESP="$(find_esp || true)"
-    if [[ -n "$ESP" && -f "$ESP/aurora/whole-disk/claimed.json" && ! -f "$ESP/aurora/whole-disk/removed.json" ]]; then
-        c_phase="$(read_json_field "$ESP/aurora/whole-disk/claimed.json" phase || true)"
-        if [[ "$c_phase" == "claimed" ]]; then
-            echo "Dry-run: whole-disk reclaim is ALREADY complete (phase=claimed). Running Step 3 would only ensure swapfile restore & cleanup."
-            exit 0
-        fi
+    if [[ ! -x "$WHOLE_DISK_BIN" || ! -f "$WHOLE_DISK_PY" ]]; then
+        echo "Dry-run FAILED: aurora-whole-disk is not installed ($WHOLE_DISK_BIN / $WHOLE_DISK_PY)." >&2
+        exit 1
     fi
-    if [[ -z "$ESP" || ! -f "$ESP/aurora/whole-disk/removed.json" ]]; then
+    if ! ESP="$(resolve_verified_esp)"; then
+        echo "Dry-run FAILED: could not verify mounted EFI System Partition." >&2
+        exit 1
+    fi
+    if [[ -e "$ESP/aurora/whole-disk/grow-luks.json" ]]; then
+        echo "Dry-run FAILED: whole-disk LUKS growth is pending ($ESP/aurora/whole-disk/grow-luks.json)." >&2
+        exit 1
+    fi
+    if ! c_state="$(inspect_claimed_json "$ESP")"; then
+        echo "Dry-run FAILED: $ESP/aurora/whole-disk/claimed.json is unreadable or malformed." >&2
+        exit 1
+    fi
+    if [[ "$c_state" == "claimed" && ! -e "$ESP/aurora/whole-disk/removed.json" ]]; then
+        echo "Dry-run: whole-disk reclaim is ALREADY complete (phase=claimed). Running Step 3 would only ensure swapfile restore & cleanup."
+        exit 0
+    fi
+    if [[ ! -f "$ESP/aurora/whole-disk/removed.json" ]]; then
         echo "Dry-run: removed.json is NOT present on ESP ($ESP). Steps 1 & 2 (macOS + 1TR remove-macos) have not been completed yet."
         echo "Dry-run: Step 3 would safely REFUSE with zero mutations."
-        if [[ -x "$WHOLE_DISK_BIN" ]]; then
-            echo "--- aurora-whole-disk plan (read-only) ---"
-            plan_rc=0
-            env PYTHONDONTWRITEBYTECODE=1 AURORA_WHOLE_DISK_EXPERIMENTAL=1 "$WHOLE_DISK_BIN" plan || plan_rc=$?
-            if (( plan_rc != 0 )); then
-                echo "Dry-run: aurora-whole-disk plan reported a blocking pre-removal issue (exit $plan_rc)." >&2
-                exit "$plan_rc"
-            fi
+        echo "--- aurora-whole-disk plan (read-only) ---"
+        plan_rc=0
+        run_whole_disk_plan || plan_rc=$?
+        if (( plan_rc != 0 )); then
+            echo "Dry-run: aurora-whole-disk plan reported a blocking pre-removal issue (exit $plan_rc)." >&2
+            exit "$plan_rc"
         fi
         exit 0
     fi
     validate_removed_json "$ESP/aurora/whole-disk/removed.json"
     echo "Dry-run: valid removed.json detected at $ESP/aurora/whole-disk/removed.json."
+    # Only the managed SWAPFILE may be active on root during dry-run; any OTHER
+    # active root swapfile is a genuine blocker that Step 3 would refuse!
+    other_root_swaps="$(root_swap_entries | awk -v managed="$SWAPFILE" '$0 != "" && $0 != managed')"
+    if [[ -n "$other_root_swaps" ]]; then
+        echo "Dry-run FAILED: unmanaged active swap on root filesystem ($ROOT_MNT): $other_root_swaps" >&2
+        exit 2
+    fi
     echo "Dry-run: running live upstream record, GPT, and space preflight..."
     dry_rc=0
     run_pre_swap_validation "$ESP" || dry_rc=$?
     if (( dry_rc == 0 )); then
         run_upstream_preflight "$ESP" 1 || dry_rc=$?
     fi
-    if [[ -x "$WHOLE_DISK_BIN" ]]; then
-        env PYTHONDONTWRITEBYTECODE=1 AURORA_WHOLE_DISK_EXPERIMENTAL=1 "$WHOLE_DISK_BIN" plan || dry_rc=$?
+    if (( dry_rc == 0 )); then
+        run_whole_disk_plan || dry_rc=$?
     fi
     if (( dry_rc != 0 )); then
         echo "Dry-run FAILED: blocking preflight refusal detected (exit $dry_rc). Nothing was modified." >&2
@@ -972,35 +1464,52 @@ if [[ "$MODE" == "dry-run" ]]; then
 fi
 
 # === EXECUTE MODE ===
+acquire_lock
+
 # Fail-closed validation BEFORE enabling LOG_FILE or touching STATE_DIR/swap/fstab.
 if [[ ! -x "$WHOLE_DISK_BIN" || ! -f "$WHOLE_DISK_PY" ]]; then
     echo "ERROR: aurora-whole-disk is not installed ($WHOLE_DISK_BIN / $WHOLE_DISK_PY)." >&2
     exit 1
 fi
 
-ESP="$(find_esp || true)"
-if [[ -z "$ESP" || ! -d "$ESP" ]]; then
-    echo "ERROR: Could not find mounted EFI System Partition (/boot/efi, /boot, or /efi)." >&2
+if ! ESP="$(resolve_verified_esp)"; then
+    echo "ERROR: Could not verify mounted EFI System Partition (/boot/efi, /boot, or /efi)." >&2
     exit 1
 fi
 
 REMOVED_JSON="$ESP/aurora/whole-disk/removed.json"
 CLAIMED_JSON="$ESP/aurora/whole-disk/claimed.json"
+GROW_JSON="$ESP/aurora/whole-disk/grow-luks.json"
 
-# Idempotent completion check: if already claimed and removed.json gone, just restore swap & clean up.
-if [[ -f "$CLAIMED_JSON" && ! -f "$REMOVED_JSON" ]]; then
-    claimed_phase="$(read_json_field "$CLAIMED_JSON" phase || true)"
-    if [[ "$claimed_phase" == "claimed" ]]; then
-        LOG_ENABLED=1
-        log "Whole-disk reclaim is ALREADY complete (phase=claimed, removed.json absent)."
-        restore_swap_explicit
-        systemctl disable aurora-whole-disk-move.service aurora-whole-disk-claim.service aurora-j715-whole-disk-auto.service >/dev/null 2>&1 || true
-        rm -f "$ETC_DIR/whole-disk-experimental" "$SYSTEMD_DIR/aurora-j715-whole-disk-auto.service" "$SBIN_DIR/aurora-j715-whole-disk-auto.sh" "$STATE_DIR/state.env" "$STATE_DIR/shrunk-reboot-count" "$STATE_DIR/fstab.pre-reclaim"
-        remove_temp_boot_overrides
-        mirror_log_to_usb
-        log "Idempotent post-claim cleanup finished. No reboot needed."
-        exit 0
-    fi
+if [[ -e "$GROW_JSON" ]]; then
+    echo "ERROR: Whole-disk LUKS growth is pending ($GROW_JSON). Refusing ordinary Step 3 execution." >&2
+    exit 1
+fi
+if ! CLAIMED_STATE="$(inspect_claimed_json "$ESP")"; then
+    echo "ERROR: $CLAIMED_JSON is unreadable or malformed. Nothing was modified." >&2
+    exit 1
+fi
+
+# Idempotent completion check: if already claimed (terminal) and removed.json + grow-luks.json absent,
+# run verified swap restore & cleanup and exit without rebooting.
+if [[ "$CLAIMED_STATE" == "claimed" && ! -e "$REMOVED_JSON" ]]; then
+    LOG_ENABLED=1
+    log "Whole-disk reclaim is ALREADY complete (phase=claimed, removed.json absent)."
+    restore_swap_explicit
+    mirror_log_to_usb
+    log "Idempotent post-claim cleanup finished. No reboot needed."
+    exit 0
+fi
+
+# Refuse ordinary re-execution when Step 3 is already armed (e.g. after --no-reboot
+# or after an incomplete rollback) so a second invocation cannot clobber ownership
+# tracking or strip Boot 2 safety overrides.
+if is_already_armed; then
+    echo "ERROR: Step 3 is already armed (existing state or temporary overrides detected in $STATE_DIR / systemd / sysctl)." >&2
+    echo "       Inspect status with:           bash \"$0\" --status" >&2
+    echo "       If armed via --no-reboot, run: sudo systemctl reboot" >&2
+    echo "       To cancel before Boot 1, run:  bash \"$0\" --restore-swap-only" >&2
+    exit 1
 fi
 
 # Fail closed if Step 2 (1TR remove-macos) has not written a valid removed.json!
@@ -1014,7 +1523,7 @@ if ! validate_removed_json "$REMOVED_JSON"; then
     echo "ERROR: $REMOVED_JSON is invalid or incomplete. Nothing was modified." >&2
     exit 1
 fi
-# Full upstream record, ESP identity, GPT extent, and v2_stage validation BEFORE any mutation!
+# Full upstream record, ESP identity, GPT extent, and stage==initial validation BEFORE any mutation!
 if ! run_pre_swap_validation "$ESP"; then
     echo "ERROR: $REMOVED_JSON failed upstream record/GPT/v2_stage validation. Nothing was modified." >&2
     exit 1
@@ -1036,10 +1545,12 @@ SWAP_HAD_FSTAB=0
 SWAP_WAS_REMOVED=0
 SWAP_SIZE_BYTES=0
 SWAP_SIZE_SPEC="24g"
+FSTAB_BACKUP_SHA256=""
 CREATED_EXP_FLAG=0
 CREATED_GROWFS_DROPINS=0
 CREATED_SYSCTL_DROPIN=0
 CREATED_WATCHDOG_DROPIN=0
+INSTALLED_AUTO_SCRIPT=0
 INSTALLED_AUTO_UNIT=0
 MOVE_WAS_ENABLED=0
 CLAIM_WAS_ENABLED=0
@@ -1054,6 +1565,10 @@ write_state_env() {
         printf 'SWAP_WAS_REMOVED=%q\n' "$SWAP_WAS_REMOVED"
         printf 'SWAP_SIZE_BYTES=%q\n' "$SWAP_SIZE_BYTES"
         printf 'SWAP_SIZE_SPEC=%q\n' "$SWAP_SIZE_SPEC"
+        printf 'FSTAB_BACKUP_SHA256=%q\n' "$FSTAB_BACKUP_SHA256"
+        printf 'MOVE_WAS_ENABLED=%q\n' "$MOVE_WAS_ENABLED"
+        printf 'CLAIM_WAS_ENABLED=%q\n' "$CLAIM_WAS_ENABLED"
+        printf 'CREATED_EXP_FLAG=%q\n' "$CREATED_EXP_FLAG"
         printf 'USB_LOGS_DIR=%q\n' "$USB_LOGS_DIR"
     } > "$STATE_DIR/state.env.tmp"
     chmod 0600 "$STATE_DIR/state.env.tmp"
@@ -1065,6 +1580,7 @@ write_state_env() {
 rollback_on_exit() {
     local rc=$?
     if (( ROLLBACK_ARMED == 1 )); then
+        set +e
         local rb_errors=0
         local rb_swap_ere
         rb_swap_ere="$(escape_ere "$SWAPFILE")"
@@ -1072,73 +1588,97 @@ rollback_on_exit() {
         # Disable any newly enabled reclaim services BEFORE removing whole-disk-experimental.
         if (( TRIED_ENABLE_RECLAIM_UNITS == 1 )); then
             if (( MOVE_WAS_ENABLED == 0 )); then
-                systemctl disable aurora-whole-disk-move.service >/dev/null 2>&1 || true
+                systemctl disable aurora-whole-disk-move.service >> "$LOG_FILE" 2>&1 || rb_errors=1
             fi
             if (( CLAIM_WAS_ENABLED == 0 )); then
-                systemctl disable aurora-whole-disk-claim.service >/dev/null 2>&1 || true
+                systemctl disable aurora-whole-disk-claim.service >> "$LOG_FILE" 2>&1 || rb_errors=1
             fi
         fi
         if (( INSTALLED_AUTO_UNIT == 1 )); then
-            systemctl disable aurora-j715-whole-disk-auto.service >/dev/null 2>&1 || true
-            rm -f "$SYSTEMD_DIR/aurora-j715-whole-disk-auto.service" "$SBIN_DIR/aurora-j715-whole-disk-auto.sh"
+            if [[ -e "$SYSTEMD_DIR/aurora-j715-whole-disk-auto.service" ]]; then
+                systemctl disable aurora-j715-whole-disk-auto.service >> "$LOG_FILE" 2>&1 || rb_errors=1
+                rm -f "$SYSTEMD_DIR/aurora-j715-whole-disk-auto.service" || rb_errors=1
+                [[ ! -e "$SYSTEMD_DIR/aurora-j715-whole-disk-auto.service" ]] || rb_errors=1
+            fi
+        fi
+        if (( INSTALLED_AUTO_SCRIPT == 1 )); then
+            if [[ -e "$SBIN_DIR/aurora-j715-whole-disk-auto.sh" ]]; then
+                rm -f "$SBIN_DIR/aurora-j715-whole-disk-auto.sh" || rb_errors=1
+                [[ ! -e "$SBIN_DIR/aurora-j715-whole-disk-auto.sh" ]] || rb_errors=1
+            fi
         fi
         if (( CREATED_GROWFS_DROPINS == 1 || CREATED_SYSCTL_DROPIN == 1 || CREATED_WATCHDOG_DROPIN == 1 )); then
-            remove_temp_boot_overrides
-        fi
-        if (( CREATED_EXP_FLAG == 1 )); then
-            rm -f "$ETC_DIR/whole-disk-experimental"
-        fi
-        if (( SWAP_WAS_REMOVED == 1 || SWAP_EXISTED_ORIG == 1 )) && [[ ! -e "$SWAPFILE" ]]; then
-            log "Rollback: recreating $SWAPFILE (size=$SWAP_SIZE_SPEC)..."
-            mkdir -p "$(dirname "$SWAPFILE")" 2>/dev/null || true
-            if btrfs filesystem mkswapfile --size "$SWAP_SIZE_SPEC" "$SWAPFILE" >> "$LOG_FILE" 2>&1; then
-                if command -v restorecon >/dev/null 2>&1; then
-                    restorecon -v "$SWAPFILE" >> "$LOG_FILE" 2>&1 || true
-                fi
-            else
-                log "ERROR: Rollback failed to recreate swapfile $SWAPFILE!"
+            if ! remove_temp_boot_overrides; then
                 rb_errors=1
             fi
         fi
-        if (( SWAP_WAS_REMOVED == 1 || SWAP_EXISTED_ORIG == 1 )) && [[ ! -e "$SWAPFILE" ]]; then
-            log "ERROR: Rollback swapfile $SWAPFILE is still missing; NOT re-enabling broken fstab entry."
-            rb_errors=1
-        else
-            if [[ -f "$STATE_DIR/fstab.pre-reclaim" ]]; then
-                if cp "$STATE_DIR/fstab.pre-reclaim" "$FSTAB" 2>/dev/null; then
-                    if command -v restorecon >/dev/null 2>&1; then
-                        restorecon -v "$FSTAB" >> "$LOG_FILE" 2>&1 || true
-                    fi
-                else
-                    log "ERROR: Rollback failed to restore $FSTAB from $STATE_DIR/fstab.pre-reclaim!"
-                    rb_errors=1
-                fi
-            elif (( SWAP_HAD_FSTAB == 1 )) && [[ -f "$FSTAB" ]]; then
-                if ! sed -i -E "s|^#[[:space:]]*${rb_swap_ere}[[:space:]]|${SWAPFILE} |" "$FSTAB" 2>/dev/null; then
-                    log "ERROR: Rollback failed to uncomment $SWAPFILE in $FSTAB!"
-                    rb_errors=1
-                fi
+        if (( CREATED_EXP_FLAG == 1 )); then
+            if [[ -e "$ETC_DIR/whole-disk-experimental" ]]; then
+                rm -f "$ETC_DIR/whole-disk-experimental" || rb_errors=1
+                [[ ! -e "$ETC_DIR/whole-disk-experimental" ]] || rb_errors=1
             fi
         fi
-        systemctl daemon-reload >/dev/null 2>&1 || true
-        if (( SWAP_WAS_ACTIVE == 1 )); then
-            if [[ -e "$SWAPFILE" ]]; then
-                if ! grep -Eq "^${rb_swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
-                    if ! swapon "$SWAPFILE" >> "$LOG_FILE" 2>&1; then
-                        log "ERROR: Rollback failed to activate $SWAPFILE via swapon!"
+
+        # 1. Restore/verify swapfile and activate via swapon FIRST before re-enabling /etc/fstab!
+        local rb_swap_ready=1
+        if (( SWAP_WAS_REMOVED == 1 || SWAP_EXISTED_ORIG == 1 || SWAP_WAS_ACTIVE == 1 || SWAP_HAD_FSTAB == 1 )); then
+            if ! grep -Eq "^${rb_swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
+                if [[ -e "$SWAPFILE" ]] && ! verify_swapfile_valid "$SWAPFILE" "$SWAP_SIZE_BYTES"; then
+                    log "Rollback: removing incomplete/invalid swapfile $SWAPFILE before recreation..."
+                    rm -f "$SWAPFILE" || rb_errors=1
+                fi
+                if [[ ! -e "$SWAPFILE" ]]; then
+                    log "Rollback: recreating $SWAPFILE (size=$SWAP_SIZE_SPEC)..."
+                    mkdir -p "$(dirname "$SWAPFILE")" 2>/dev/null || true
+                    if ! btrfs filesystem mkswapfile --size "$SWAP_SIZE_SPEC" "$SWAPFILE" >> "$LOG_FILE" 2>&1; then
+                        log "ERROR: Rollback failed to recreate swapfile $SWAPFILE!"
+                        rm -f "$SWAPFILE" 2>/dev/null || true
+                        rb_swap_ready=0
                         rb_errors=1
                     fi
                 fi
-                if ! grep -Eq "^${rb_swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
-                    log "ERROR: Rollback could not confirm $SWAPFILE active in $SWAPS_FILE!"
+                if (( rb_swap_ready == 1 )) && ! verify_swapfile_valid "$SWAPFILE" "$SWAP_SIZE_BYTES"; then
+                    log "ERROR: Rollback swapfile $SWAPFILE failed size/signature verification!"
+                    rm -f "$SWAPFILE" 2>/dev/null || true
+                    rb_swap_ready=0
                     rb_errors=1
                 fi
-            else
-                rb_errors=1
+                if (( rb_swap_ready == 1 )); then
+                    if command -v restorecon >/dev/null 2>&1; then
+                        restorecon -v "$SWAPFILE" >> "$LOG_FILE" 2>&1 || true
+                    fi
+                    if (( SWAP_WAS_ACTIVE == 1 || SWAP_HAD_FSTAB == 1 )); then
+                        if ! swapon "$SWAPFILE" >> "$LOG_FILE" 2>&1; then
+                            log "ERROR: Rollback failed to activate $SWAPFILE via swapon; leaving $FSTAB disabled."
+                            rb_swap_ready=0
+                            rb_errors=1
+                        elif ! grep -Eq "^${rb_swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
+                            log "ERROR: Rollback could not confirm $SWAPFILE active in $SWAPS_FILE!"
+                            rb_swap_ready=0
+                            rb_errors=1
+                        elif (( SWAP_WAS_ACTIVE == 0 )); then
+                            swapoff "$SWAPFILE" >> "$LOG_FILE" 2>&1 || true
+                        fi
+                    fi
+                fi
+            fi
+
+            # 2. ONLY AFTER swap verification/activation succeeded, restore /etc/fstab!
+            if (( rb_swap_ready == 1 && SWAP_HAD_FSTAB == 1 )) && [[ -f "$FSTAB" ]]; then
+                if ! restore_fstab_swap_entry "$SWAPFILE"; then
+                    rb_errors=1
+                fi
+            elif (( rb_swap_ready == 0 && SWAP_HAD_FSTAB == 1 )); then
+                log "ERROR: Rollback swapfile not ready; NOT re-enabling broken $FSTAB entry."
             fi
         fi
+
+        systemctl daemon-reload >/dev/null 2>&1 || rb_errors=1
+        rm -f "$STATE_DIR/state.env.tmp" "$STATE_DIR/fstab.pre-reclaim.tmp" 2>/dev/null || true
         if (( rb_errors == 0 )); then
-            rm -f "$STATE_DIR/state.env" "$STATE_DIR/fstab.pre-reclaim"
+            rm -f "$STATE_DIR/state.env" "$STATE_DIR/fstab.pre-reclaim" || rb_errors=1
+        fi
+        if (( rb_errors == 0 )); then
             mirror_log_to_usb
             log "Rollback complete. System returned to pre-Step-3 state."
         else
@@ -1154,8 +1694,20 @@ mkdir -p "$STATE_DIR"
 chmod 0700 "$STATE_DIR"
 
 if [[ -f "$FSTAB" && ! -f "$STATE_DIR/fstab.pre-reclaim" ]]; then
-    cp "$FSTAB" "$STATE_DIR/fstab.pre-reclaim"
-    chmod 0600 "$STATE_DIR/fstab.pre-reclaim"
+    cp "$FSTAB" "$STATE_DIR/fstab.pre-reclaim.tmp"
+    chmod 0600 "$STATE_DIR/fstab.pre-reclaim.tmp"
+    if [[ -s "$STATE_DIR/fstab.pre-reclaim.tmp" ]] && cmp -s "$FSTAB" "$STATE_DIR/fstab.pre-reclaim.tmp"; then
+        sync 2>/dev/null || true
+        mv -f "$STATE_DIR/fstab.pre-reclaim.tmp" "$STATE_DIR/fstab.pre-reclaim"
+        sync 2>/dev/null || true
+    else
+        rm -f "$STATE_DIR/fstab.pre-reclaim.tmp" 2>/dev/null || true
+        log "ERROR: Failed to create verified backup of $FSTAB."
+        exit 1
+    fi
+fi
+if [[ -s "$STATE_DIR/fstab.pre-reclaim" ]] && command -v sha256sum >/dev/null 2>&1; then
+    FSTAB_BACKUP_SHA256="$(sha256sum "$STATE_DIR/fstab.pre-reclaim" | awk '{print $1}')"
 fi
 
 SWAPFILE_ERE="$(escape_ere "$SWAPFILE")"
@@ -1172,18 +1724,11 @@ if [[ -f "$SWAPFILE" ]]; then
         SWAP_SIZE_SPEC="$(compute_swap_size_spec "$SWAP_SIZE_BYTES")"
     fi
 fi
-
-# If re-running after an earlier interrupted run already persisted state.env,
-# preserve its original swap metadata so a prior deletion is never forgotten.
-if [[ -r "$STATE_DIR/state.env" ]]; then
-    # shellcheck source=/dev/null
-    source "$STATE_DIR/state.env"
-    SWAP_EXISTED_ORIG="${SWAP_EXISTED_ORIG:-$SWAP_WAS_REMOVED}"
-    SWAP_WAS_ACTIVE="${SWAP_WAS_ACTIVE_ORIG:-$SWAP_WAS_ACTIVE}"
-    SWAP_HAD_FSTAB="${SWAP_HAD_FSTAB_ENTRY:-$SWAP_HAD_FSTAB}"
-    SWAP_WAS_REMOVED="${SWAP_WAS_REMOVED:-0}"
-    SWAP_SIZE_BYTES="${SWAP_SIZE_BYTES:-0}"
-    SWAP_SIZE_SPEC="${SWAP_SIZE_SPEC:-24g}"
+if [[ "$(systemctl is-enabled aurora-whole-disk-move.service 2>/dev/null || true)" == "enabled" ]]; then
+    MOVE_WAS_ENABLED=1
+fi
+if [[ "$(systemctl is-enabled aurora-whole-disk-claim.service 2>/dev/null || true)" == "enabled" ]]; then
+    CLAIM_WAS_ENABLED=1
 fi
 
 log "Swapfile state: path=$SWAPFILE existed=$SWAP_EXISTED_ORIG active=$SWAP_WAS_ACTIVE fstab=$SWAP_HAD_FSTAB removed=$SWAP_WAS_REMOVED size=${SWAP_SIZE_BYTES}B (${SWAP_SIZE_SPEC})"
@@ -1231,13 +1776,12 @@ write_state_env
 # 3. Exact upstream read-only preflight verification (rolls back swapfile on failure!).
 log "[3/5] Running exact aurora_whole_disk.py preflight (v2_stage + crypt_problem + plan)..."
 run_upstream_preflight "$ESP" 0 2>&1 | while IFS= read -r _pf_line; do log "  $_pf_line"; done
-if [[ -x "$WHOLE_DISK_BIN" ]]; then
-    env PYTHONDONTWRITEBYTECODE=1 AURORA_WHOLE_DISK_EXPERIMENTAL=1 "$WHOLE_DISK_BIN" plan >> "$LOG_FILE" 2>&1
-fi
+run_whole_disk_plan >> "$LOG_FILE" 2>&1
 log "Preflight PASSED cleanly!"
 
 # 4. Install self-cleaning multi-boot handoff worker, systemd service, and
-#    temporary Boot 1-3 safety overrides:
+#    temporary Boot 1-3 safety overrides (setting each ownership flag BEFORE
+#    writing so partial failures are always rolled back cleanly):
 #    - Defer systemd-growfs-root.service & systemd-growfs@.service so Boot 2
 #      cannot undo Boot 1's Btrfs shrink before aurora-whole-disk-move runs.
 #    - Temporarily set kernel.hung_task_panic = 0 and RuntimeWatchdogSec=0 so
@@ -1249,9 +1793,11 @@ mkdir -p "$SBIN_DIR" "$SYSTEMD_DIR" "$ETC_DIR" \
     "${SYSTEMD_DIR}/systemd-growfs@.service.d" \
     "$SYSCTL_DIR" "$SYSTEM_CONF_DIR"
 
+INSTALLED_AUTO_SCRIPT=1
 emit_finalizer > "$SBIN_DIR/aurora-j715-whole-disk-auto.sh"
 chmod 0755 "$SBIN_DIR/aurora-j715-whole-disk-auto.sh"
 
+INSTALLED_AUTO_UNIT=1
 cat > "$SYSTEMD_DIR/aurora-j715-whole-disk-auto.service" <<EOF
 [Unit]
 Description=Aurora J715 autonomous whole-disk multi-boot handoff & swapfile restore
@@ -1269,8 +1815,8 @@ TimeoutStartSec=4h
 WantedBy=multi-user.target
 EOF
 chmod 0644 "$SYSTEMD_DIR/aurora-j715-whole-disk-auto.service"
-INSTALLED_AUTO_UNIT=1
 
+CREATED_GROWFS_DROPINS=1
 cat > "$GROWFS_ROOT_DROPIN" <<EOF
 [Unit]
 ConditionPathExists=!${STATE_DIR}/state.env
@@ -1282,24 +1828,23 @@ cat > "$GROWFS_AT_DROPIN" <<EOF
 ConditionPathExists=!${STATE_DIR}/state.env
 EOF
 chmod 0644 "$GROWFS_AT_DROPIN"
-CREATED_GROWFS_DROPINS=1
 
+CREATED_SYSCTL_DROPIN=1
 cat > "$SYSCTL_DROPIN" <<'EOF'
 # Temporary override while aurora-whole-disk Boot 2 FIFREEZE copies encrypted root.
 kernel.hung_task_panic = 0
 EOF
 chmod 0644 "$SYSCTL_DROPIN"
-CREATED_SYSCTL_DROPIN=1
 if command -v sysctl >/dev/null 2>&1; then
     sysctl -w kernel.hung_task_panic=0 >> "$LOG_FILE" 2>&1 || true
 fi
 
+CREATED_WATCHDOG_DROPIN=1
 cat > "$WATCHDOG_DROPIN" <<'EOF'
 [Manager]
 RuntimeWatchdogSec=0
 EOF
 chmod 0644 "$WATCHDOG_DROPIN"
-CREATED_WATCHDOG_DROPIN=1
 
 if command -v restorecon >/dev/null 2>&1; then
     restorecon -v \
@@ -1316,16 +1861,11 @@ fi
 
 # 5. Arm whole-disk experimental opt-in & enable all three boot services.
 log "[5/5] Arming /etc/aurora/whole-disk-experimental and enabling reclaim services..."
-if [[ "$(systemctl is-enabled aurora-whole-disk-move.service 2>/dev/null || true)" == "enabled" ]]; then
-    MOVE_WAS_ENABLED=1
-fi
-if [[ "$(systemctl is-enabled aurora-whole-disk-claim.service 2>/dev/null || true)" == "enabled" ]]; then
-    CLAIM_WAS_ENABLED=1
-fi
 if [[ ! -f "$ETC_DIR/whole-disk-experimental" ]]; then
-    : > "$ETC_DIR/whole-disk-experimental"
     CREATED_EXP_FLAG=1
+    : > "$ETC_DIR/whole-disk-experimental"
 fi
+write_state_env
 systemctl daemon-reload
 TRIED_ENABLE_RECLAIM_UNITS=1
 systemctl enable \
@@ -1359,8 +1899,9 @@ if (( NO_REBOOT == 1 )); then
     exit 0
 fi
 
-# Keep ROLLBACK_ARMED=1 through the countdown so Ctrl+C cancels cleanly and
-# restores swapfile, fstab, services, and temporary drop-ins!
+# Keep ROLLBACK_ARMED=1 through the countdown AND across systemctl reboot so
+# Ctrl+C or a rejected reboot cleanly rolls back swapfile, fstab, services, and
+# temporary drop-ins!
 if (( ASSUME_YES == 0 )) && [[ -t 0 ]]; then
     if (( REBOOT_DELAY > 0 )); then
         log "Rebooting into Boot 1 in ${REBOOT_DELAY} seconds (press Ctrl+C to cancel and roll back)..."
@@ -1368,7 +1909,12 @@ if (( ASSUME_YES == 0 )) && [[ -t 0 ]]; then
     fi
 fi
 
-ROLLBACK_ARMED=0
 log "Initiating reboot into Boot 1 now..."
 sync 2>/dev/null || true
-exec systemctl reboot
+if systemctl reboot; then
+    ROLLBACK_ARMED=0
+    exit 0
+else
+    log "ERROR: systemctl reboot was rejected; rolling back so the machine is not left armed without swapfile!"
+    exit 1
+fi

@@ -802,38 +802,58 @@ enum MacOSRemoval {
     }
   }
 
-  /// Validates that an ESP handoff receipt (`removed.json` or `claimed.json`)
-  /// still matches a completed removal journal before announcing Step 3 readiness.
+  /// Validates that an ESP handoff receipt (`removed.json` or terminal
+  /// `claimed.json`) still matches a completed removal journal before
+  /// announcing Step 3 readiness. Intermediate `claimed.json` phases (such as
+  /// `root-shrunk` or `moved-root`) are only valid while a full matching
+  /// `removed.json` is still present.
   static func verifyCompletedHandoffReceipt(
     journal: [String: Any], removedRecord: [String: Any]?, claimedRecord: [String: Any]?
   ) throws {
-    guard let expectedRemoved = (journal["removedPartitionUUID"] as? String)?.uppercased(),
-      let expectedESP = (journal["espUUID"] as? String)?.uppercased()
+    func uuidField(_ record: [String: Any], _ key: String) -> String? {
+      guard let raw = record[key] as? String, let id = UUID(uuidString: raw) else { return nil }
+      return id.uuidString
+    }
+    guard diskInteger(journal["schema"]) == 1,
+      let expectedRemoved = uuidField(journal, "removedPartitionUUID"),
+      let expectedContainer = uuidField(journal, "removedContainerUUID"),
+      let expectedStore = uuidField(journal, "installationStoreUUID"),
+      let expectedESP = uuidField(journal, "espUUID"),
+      let expectedRemovedOffset = diskInteger(journal["removedOffset"]),
+      let expectedRemovedSize = diskInteger(journal["removedSize"]), expectedRemovedSize > 0,
+      let expectedFreeOffset = diskInteger(journal["freeOffset"]),
+      let expectedFreeSize = diskInteger(journal["freeSize"]), expectedFreeSize > 0
     else {
       throw MacOSRemovalRefusal(
         message:
-          "The completed macOS removal journal is missing partition identity fields. Inspect the EFI partition and disk layout before rebooting."
+          "The completed macOS removal journal is missing partition identity or extent fields. Inspect the EFI partition and disk layout before rebooting."
       )
     }
     if let removedRecord,
       diskInteger(removedRecord["schema"]) == 1,
       removedRecord["phase"] as? String == "removed",
-      (removedRecord["removedPartitionUUID"] as? String)?.uppercased() == expectedRemoved,
-      (removedRecord["espUUID"] as? String)?.uppercased() == expectedESP
+      uuidField(removedRecord, "removedPartitionUUID") == expectedRemoved,
+      uuidField(removedRecord, "removedContainerUUID") == expectedContainer,
+      uuidField(removedRecord, "installationStoreUUID") == expectedStore,
+      uuidField(removedRecord, "espUUID") == expectedESP,
+      diskInteger(removedRecord["removedOffset"]) == expectedRemovedOffset,
+      diskInteger(removedRecord["removedSize"]) == expectedRemovedSize,
+      diskInteger(removedRecord["freeOffset"]) == expectedFreeOffset,
+      diskInteger(removedRecord["freeSize"]) == expectedFreeSize
     {
       return
     }
     if let claimedRecord,
-      let phase = claimedRecord["phase"] as? String,
-      ["claimed", "root-shrunk", "root-moved"].contains(phase),
-      (claimedRecord["removedPartitionUUID"] as? String)?.uppercased() == expectedRemoved,
-      (claimedRecord["espUUID"] as? String)?.uppercased() ?? expectedESP == expectedESP
+      diskInteger(claimedRecord["schema"]) == 1,
+      claimedRecord["phase"] as? String == "claimed",
+      uuidField(claimedRecord, "removedPartitionUUID") == expectedRemoved,
+      uuidField(claimedRecord, "espUUID") == expectedESP
     {
       return
     }
     throw MacOSRemovalRefusal(
       message:
-        "macOS was already removed according to the local journal, but no matching aurora/whole-disk/removed.json or claimed.json receipt was found on the EFI partition. Do not assume Fedora is ready for Step 3; inspect the EFI partition and disk layout before rebooting."
+        "macOS was already removed according to the local journal, but no matching aurora/whole-disk/removed.json or terminal claimed.json receipt was found on the EFI partition. Do not assume Fedora is ready for Step 3; inspect the EFI partition and disk layout before rebooting."
     )
   }
 

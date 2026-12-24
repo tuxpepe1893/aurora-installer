@@ -50,6 +50,7 @@ USB_DIR="$(cd "$USB_DIR" && pwd)"
 
 SRC_TAR="${USB_DIR}/aurora-installer-src.tar.gz"
 APP_DST="${USB_DIR}/Aurora Installer.app"
+APP_STAGE_DIR=""
 APP_TMP=""
 APP_OLD=""
 
@@ -127,6 +128,17 @@ log_msg "Developer dir: $(xcode-select -p 2>/dev/null || echo unknown)"
 log_msg "Swift version: $(xcrun swift --version 2>/dev/null | awk 'NR == 1 { line = $0 } END { print (line != "" ? line : "unknown") }' || echo unknown)"
 log_msg ""
 
+# Detect any stranded backup left by a previously interrupted Step 1 swap.
+shopt -s nullglob
+STRANDED_OLDS=("${USB_DIR}"/.aurora-app-old.* "${USB_DIR}/Aurora Installer.app.old."*)
+shopt -u nullglob
+if [ "${#STRANDED_OLDS[@]}" -gt 0 ]; then
+    log_msg "WARNING: Found stranded previous app backup(s) on USB: ${STRANDED_OLDS[*]}"
+    if [ ! -e "$APP_DST" ]; then
+        log_msg "         $APP_DST is currently absent; completing Step 1 will install a fresh verified bundle."
+    fi
+fi
+
 # 2. Extract source to a clean temp workspace.
 BASE_TMP="${TMPDIR:-/tmp}"
 BASE_TMP="${BASE_TMP%/}"
@@ -136,8 +148,16 @@ WORK="$(mktemp -d "${BASE_TMP}/aurora-1tr-build.XXXXXX")"
 cleanup_on_exit() {
     local rc=$?
     rm -rf "${WORK:-}" 2>/dev/null || true
-    if [ -n "${APP_TMP:-}" ] && [ -e "$APP_TMP" ]; then
-        rm -rf "$APP_TMP" 2>/dev/null || true
+    if [ -n "${APP_OLD:-}" ] && [ -e "$APP_OLD" ] && [ ! -e "$APP_DST" ]; then
+        if mv "$APP_OLD" "$APP_DST" 2>/dev/null; then
+            log_err "NOTE: Restored previous Aurora Installer.app from backup ($APP_OLD)."
+            APP_OLD=""
+        else
+            log_err "ERROR: Failed to restore previous Aurora Installer.app; backup preserved at: $APP_OLD"
+        fi
+    fi
+    if [ -n "${APP_STAGE_DIR:-}" ] && [ -e "$APP_STAGE_DIR" ]; then
+        rm -rf "$APP_STAGE_DIR" 2>/dev/null || true
     fi
     if [ "$rc" -ne 0 ]; then
         log_err ""
@@ -146,6 +166,9 @@ cleanup_on_exit() {
     fi
 }
 trap cleanup_on_exit EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 log_msg "[1/5] Extracting source archive..."
 run_logged tar -xzf "$SRC_TAR" -C "$WORK"
@@ -286,15 +309,25 @@ run_logged xcrun clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -f
     "$MAC/Recovery/Tests/BundleLookupCheck.m" -o "$WORK/bundle-lookup-check"
 run_logged "$WORK/bundle-lookup-check" "$APP"
 
-# 6. Copy finished app to a temporary sibling on USB, verify signature on USB,
-#    and swap atomically so any prior working USB app is kept on failure.
+# 6. Copy finished app into a sibling temp staging directory on USB (keeping
+#    the exact `.app` bundle name), strip macOS FAT32 hidden AppleDouble/xattr
+#    detritus before verifying the USB copy's signature, then swap into place
+#    while preserving/restoring any prior working USB app on failure.
 #    (Omit extended attributes / AppleDouble files on FAT32 with
 #    COPYFILE_DISABLE=1 and macOS BSD `cp -X -R`.)
 log_msg "[5/5] Installing Aurora Installer.app onto USB ($USB_DIR)..."
-APP_TMP="${USB_DIR}/Aurora Installer.app.new.$$"
-APP_OLD="${USB_DIR}/Aurora Installer.app.old.$$"
-rm -rf "$APP_TMP" "$APP_OLD"
+APP_STAGE_DIR="${USB_DIR}/.aurora-app-new.$$"
+APP_TMP="${APP_STAGE_DIR}/Aurora Installer.app"
+APP_OLD="${USB_DIR}/.aurora-app-old.$$"
+rm -rf "$APP_STAGE_DIR" "$APP_OLD"
+mkdir -p "$APP_STAGE_DIR"
 COPYFILE_DISABLE=1 cp -X -R "$APP" "$APP_TMP"
+if command -v xattr >/dev/null 2>&1; then
+    xattr -cr "$APP_TMP" 2>/dev/null || true
+fi
+if command -v dot_clean >/dev/null 2>&1; then
+    dot_clean -m "$APP_TMP" 2>/dev/null || true
+fi
 find "$APP_TMP" -name '._*' -delete 2>/dev/null || true
 chmod 0755 "$APP_TMP/Contents/MacOS/OmarchyRecovery" 2>/dev/null || true
 [ -f "$APP_TMP/Contents/MacOS/OmarchyRecovery" ] || \
@@ -310,11 +343,20 @@ if [ -e "$APP_DST" ]; then
 fi
 if mv "$APP_TMP" "$APP_DST"; then
     APP_TMP=""
-    rm -rf "$APP_OLD" 2>/dev/null || true
+    rmdir "$APP_STAGE_DIR" 2>/dev/null || rm -rf "$APP_STAGE_DIR" 2>/dev/null || true
+    APP_STAGE_DIR=""
+    if [ -e "$APP_OLD" ]; then
+        rm -rf "$APP_OLD" 2>/dev/null || log_err "WARNING: Could not remove previous app backup at $APP_OLD"
+    fi
     APP_OLD=""
 else
     if [ -n "$APP_OLD" ] && [ -e "$APP_OLD" ] && [ ! -e "$APP_DST" ]; then
-        mv "$APP_OLD" "$APP_DST" 2>/dev/null || true
+        if mv "$APP_OLD" "$APP_DST" 2>/dev/null; then
+            APP_OLD=""
+            log_err "NOTE: Restored previous Aurora Installer.app after activation failure."
+        else
+            log_err "ERROR: Failed to restore previous Aurora Installer.app; backup preserved at: $APP_OLD"
+        fi
     fi
     die "failed to activate verified Aurora Installer.app on USB!"
 fi

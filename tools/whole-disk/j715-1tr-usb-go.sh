@@ -49,12 +49,20 @@ PREFLIGHT_SCRIPT="${USB_DIR}/j715-1tr-preflight.sh"
 APP_SRC="${USB_DIR}/Aurora Installer.app"
 STAGED_APP=""
 STAGED_BY_US=0
+STUB_LOCK_DIR=""
+LOCK_HELD=0
 RC_TMPFILE="${TMP_ROOT}/aurora-go-rc.$$"
 PF_TMP_LOG=""
+KEEP_PF_TMP_LOG=0
+DRYRUN_TMP_LOG="${TMP_ROOT}/aurora-go-dryrun.$$.log"
+KEEP_DRYRUN_TMP_LOG=0
+RUN_LOG_SAVED_PATH=""
+DRYRUN_SAVED_LOG=""
 AURA_BACKUP=""
 AURA_BACKUP_OK=0
 AURA_EXISTED_ORIG=0
 AURA_ORIG_PATH=""
+CLEANUP_FAILED=0
 CLEANED_UP=0
 MOCK_MODE=0
 [ -n "${AURORA_USB_TEST_VOLUMES:-}" ] && MOCK_MODE=1
@@ -127,24 +135,42 @@ cleanup() {
     [ "$CLEANED_UP" -eq 0 ] || return 0
     CLEANED_UP=1
     rm -f "$RC_TMPFILE" 2>/dev/null || true
-    if [ -n "$PF_TMP_LOG" ]; then
+    if [ -n "$PF_TMP_LOG" ] && [ "$KEEP_PF_TMP_LOG" -eq 0 ]; then
         rm -f "$PF_TMP_LOG" 2>/dev/null || true
+    fi
+    if [ -n "$DRYRUN_TMP_LOG" ] && [ "$KEEP_DRYRUN_TMP_LOG" -eq 0 ]; then
+        rm -f "$DRYRUN_TMP_LOG" 2>/dev/null || true
     fi
     # If GUI launch invoked RecoveryActions.installCommand(), it overwrote
     # <stub>/aura to point at Aurora-WholeDisk-Eval.app. Restore the original
     # aura wrapper before deleting the temporary staged app; NEVER delete an
-    # originally-present <stub>/aura if backup/restore failed.
+    # originally-present <stub>/aura or its backup on ambiguous/failed restore.
+    _keep_staged_for_aura=0
     if [ "$AURA_EXISTED_ORIG" -eq 1 ]; then
         if [ "$AURA_BACKUP_OK" -eq 1 ] && [ -n "$AURA_BACKUP" ] && [ -f "$AURA_BACKUP" ]; then
-            if [ -n "$AURA_ORIG_PATH" ] && [ -f "$AURA_ORIG_PATH" ] && file_contains "$AURA_ORIG_PATH" "Aurora-WholeDisk-Eval.app"; then
-                if cp "$AURA_BACKUP" "$AURA_ORIG_PATH" 2>/dev/null; then
-                    chmod 0755 "$AURA_ORIG_PATH" 2>/dev/null || true
-                    rm -f "$AURA_BACKUP" 2>/dev/null || true
+            if [ -n "$AURA_ORIG_PATH" ] && [ -f "$AURA_ORIG_PATH" ] && [ -r "$AURA_ORIG_PATH" ]; then
+                if file_contains "$AURA_ORIG_PATH" "Aurora-WholeDisk-Eval.app"; then
+                    if cp "$AURA_BACKUP" "$AURA_ORIG_PATH" 2>/dev/null; then
+                        chmod 0755 "$AURA_ORIG_PATH" 2>/dev/null || true
+                        rm -f "$AURA_BACKUP" 2>/dev/null || true
+                    else
+                        echo "ERROR: failed to restore original $AURA_ORIG_PATH; backup preserved at $AURA_BACKUP and staged app kept at $STAGED_APP" >&2
+                        _keep_staged_for_aura=1
+                        CLEANUP_FAILED=1
+                    fi
                 else
-                    echo "ERROR: failed to restore original $AURA_ORIG_PATH; backup preserved at $AURA_BACKUP" >&2
+                    rm -f "$AURA_BACKUP" 2>/dev/null || true
                 fi
             else
-                rm -f "$AURA_BACKUP" 2>/dev/null || true
+                echo "WARNING: $AURA_ORIG_PATH is missing or unreadable during cleanup; preserving backup at $AURA_BACKUP" >&2
+                if [ -n "$AURA_ORIG_PATH" ] && cp "$AURA_BACKUP" "$AURA_ORIG_PATH" 2>/dev/null; then
+                    chmod 0755 "$AURA_ORIG_PATH" 2>/dev/null || true
+                    echo "NOTE: Restored missing $AURA_ORIG_PATH from backup (backup also preserved at $AURA_BACKUP)." >&2
+                else
+                    echo "ERROR: could not restore missing/unreadable $AURA_ORIG_PATH; backup preserved at $AURA_BACKUP" >&2
+                    _keep_staged_for_aura=1
+                    CLEANUP_FAILED=1
+                fi
             fi
         fi
     elif [ -n "$AURA_ORIG_PATH" ] && [ -f "$AURA_ORIG_PATH" ]; then
@@ -153,9 +179,23 @@ cleanup() {
         fi
     fi
     if [ "$STAGED_BY_US" -eq 1 ] && [ -n "$STAGED_APP" ] && [ -e "$STAGED_APP" ]; then
-        echo
-        echo "Cleaning up temporary staged app: $STAGED_APP"
-        rm -rf "$STAGED_APP" 2>/dev/null || true
+        if [ "$_keep_staged_for_aura" -eq 1 ]; then
+            echo "WARNING: Keeping $STAGED_APP in place because $AURA_ORIG_PATH could not be restored." >&2
+        else
+            echo
+            echo "Cleaning up temporary staged app: $STAGED_APP"
+            if ! rm -rf "$STAGED_APP" 2>/dev/null || [ -e "$STAGED_APP" ]; then
+                echo "WARNING: failed to remove temporary staged app: $STAGED_APP" >&2
+                CLEANUP_FAILED=1
+            fi
+        fi
+    fi
+    if [ "$LOCK_HELD" -eq 1 ] && [ -n "$STUB_LOCK_DIR" ] && [ -d "$STUB_LOCK_DIR" ]; then
+        if ! rmdir "$STUB_LOCK_DIR" 2>/dev/null; then
+            echo "WARNING: failed to remove staging lock directory: $STUB_LOCK_DIR" >&2
+            CLEANUP_FAILED=1
+        fi
+        LOCK_HELD=0
     fi
 }
 trap cleanup EXIT
@@ -172,21 +212,26 @@ ts_now() {
     fi
 }
 
-# Run a command, streaming output live and saving to a log without PIPESTATUS.
+# Run a command, streaming output live, always capturing to a per-invocation
+# temp file ($1) for reliable parsing even when USB logs/ is unwritable, and
+# mirroring to USB log ($2) when writable. Sets RUN_LOG_SAVED_PATH.
 run_logged() {
-    _rl_log="$1"
-    shift
+    _rl_tmp="$1"
+    _rl_usb="$2"
+    shift 2
     _rl_rc=0
-    if [ -d "$LOGS_DIR" ] && [ -w "$LOGS_DIR" ] && command -v tee >/dev/null 2>&1; then
+    RUN_LOG_SAVED_PATH="$_rl_tmp"
+    rm -f "$_rl_tmp" 2>/dev/null || true
+    if command -v tee >/dev/null 2>&1; then
         rm -f "$RC_TMPFILE" 2>/dev/null || true
         _rl_tee_rc=0
         (
             _rl_inner_rc=0
             "$@" 2>&1 || _rl_inner_rc=$?
             printf '%s\n' "$_rl_inner_rc" > "$RC_TMPFILE"
-        ) | tee "$_rl_log" || _rl_tee_rc=$?
+        ) | tee "$_rl_tmp" || _rl_tee_rc=$?
         if [ "$_rl_tee_rc" -ne 0 ]; then
-            echo "WARNING: failed to write log $_rl_log (tee exit $_rl_tee_rc); output shown above only." >&2
+            echo "WARNING: tee failed writing $_rl_tmp (exit $_rl_tee_rc)." >&2
         fi
         if [ -r "$RC_TMPFILE" ]; then
             IFS= read -r _rl_rc < "$RC_TMPFILE" || _rl_rc=1
@@ -194,18 +239,24 @@ run_logged() {
         else
             _rl_rc=1
         fi
-    elif [ -d "$LOGS_DIR" ] && [ -w "$LOGS_DIR" ]; then
-        "$@" >"$_rl_log" 2>&1 || _rl_rc=$?
-        if [ -r "$_rl_log" ]; then
+    else
+        "$@" >"$_rl_tmp" 2>&1 || _rl_rc=$?
+        if [ -r "$_rl_tmp" ]; then
             while IFS= read -r _rl_line || [ -n "$_rl_line" ]; do
                 printf '%s\n' "$_rl_line"
-            done < "$_rl_log" 2>/dev/null || true
+            done < "$_rl_tmp" 2>/dev/null || true
         else
-            echo "WARNING: failed to read log $_rl_log after command." >&2
+            echo "WARNING: failed to read temp log $_rl_tmp after command." >&2
         fi
-    else
-        echo "WARNING: USB logs directory ($LOGS_DIR) is not writable; running without saved log." >&2
-        "$@" || _rl_rc=$?
+    fi
+    if [ -r "$_rl_tmp" ] && [ -d "$LOGS_DIR" ] && [ -w "$LOGS_DIR" ]; then
+        if cp "$_rl_tmp" "$_rl_usb" 2>/dev/null; then
+            RUN_LOG_SAVED_PATH="$_rl_usb"
+        else
+            echo "WARNING: could not mirror log to USB ($_rl_usb); temp copy retained at $_rl_tmp." >&2
+        fi
+    elif [ -r "$_rl_tmp" ]; then
+        echo "WARNING: USB logs directory ($LOGS_DIR) is not writable; captured to temp log $_rl_tmp." >&2
     fi
     return "$_rl_rc"
 }
@@ -244,9 +295,24 @@ is_aurora_stub_vol() {
        [ -e "$_iasv_cand/usr/bin/sw_vers" ]; then
         return 1
     fi
-    # Require external install-data layout (what the staged Recovery app loads).
-    if [ -f "$_iasv_cand/Aurora/Recovery/InstallData/install-config.json" ] ||
-       [ -f "$_iasv_cand/Aurora/Recovery/account-target.json" ]; then
+    # Require external install-data layout (InstallData/install-config.json)
+    # because the staged Recovery app cannot load a stub without it.
+    if [ -f "$_iasv_cand/Aurora/Recovery/InstallData/install-config.json" ]; then
+        return 0
+    fi
+    return 1
+}
+
+is_account_only_stub_vol() {
+    _iaosv_cand="$1"
+    [ -d "$_iaosv_cand" ] || return 1
+    [ "$_iaosv_cand" != "$USB_DIR" ] || return 1
+    if [ -d "$_iaosv_cand/System/Library/CoreServices/Finder.app" ] ||
+       [ -e "$_iaosv_cand/usr/bin/sw_vers" ]; then
+        return 1
+    fi
+    if [ ! -f "$_iaosv_cand/Aurora/Recovery/InstallData/install-config.json" ] &&
+       [ -f "$_iaosv_cand/Aurora/Recovery/account-target.json" ]; then
         return 0
     fi
     return 1
@@ -271,6 +337,7 @@ detect_stub_volume() {
     _dsv_cand=""
     _dsv_found=""
     _dsv_legacy=""
+    _dsv_acct_only=""
     _dsv_count=0
     if [ -n "$EXPLICIT_VOL" ]; then
         case "$EXPLICIT_VOL" in
@@ -285,11 +352,15 @@ detect_stub_volume() {
             STUB_VOL="$_dsv_cand"
             return 0
         fi
+        if is_account_only_stub_vol "$_dsv_cand"; then
+            echo "ERROR: $_dsv_cand has account-target.json but is missing Aurora/Recovery/InstallData/install-config.json; the staged Recovery app cannot load it." >&2
+            return 1
+        fi
         if is_legacy_stub_vol "$_dsv_cand"; then
             echo "ERROR: $_dsv_cand uses a legacy embedded install-config.json layout that this Recovery app cannot load." >&2
             return 1
         fi
-        echo "ERROR: $_dsv_cand is not a valid Aurora stub volume (missing Aurora/Recovery/InstallData/install-config.json or account-target.json, or is macOS/USB)." >&2
+        echo "ERROR: $_dsv_cand is not a valid Aurora stub volume (missing Aurora/Recovery/InstallData/install-config.json, or is macOS/USB)." >&2
         return 1
     fi
     for _dsv_cand in "${VOLUMES_ROOT}"/*; do
@@ -298,6 +369,8 @@ detect_stub_volume() {
             _dsv_found="$_dsv_cand"
             _dsv_count=$((_dsv_count + 1))
             echo "  detected Aurora stub volume: $_dsv_cand"
+        elif is_account_only_stub_vol "$_dsv_cand"; then
+            _dsv_acct_only="$_dsv_cand"
         elif is_legacy_stub_vol "$_dsv_cand"; then
             _dsv_legacy="$_dsv_cand"
         fi
@@ -307,6 +380,9 @@ detect_stub_volume() {
         return 0
     elif [ "$_dsv_count" -eq 0 ]; then
         echo "ERROR: could not auto-detect an Aurora stub volume under $VOLUMES_ROOT." >&2
+        if [ -n "$_dsv_acct_only" ]; then
+            echo "       Found account-only stub at $_dsv_acct_only (missing Aurora/Recovery/InstallData/install-config.json)." >&2
+        fi
         if [ -n "$_dsv_legacy" ]; then
             echo "       Found legacy embedded-config stub at $_dsv_legacy (unsupported by external-install-data-v1 Recovery app)." >&2
         fi
@@ -378,33 +454,45 @@ fi
 echo "Preflight exit code: $PREFLIGHT_RC"
 
 if [ "$MODE" = "preflight" ]; then
+    [ -n "$PF_TMP_LOG" ] && KEEP_PF_TMP_LOG=1
     echo
     echo "Preflight-only mode complete. Full log: $PF_ACTIVE_LOG"
     exit "$PREFLIGHT_RC"
 fi
 
 # Stop early on hard non-#423 preflight failures (wrong 1TR, missing local
-# VolumeOwner for the configured account, or Find My / Activation Lock ON).
-# Only a missing FileVault recovery key (#423) may proceed to the interactive
+# VolumeOwner for the configured account, Find My / Activation Lock ON, or a
+# truncated/incomplete preflight log). Only an explicit PRK-only block (exit 10
+# with positive PASS lines for all 3 mandatory gates) may proceed to the CLI
 # waiver flow.
 if [ "$PREFLIGHT_RC" -ne 0 ]; then
-    _hard_fail=0
-    if [ ! -r "$PF_ACTIVE_LOG" ]; then
-        _hard_fail=1
-    else
-        if file_contains "$PF_ACTIVE_LOG" "Paired 1TR (bputil -d -v):             FAIL" ||
-           file_contains "$PF_ACTIVE_LOG" "Local APFS VolumeOwner:                FAIL" ||
-           file_contains "$PF_ACTIVE_LOG" "Find My / Activation Lock off:         FAIL"; then
-            _hard_fail=1
-        fi
-        if ! file_contains "$PF_ACTIVE_LOG" "FileVault PRK / iCloudRecovery:        FAIL"; then
-            _hard_fail=1
-        fi
+    _prk_only=0
+    if [ "$PREFLIGHT_RC" -eq 10 ] && [ -r "$PF_ACTIVE_LOG" ] &&
+       file_contains "$PF_ACTIVE_LOG" "Paired 1TR (bputil -d -v):             PASS" &&
+       file_contains "$PF_ACTIVE_LOG" "Local APFS VolumeOwner:                PASS" &&
+       file_contains "$PF_ACTIVE_LOG" "Find My / Activation Lock off:         PASS" &&
+       file_contains "$PF_ACTIVE_LOG" "FileVault PRK / iCloudRecovery:        FAIL" &&
+       ! file_contains "$PF_ACTIVE_LOG" "Paired 1TR (bputil -d -v):             FAIL" &&
+       ! file_contains "$PF_ACTIVE_LOG" "Local APFS VolumeOwner:                FAIL" &&
+       ! file_contains "$PF_ACTIVE_LOG" "Find My / Activation Lock off:         FAIL"; then
+        _prk_only=1
     fi
-    if [ "$_hard_fail" -eq 1 ]; then
+    if [ "$_prk_only" -ne 1 ]; then
+        [ -n "$PF_TMP_LOG" ] && KEEP_PF_TMP_LOG=1
         echo >&2
-        echo "ERROR: Preflight failed a mandatory safety gate (Paired 1TR, Local APFS VolumeOwner, or Find My / Activation Lock)." >&2
+        echo "ERROR: Preflight failed a mandatory safety gate (or preflight summary was incomplete/truncated; exit $PREFLIGHT_RC)." >&2
         echo "       Aborting safely before staging or deleting macOS. Review: $PF_ACTIVE_LOG" >&2
+        exit "$PREFLIGHT_RC"
+    fi
+    if [ "$MODE" = "gui" ]; then
+        [ -n "$PF_TMP_LOG" ] && KEEP_PF_TMP_LOG=1
+        echo >&2
+        echo "ERROR: All mandatory preflight gates PASSED, but FileVault PRK/iCloudRecovery is absent (#423)." >&2
+        echo "       GUI mode (--gui) cannot waive a missing FileVault recovery key (acceptMissingRecoveryKey=false)." >&2
+        echo "       To review the #423 lockout warning and opt in explicitly via CLI, run:" >&2
+        echo "         sh /Volumes/AURORA1TR/go" >&2
+        echo "         (or: sh /Volumes/AURORA1TR/2-RUN-IN-1TR.sh)" >&2
+        echo "       Preflight log: $PF_ACTIVE_LOG" >&2
         exit "$PREFLIGHT_RC"
     fi
     echo
@@ -427,6 +515,16 @@ if [ "$MOCK_MODE" -eq 0 ] && command -v mount >/dev/null 2>&1; then
     # Remount Aurora stub volume rw in Recovery; ignore if already rw.
     /sbin/mount -u -w "$STUB_VOL" 2>/dev/null || mount -u -w "$STUB_VOL" 2>/dev/null || true
 fi
+
+# Acquire an atomic per-stub staging lock so concurrent launcher invocations
+# cannot overwrite or delete each other's staged Aurora-WholeDisk-Eval.app.
+STUB_LOCK_DIR="${STUB_VOL}/.aurora-whole-disk-eval.lock"
+if ! mkdir "$STUB_LOCK_DIR" 2>/dev/null; then
+    echo "ERROR: another launcher instance holds staging lock $STUB_LOCK_DIR." >&2
+    echo "       Wait for it to finish (or remove the stale lock directory if no other launcher is running)." >&2
+    exit 1
+fi
+LOCK_HELD=1
 
 STAGED_APP="${STUB_VOL}/Aurora-WholeDisk-Eval.app"
 if [ -e "$STAGED_APP" ]; then
@@ -470,24 +568,30 @@ if [ "$MODE" = "gui" ]; then
     echo "      Temporary app will be removed when the GUI exits."
     GUI_RC=0
     "$STAGED_BIN" || GUI_RC=$?
+    cleanup
+    if [ "$GUI_RC" -eq 0 ] && [ "$CLEANUP_FAILED" -ne 0 ]; then
+        exit 1
+    fi
     exit "$GUI_RC"
 fi
 
-# 5. Run dry-run first (saves full output to USB logs/).
+# 5. Run dry-run first (always captures to per-invocation temp log and mirrors
+#    to USB logs/ when writable).
 echo
 echo "[4/4] Running remove-macos --dry-run..."
 EXTRA_ARGS=""
 DRYRUN_RC=0
-run_logged "$DRYRUN_LOG" \
+run_logged "$DRYRUN_TMP_LOG" "$DRYRUN_LOG" \
     "$STAGED_BIN" --aura-command remove-macos --dry-run --accept-recovery-lockout-risk || DRYRUN_RC=$?
+DRYRUN_SAVED_LOG="$RUN_LOG_SAVED_PATH"
 
 if [ "$DRYRUN_RC" -ne 0 ]; then
-    if file_contains "$DRYRUN_LOG" "FileVault recovery record" ||
-       file_contains "$DRYRUN_LOG" "recovery record" ||
-       file_contains "$DRYRUN_LOG" "PersonalRecovery" ||
-       file_contains "$DRYRUN_LOG" "iCloudRecovery" ||
-       file_contains "$DRYRUN_LOG" "recovery key" ||
-       file_contains "$DRYRUN_LOG" "accept-missing-recovery-key"; then
+    if file_contains "$DRYRUN_TMP_LOG" "FileVault recovery record" ||
+       file_contains "$DRYRUN_TMP_LOG" "recovery record" ||
+       file_contains "$DRYRUN_TMP_LOG" "PersonalRecovery" ||
+       file_contains "$DRYRUN_TMP_LOG" "iCloudRecovery" ||
+       file_contains "$DRYRUN_TMP_LOG" "recovery key" ||
+       file_contains "$DRYRUN_TMP_LOG" "accept-missing-recovery-key"; then
         echo
         echo "================================================================"
         echo "  WARNING (aurora-installer #423 / DFU Lockout Risk)"
@@ -500,27 +604,36 @@ if [ "$DRYRUN_RC" -ne 0 ]; then
         if ask_yes_no "Retry dry-run WITH --accept-missing-recovery-key?"; then
             EXTRA_ARGS="--accept-missing-recovery-key"
             DRYRUN_RC=0
-            run_logged "$DRYRUN_LOG" \
+            run_logged "$DRYRUN_TMP_LOG" "$DRYRUN_LOG" \
                 "$STAGED_BIN" --aura-command remove-macos --dry-run \
                 --accept-recovery-lockout-risk --accept-missing-recovery-key || DRYRUN_RC=$?
+            DRYRUN_SAVED_LOG="$RUN_LOG_SAVED_PATH"
         else
-            echo "Aborted safely. Nothing was modified. Log: $DRYRUN_LOG"
+            [ "$DRYRUN_SAVED_LOG" = "$DRYRUN_TMP_LOG" ] && KEEP_DRYRUN_TMP_LOG=1
+            [ -n "$PF_TMP_LOG" ] && KEEP_PF_TMP_LOG=1
+            echo "Aborted safely. Nothing was modified. Log: $DRYRUN_SAVED_LOG"
             exit "$DRYRUN_RC"
         fi
     fi
 fi
 
 if [ "$DRYRUN_RC" -ne 0 ]; then
-    echo
+    [ "$DRYRUN_SAVED_LOG" = "$DRYRUN_TMP_LOG" ] && KEEP_DRYRUN_TMP_LOG=1
+    [ -n "$PF_TMP_LOG" ] && KEEP_PF_TMP_LOG=1
+    echo >&2
     echo "ERROR: dry-run failed (exit $DRYRUN_RC). Nothing was deleted." >&2
-    echo "       Review: $DRYRUN_LOG" >&2
+    echo "       Review: $DRYRUN_SAVED_LOG" >&2
     exit "$DRYRUN_RC"
 fi
 
+[ "$DRYRUN_SAVED_LOG" = "$DRYRUN_TMP_LOG" ] && KEEP_DRYRUN_TMP_LOG=1
+[ -n "$PF_TMP_LOG" ] && KEEP_PF_TMP_LOG=1
+
 echo
 echo "Dry-run PASSED cleanly. Review the plan above before continuing."
-echo "Preflight log: $PREFLIGHT_LOG"
-echo "Dry-run log:   $DRYRUN_LOG"
+echo "Preflight log: $PF_ACTIVE_LOG"
+echo "Dry-run log:   $DRYRUN_SAVED_LOG"
+echo "Note: live remove-macos runs directly on this terminal (not captured to USB logs/) for interactive password entry."
 echo
 if ! ask_yes_no "Proceed to remove macOS now?"; then
     echo "Aborted safely by user. Nothing was modified."
@@ -542,6 +655,10 @@ fi
 
 # Clean up staged app and flush USB logs before offering reboot into Fedora.
 cleanup
+if [ "$CLEANUP_FAILED" -ne 0 ]; then
+    echo "ERROR: post-execution cleanup was incomplete; see warnings above." >&2
+    exit 1
+fi
 if command -v sync >/dev/null 2>&1; then
     sync 2>/dev/null || true
 fi

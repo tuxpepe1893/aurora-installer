@@ -159,6 +159,7 @@ plist_extract_stdin() {
 
 TMP_BASE="${TMPDIR:-/tmp}/j715-preflight.$$"
 TMP_INFO="${TMP_BASE}.info.plist"
+TMP_DATA_INFO="${TMP_BASE}.datainfo.plist"
 TMP_APFS="${TMP_BASE}.apfs.plist"
 TMP_USERS="${TMP_BASE}.users.plist"
 TMP_NVRAM="${TMP_BASE}.nvram.plist"
@@ -166,7 +167,7 @@ TMP_HW="${TMP_BASE}.hw.xml"
 TMP_OUT="${TMP_BASE}.out.txt"
 # shellcheck disable=SC2329  # invoked via trap
 cleanup() {
-    rm -f "$TMP_INFO" "$TMP_APFS" "$TMP_USERS" "$TMP_NVRAM" "$TMP_HW" "$TMP_OUT"
+    rm -f "$TMP_INFO" "$TMP_DATA_INFO" "$TMP_APFS" "$TMP_USERS" "$TMP_NVRAM" "$TMP_HW" "$TMP_OUT"
 }
 trap cleanup EXIT
 
@@ -218,6 +219,7 @@ ACCOUNT_PHASE=""
 ACCOUNT_USER=""
 ACCOUNT_GROUP=""
 GROUP_MISMATCH=0
+DATA_BINDING_FAILED=0
 say ""
 say "== Target installation discovery"
 if [ -n "$SYS" ] && [ -d "$SYS" ]; then
@@ -272,8 +274,37 @@ say "  container: ${CONTAINER:-unknown}"
 say "  volume group: ${GROUP:-unknown}"
 say "  configured recovery owner: ${ACCOUNT_USER:-unknown} (uid=${EXPECTED_OWNER_UID:-unbound}, phase=${ACCOUNT_PHASE:-unknown})"
 
-if [ -z "$DATA_TARGET" ] && [ -n "$CONTAINER" ] && [ "$HAVE_DISKUTIL" -eq 1 ] && [ "$HAVE_PLUTIL" -eq 1 ]; then
-    if diskutil apfs list -plist "$CONTAINER" > "$TMP_APFS" 2>/dev/null && [ -s "$TMP_APFS" ]; then
+# Verify any configured/provided DATA_TARGET against the installation's container
+# and volume group via `diskutil info -plist` (matching RecoveryActions.swift).
+if [ -n "$DATA_TARGET" ] && { [ -n "$CONTAINER" ] || [ -n "$GROUP" ]; } && \
+   [ "$HAVE_DISKUTIL" -eq 1 ] && [ "$HAVE_PLUTIL" -eq 1 ]; then
+    if diskutil info -plist "$DATA_TARGET" > "$TMP_DATA_INFO" 2>/dev/null && [ -s "$TMP_DATA_INFO" ]; then
+        d_container=$(plist_extract_stdin "$TMP_DATA_INFO" "APFSContainerReference" string || true)
+        d_group=$(plist_extract_stdin "$TMP_DATA_INFO" "APFSVolumeGroupID" string || true)
+        if [ -n "$d_group" ]; then
+            d_group=$(upper_uuid "$d_group")
+        fi
+        if { [ -n "$CONTAINER" ] && [ "$d_container" != "$CONTAINER" ]; } || \
+           { [ -n "$GROUP" ] && [ "$d_group" != "$GROUP" ]; }; then
+            DATA_BINDING_FAILED=1
+            say "  FAIL: Data volume $DATA_TARGET failed container/group binding (got container=${d_container:-unknown}, group=${d_group:-unknown}; expected container=${CONTAINER:-any}, group=${GROUP:-any})"
+            DATA_TARGET=""
+        fi
+    else
+        DATA_BINDING_FAILED=1
+        say "  FAIL: diskutil info -plist $DATA_TARGET failed; cannot verify Data volume container/group binding"
+        DATA_TARGET=""
+    fi
+fi
+
+# Fallback Data volume discovery via `diskutil apfs list -plist` + per-candidate
+# `diskutil info -plist` (real macOS `apfs list -plist` omits APFSVolumeGroupID
+# on volume rows, so each Data candidate is verified through `diskutil info`).
+if [ -z "$DATA_TARGET" ] && [ "$DATA_BINDING_FAILED" -eq 0 ] && [ -n "$CONTAINER" ] && \
+   [ "$HAVE_DISKUTIL" -eq 1 ] && [ "$HAVE_PLUTIL" -eq 1 ]; then
+    if [ -z "$GROUP" ] || ! is_uuid "$GROUP"; then
+        say "  FAIL: cannot bind Data volume in $CONTAINER without a valid volume group UUID"
+    elif diskutil apfs list -plist "$CONTAINER" > "$TMP_APFS" 2>/dev/null && [ -s "$TMP_APFS" ]; then
         vol_count=$(plist_extract_stdin "$TMP_APFS" "Containers.0.Volumes" array || echo 0)
         case "$vol_count" in
             [0-9]|[0-9][0-9])
@@ -281,15 +312,30 @@ if [ -z "$DATA_TARGET" ] && [ -n "$CONTAINER" ] && [ "$HAVE_DISKUTIL" -eq 1 ] &&
                 matched_data_uuid=""
                 i=0
                 while [ "$i" -lt "$vol_count" ]; do
-                    role=$(plist_extract_stdin "$TMP_APFS" "Containers.0.Volumes.$i.Roles.0" string || true)
-                    if [ "$role" = "Data" ]; then
-                        v_group=$(plist_extract_stdin "$TMP_APFS" "Containers.0.Volumes.$i.APFSVolumeGroupID" string || true)
-                        if [ -n "$v_group" ]; then
-                            v_group=$(upper_uuid "$v_group")
-                        fi
-                        if [ -z "$GROUP" ] || [ -z "$v_group" ] || [ "$v_group" = "$GROUP" ]; then
-                            v_uuid=$(plist_extract_stdin "$TMP_APFS" "Containers.0.Volumes.$i.APFSVolumeUUID" string || true)
-                            if [ -n "$v_uuid" ]; then
+                    role_count=$(plist_extract_stdin "$TMP_APFS" "Containers.0.Volumes.$i.Roles" array || echo 0)
+                    is_data_role=0
+                    case "$role_count" in
+                        [0-9]|[0-9][0-9])
+                            r=0
+                            while [ "$r" -lt "$role_count" ]; do
+                                r_val=$(plist_extract_stdin "$TMP_APFS" "Containers.0.Volumes.$i.Roles.$r" string || true)
+                                if [ "$r_val" = "Data" ]; then
+                                    is_data_role=1
+                                    break
+                                fi
+                                r=$((r + 1))
+                            done
+                            ;;
+                    esac
+                    if [ "$is_data_role" -eq 1 ]; then
+                        v_uuid=$(plist_extract_stdin "$TMP_APFS" "Containers.0.Volumes.$i.APFSVolumeUUID" string || true)
+                        if [ -n "$v_uuid" ] && diskutil info -plist "$v_uuid" > "$TMP_DATA_INFO" 2>/dev/null && [ -s "$TMP_DATA_INFO" ]; then
+                            d_container=$(plist_extract_stdin "$TMP_DATA_INFO" "APFSContainerReference" string || true)
+                            d_group=$(plist_extract_stdin "$TMP_DATA_INFO" "APFSVolumeGroupID" string || true)
+                            if [ -n "$d_group" ]; then
+                                d_group=$(upper_uuid "$d_group")
+                            fi
+                            if [ "$d_container" = "$CONTAINER" ] && [ "$d_group" = "$GROUP" ]; then
                                 matched_data_uuid=$(upper_uuid "$v_uuid")
                                 data_match_count=$((data_match_count + 1))
                             fi
@@ -300,7 +346,9 @@ if [ -z "$DATA_TARGET" ] && [ -n "$CONTAINER" ] && [ "$HAVE_DISKUTIL" -eq 1 ] &&
                 if [ "$data_match_count" -eq 1 ]; then
                     DATA_TARGET="$matched_data_uuid"
                 elif [ "$data_match_count" -gt 1 ]; then
-                    say "  FAIL: ambiguous Data volumes ($data_match_count matched in $CONTAINER for group ${GROUP:-any}); pass --data"
+                    say "  FAIL: ambiguous Data volumes ($data_match_count matched in $CONTAINER for group $GROUP); pass --data"
+                else
+                    say "  FAIL: no Data volume in $CONTAINER matched volume group $GROUP"
                 fi
                 ;;
         esac
@@ -395,20 +443,28 @@ else
             done
             if [ "$GROUP_MISMATCH" -eq 1 ]; then
                 say "  FAIL: account-target.json groupUUID ($ACCOUNT_GROUP) does not match system volume group ($GROUP)"
-            elif [ -n "$ACCOUNT_PHASE" ] && [ "$ACCOUNT_PHASE" != "finalized" ]; then
-                say "  FAIL: configured recovery account phase is '$ACCOUNT_PHASE' (must be 'finalized')"
-            elif [ -n "$EXPECTED_OWNER_UID" ]; then
-                if [ "$matched_owner_count" -ge 1 ]; then
+            elif [ -n "$SYS" ]; then
+                if [ ! -d "$SYS" ]; then
+                    say "  FAIL: system volume not found: $SYS"
+                elif [ ! -f "$SYS/Aurora/Recovery/account-target.json" ]; then
+                    say "  FAIL: missing recovery account record ($SYS/Aurora/Recovery/account-target.json)"
+                elif [ -z "$ACCOUNT_GROUP" ] || ! is_uuid "$ACCOUNT_GROUP"; then
+                    say "  FAIL: account-target.json at $SYS is missing a valid target.groupUUID"
+                elif [ "$ACCOUNT_PHASE" != "finalized" ]; then
+                    say "  FAIL: configured recovery account phase is '${ACCOUNT_PHASE:-missing}' (must be 'finalized')"
+                elif [ -z "$EXPECTED_OWNER_UID" ] || ! is_uuid "$EXPECTED_OWNER_UID" || [ "$EXPECTED_OWNER_UID" = "00000000-0000-0000-0000-000000000000" ]; then
+                    say "  FAIL: account-target.json at $SYS is missing a valid generatedUID"
+                elif [ "$matched_owner_count" -eq 1 ]; then
                     STATUS_OWNER="PASS"
                     say "  PASS: configured recovery account ($EXPECTED_OWNER_UID) is LocalOpenDirectory VolumeOwner"
+                elif [ "$matched_owner_count" -gt 1 ]; then
+                    say "  FAIL: duplicate APFS user records for configured recovery account ($EXPECTED_OWNER_UID)"
                 else
                     say "  FAIL: configured recovery account ($EXPECTED_OWNER_UID) is NOT a LocalOpenDirectory VolumeOwner on $DATA_TARGET (other local owners=$local_owner_count)"
                 fi
-            elif [ -n "$SYS" ] && [ -f "$SYS/Aurora/Recovery/account-target.json" ]; then
-                say "  FAIL: account-target.json at $SYS is missing a valid generatedUID"
             elif [ "$local_owner_count" -ge 1 ]; then
                 STATUS_OWNER="PASS"
-                say "  PASS: LocalOpenDirectory VolumeOwner present ($local_owner_count; unbound --data mode)"
+                say "  PASS: LocalOpenDirectory VolumeOwner present ($local_owner_count; unbound --data diagnostic mode)"
             else
                 say "  FAIL: no LocalOpenDirectory user with VolumeOwner=true on $DATA_TARGET"
             fi
@@ -552,5 +608,11 @@ if [ "$STATUS_1TR" = "PASS" ] && [ "$STATUS_OWNER" = "PASS" ] && \
     exit 0
 fi
 
-say "  RESULT: BLOCKED (see FAIL items above; issue #423 applies if FileVault PRK is missing)"
+if [ "$STATUS_1TR" = "PASS" ] && [ "$STATUS_OWNER" = "PASS" ] && \
+   [ "$STATUS_FMM" = "PASS" ] && [ "$STATUS_PRK" = "FAIL" ]; then
+    say "  RESULT: BLOCKED (missing FileVault PRK / iCloudRecovery only; issue #423 applies)"
+    exit 10
+fi
+
+say "  RESULT: BLOCKED (see FAIL items above; mandatory safety gate failed)"
 exit 1

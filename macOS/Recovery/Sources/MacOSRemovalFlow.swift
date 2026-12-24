@@ -49,6 +49,11 @@ final class MacOSRemovalFlow {
         withTitle: gate.canCreate ? "Create Recovery Account…" : "Finish Recovery Account…")
       alert.addButton(withTitle: "Cancel")
       if alert.runModal() == .alertFirstButtonReturn { openAccountSetup() }
+    case .failure(let error as MacOSRemovalIncompleteFailure):
+      running = false
+      InstallerLog.shared.append(
+        "Remove macOS incomplete: " + error.localizedDescription, level: .error)
+      inform("macOS removal incomplete — do not restart", error.localizedDescription)
     case .failure(let error):
       running = false
       InstallerLog.shared.append(

@@ -362,16 +362,24 @@ extension RecoveryActions {
         "/usr/sbin/diskutil", ["apfs", "deleteContainer", plan.partition.uuid],
         timeout: 600)
     } catch {
-      let now = try readWholeDisk()
-      if (try? MacOSRemoval.requireUnchanged(plan, now: now, installation: installation)) != nil {
+      let deleteError = error.localizedDescription
+      let unchanged: Bool
+      do {
+        let now = try readWholeDisk()
+        try MacOSRemoval.requireUnchanged(plan, now: now, installation: installation)
+        unchanged = true
+      } catch {
+        unchanged = false
+      }
+      if unchanged {
         try FileManager.default.removeItem(at: wholeDiskJournal)
         throw RecoveryFailure(
           message:
-            "diskutil couldn’t delete macOS (\(error.localizedDescription)). Nothing was changed.")
+            "diskutil couldn’t delete macOS (\(deleteError)). Nothing was changed.")
       }
       throw MacOSRemovalIncompleteFailure(
         message:
-          "diskutil stopped part way (\(error.localizedDescription)). Don’t restart: run `sh /Volumes/AURORA1TR/go` (or `aura remove-macos`) again to check the disk, and save Window → Installer Log (or inspect /Volumes/AURORA1TR/logs/)."
+          "diskutil stopped part way (\(deleteError)). Don’t restart: run `sh /Volumes/AURORA1TR/go` (or `aura remove-macos`) again to check the disk, and save Window → Installer Log (or Terminal output)."
       )
     }
     do {
@@ -380,14 +388,14 @@ extension RecoveryActions {
       // Apply the same startup-volume and gap checks on the first run and resume.
       try check(
         try MacOSRemoval.resume(journal: journal, installation: installation, now: after) == .finish,
-        "The removal could not be verified. Don’t restart. Save Window → Installer Log (or inspect /Volumes/AURORA1TR/logs/).")
+        "The removal could not be verified. Don’t restart. Save Window → Installer Log (or Terminal output).")
       try publishWholeDiskClaim(journal, bootMode: installation.bootMode)
     } catch let incomplete as MacOSRemovalIncompleteFailure {
       throw incomplete
     } catch {
       throw MacOSRemovalIncompleteFailure(
         message:
-          "macOS deletion already started, but post-deletion verification or EFI handoff failed (\(error.localizedDescription)). Don’t restart: re-run `sh /Volumes/AURORA1TR/go` (or `aura remove-macos`) to check or complete the handoff, and save Window → Installer Log (or inspect /Volumes/AURORA1TR/logs/)."
+          "macOS deletion already started, but post-deletion verification or EFI handoff failed (\(error.localizedDescription)). Don’t restart: re-run `sh /Volumes/AURORA1TR/go` (or `aura remove-macos`) to check or complete the handoff, and save Window → Installer Log (or Terminal output)."
       )
     }
     InstallerLog.shared.append("macOS was removed; every kept partition verified.")
@@ -467,20 +475,39 @@ extension RecoveryActions {
       }
       journal = object
     } catch {
-      throw RecoveryFailure(
+      throw MacOSRemovalIncompleteFailure(
         message:
-          "The macOS removal record is unreadable (\(error.localizedDescription)). Nothing was changed; save Window → Installer Log (or inspect /Volumes/AURORA1TR/logs/) and ask for help."
+          "The macOS removal record is unreadable (\(error.localizedDescription)). Do not assume macOS survived untouched: inspect the disk layout, save Window → Installer Log (or Terminal output), and ask for help."
       )
     }
-    let outcome = try MacOSRemoval.resume(
-      journal: journal, installation: installation, now: try readWholeDisk())
+    let now: WholeDiskLayout
+    do {
+      now = try readWholeDisk()
+    } catch {
+      throw MacOSRemovalIncompleteFailure(
+        message:
+          "An earlier macOS removal record exists, and the disk couldn’t be read (\(error.localizedDescription)). Don’t restart: inspect the disk layout and save Window → Installer Log (or Terminal output)."
+      )
+    }
+    let outcome: MacOSRemoval.Resume
+    do {
+      outcome = try MacOSRemoval.resume(journal: journal, installation: installation, now: now)
+    } catch {
+      throw MacOSRemovalIncompleteFailure(message: error.localizedDescription)
+    }
     if outcome == .complete {
-      let espURL = try esp()
-      let removedObj = readJSONObject(at: espURL.appendingPathComponent(claimRecordPath))
-      let claimedObj = readJSONObject(
-        at: espURL.appendingPathComponent("aurora/whole-disk/claimed.json"))
-      try MacOSRemoval.verifyCompletedHandoffReceipt(
-        journal: journal, removedRecord: removedObj, claimedRecord: claimedObj)
+      do {
+        let espURL = try esp()
+        let removedObj = readJSONObject(at: espURL.appendingPathComponent(claimRecordPath))
+        let claimedObj = readJSONObject(
+          at: espURL.appendingPathComponent("aurora/whole-disk/claimed.json"))
+        try MacOSRemoval.verifyCompletedHandoffReceipt(
+          journal: journal, removedRecord: removedObj, claimedRecord: claimedObj)
+      } catch let incomplete as MacOSRemovalIncompleteFailure {
+        throw incomplete
+      } catch {
+        throw MacOSRemovalIncompleteFailure(message: error.localizedDescription)
+      }
     }
     return try outcome.apply(
       dryRun: dryRun,
@@ -489,7 +516,16 @@ extension RecoveryActions {
         InstallerLog.shared.append("Removing macOS: the earlier attempt never started deleting.")
       },
       publishClaim: {
-        try publishWholeDiskClaim(journal, bootMode: installation.bootMode)
+        do {
+          try publishWholeDiskClaim(journal, bootMode: installation.bootMode)
+        } catch let incomplete as MacOSRemovalIncompleteFailure {
+          throw incomplete
+        } catch {
+          throw MacOSRemovalIncompleteFailure(
+            message:
+              "macOS is already gone, but publishing the EFI handoff record failed (\(error.localizedDescription)). Don’t restart: inspect the EFI partition, re-run `sh /Volumes/AURORA1TR/go` (or `aura remove-macos`), and save Window → Installer Log (or Terminal output)."
+          )
+        }
       })
   }
 }

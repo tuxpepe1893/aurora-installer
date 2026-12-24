@@ -801,26 +801,60 @@ import Foundation
     let matchingRemoved = MacOSRemoval.linuxRecord(roundTrip, bootMode: .dualBoot)
     try MacOSRemoval.verifyCompletedHandoffReceipt(
       journal: complete, removedRecord: matchingRemoved, claimedRecord: nil)
+    // Intermediate claimed.json is valid ONLY while full matching removed.json is still present.
+    try MacOSRemoval.verifyCompletedHandoffReceipt(
+      journal: complete, removedRecord: matchingRemoved,
+      claimedRecord: ["schema": 1, "phase": "moved-root", "removedPartitionUUID": macStore, "espUUID": esp])
+    // Standalone claimed.json is valid ONLY for terminal phase == "claimed" with schema 1 and matching UUIDs.
     try MacOSRemoval.verifyCompletedHandoffReceipt(
       journal: complete, removedRecord: nil,
-      claimedRecord: ["phase": "claimed", "removedPartitionUUID": macStore, "espUUID": esp])
-    try MacOSRemoval.verifyCompletedHandoffReceipt(
-      journal: complete, removedRecord: nil,
-      claimedRecord: ["phase": "root-shrunk", "removedPartitionUUID": macStore])
-    refused("no matching aurora/whole-disk/removed.json or claimed.json receipt") {
+      claimedRecord: ["schema": 1, "phase": "claimed", "removedPartitionUUID": macStore, "espUUID": esp])
+    refused("no matching aurora/whole-disk/removed.json or terminal claimed.json receipt") {
       try MacOSRemoval.verifyCompletedHandoffReceipt(
         journal: complete, removedRecord: nil, claimedRecord: nil)
     }
-    var wrongRemoved = matchingRemoved
-    wrongRemoved["removedPartitionUUID"] = boot
-    refused("no matching aurora/whole-disk/removed.json or claimed.json receipt") {
+    // Truncated 4-field removed.json missing mandatory store/container UUIDs or extents MUST refuse.
+    refused("no matching aurora/whole-disk/removed.json or terminal claimed.json receipt") {
       try MacOSRemoval.verifyCompletedHandoffReceipt(
-        journal: complete, removedRecord: wrongRemoved, claimedRecord: nil)
+        journal: complete,
+        removedRecord: [
+          "schema": 1, "phase": "removed", "removedPartitionUUID": macStore, "espUUID": esp,
+        ],
+        claimedRecord: nil)
     }
-    refused("no matching aurora/whole-disk/removed.json or claimed.json receipt") {
-      try MacOSRemoval.verifyCompletedHandoffReceipt(
-        journal: complete, removedRecord: nil,
-        claimedRecord: ["phase": "moving-boot", "removedPartitionUUID": macStore])
+    for key in [
+      "removedPartitionUUID", "removedContainerUUID", "installationStoreUUID", "espUUID",
+      "removedOffset", "removedSize", "freeOffset", "freeSize",
+    ] {
+      var badRemoved = matchingRemoved
+      badRemoved[key] = (badRemoved[key] is String) ? boot : UInt64(4096)
+      refused("no matching aurora/whole-disk/removed.json or terminal claimed.json receipt") {
+        try MacOSRemoval.verifyCompletedHandoffReceipt(
+          journal: complete, removedRecord: badRemoved, claimedRecord: nil)
+      }
+    }
+    // Standalone intermediate claimed.json phases (without removed.json) MUST refuse.
+    for intermediatePhase in ["root-shrunk", "moved-root", "moving-boot", "moving-root"] {
+      refused("no matching aurora/whole-disk/removed.json or terminal claimed.json receipt") {
+        try MacOSRemoval.verifyCompletedHandoffReceipt(
+          journal: complete, removedRecord: nil,
+          claimedRecord: [
+            "schema": 1, "phase": intermediatePhase, "removedPartitionUUID": macStore,
+            "espUUID": esp,
+          ])
+      }
+    }
+    // Standalone terminal claimed.json missing schema, boolean schema, or missing espUUID MUST refuse.
+    for badClaimed: [String: Any] in [
+      ["phase": "claimed", "removedPartitionUUID": macStore, "espUUID": esp],
+      ["schema": true, "phase": "claimed", "removedPartitionUUID": macStore, "espUUID": esp],
+      ["schema": 1, "phase": "claimed", "removedPartitionUUID": macStore],
+      ["schema": 1, "phase": "claimed", "removedPartitionUUID": macStore, "espUUID": boot],
+    ] {
+      refused("no matching aurora/whole-disk/removed.json or terminal claimed.json receipt") {
+        try MacOSRemoval.verifyCompletedHandoffReceipt(
+          journal: complete, removedRecord: nil, claimedRecord: badClaimed)
+      }
     }
     try checkRetainedRecovery(before, after, plan, roundTrip)
     for outcome in [notStarted, finish, done] {
