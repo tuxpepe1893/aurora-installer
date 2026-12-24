@@ -8,6 +8,7 @@ import AppKit
 final class MacOSRemovalFlow {
   private(set) var running = false
   private(set) var incomplete = false
+  private(set) var stateGeneration: UInt64 = 0
   /// Notifies the installer model whenever removal starts, finishes, or stops
   /// in an incomplete state so Restart/Quit stay interlocked.
   var onStateChange: ((_ running: Bool, _ incomplete: Bool) -> Void)?
@@ -15,14 +16,17 @@ final class MacOSRemovalFlow {
   var canOpenAccountSetup: () -> Bool = { false }
   var openAccountSetup: () -> Void = {}
 
-  func syncIncompleteState(_ incomplete: Bool) {
-    guard !running else { return }
+  /// Applies the asynchronous launch-time interlock refresh ONLY if no removal
+  /// has started or updated state since `generation` was captured (R5-05).
+  func applyLaunchRefresh(_ incomplete: Bool, ifGenerationMatches generation: UInt64) {
+    guard !running, stateGeneration == generation else { return }
     updateState(running: false, incomplete: incomplete)
   }
 
   private func updateState(running: Bool, incomplete: Bool) {
     self.running = running
     self.incomplete = incomplete
+    self.stateGeneration &+= 1
     onStateChange?(running, incomplete)
   }
 
@@ -121,7 +125,8 @@ final class MacOSRemovalFlow {
     phrase.stringValue = ""
     secret.stringValue = ""
     guard response == .alertSecondButtonReturn else {
-      updateState(running: false, incomplete: incomplete)
+      let hasJournal = RecoveryActions.hasJournalEntryOrLookupError()
+      updateState(running: false, incomplete: hasJournal)
       InstallerLog.shared.append("Remove macOS: cancelled. Nothing was changed.")
       return
     }

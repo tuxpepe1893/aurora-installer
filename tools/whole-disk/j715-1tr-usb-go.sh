@@ -131,8 +131,9 @@ file_contains() {
     return 1
 }
 
-# Compare two small files for byte equality. Uses `cmp -s` when available
-# (binary/NUL-safe), falling back to a byte-size + line comparison when absent.
+# Compare two small files for exact byte equality (binary/NUL-safe).
+# Prefers `cmp -s`, then macOS `md5 -q`, then POSIX `cksum`; fails closed if
+# no byte-safe comparator is available (never accepts NUL-blind line reads).
 files_identical() {
     _fi_a="$1"
     _fi_b="$2"
@@ -141,27 +142,19 @@ files_identical() {
         cmp -s "$_fi_a" "$_fi_b"
         return $?
     fi
-    if command -v wc >/dev/null 2>&1; then
-        _fi_sa="$(wc -c < "$_fi_a" 2>/dev/null || echo x)"
-        _fi_sb="$(wc -c < "$_fi_b" 2>/dev/null || echo y)"
-        [ "$_fi_sa" = "$_fi_sb" ] || return 1
+    if command -v md5 >/dev/null 2>&1; then
+        _fi_ha="$(md5 -q "$_fi_a" 2>/dev/null || true)"
+        _fi_hb="$(md5 -q "$_fi_b" 2>/dev/null || true)"
+        [ -n "$_fi_ha" ] && [ "$_fi_ha" = "$_fi_hb" ]
+        return $?
     fi
-    _fi_la=""
-    _fi_lb=""
-    exec 7<"$_fi_a" 8<"$_fi_b"
-    while true; do
-        _fi_ra=0
-        _fi_rb=0
-        IFS= read -r _fi_la <&7 || _fi_ra=1
-        IFS= read -r _fi_lb <&8 || _fi_rb=1
-        if [ "$_fi_ra" -ne "$_fi_rb" ] || [ "$_fi_la" != "$_fi_lb" ]; then
-            exec 7<&- 8<&-
-            return 1
-        fi
-        [ "$_fi_ra" -eq 0 ] || break
-    done
-    exec 7<&- 8<&-
-    return 0
+    if command -v cksum >/dev/null 2>&1; then
+        _fi_ca="$(cksum < "$_fi_a" 2>/dev/null || true)"
+        _fi_cb="$(cksum < "$_fi_b" 2>/dev/null || true)"
+        [ -n "$_fi_ca" ] && [ "$_fi_ca" = "$_fi_cb" ]
+        return $?
+    fi
+    return 1
 }
 
 # Atomically restore <stub>/aura from its durable sibling backup on $STUB_VOL
@@ -508,10 +501,14 @@ PF_ACTIVE_LOG="$PF_TMP_LOG"
 bash "$PREFLIGHT_SCRIPT" --volume "$STUB_VOL" --log "$PF_TMP_LOG" || PREFLIGHT_RC=$?
 PF_LOG_PARTIAL=0
 if [ -r "$PF_TMP_LOG" ]; then
-    if file_contains "$PF_TMP_LOG" "Diagnostic log saved at (partial"; then
+    if file_contains "$PF_TMP_LOG" "Diagnostic log saved at (partial" ||
+       ! file_contains "$PF_TMP_LOG" "== PREFLIGHT LOG COMPLETE"; then
         PF_LOG_PARTIAL=1
     fi
-    if [ -d "$LOGS_DIR" ] && [ -w "$LOGS_DIR" ] && cp "$PF_TMP_LOG" "$PREFLIGHT_LOG" 2>/dev/null && [ -s "$PREFLIGHT_LOG" ]; then
+    if [ -d "$LOGS_DIR" ] && [ -w "$LOGS_DIR" ] &&
+       cp "$PF_TMP_LOG" "$PREFLIGHT_LOG" 2>/dev/null &&
+       [ -s "$PREFLIGHT_LOG" ] &&
+       files_identical "$PF_TMP_LOG" "$PREFLIGHT_LOG"; then
         PF_ACTIVE_LOG="$PREFLIGHT_LOG"
         sync 2>/dev/null || true
     else
@@ -636,16 +633,30 @@ fi
 echo "Staged app:      $STAGED_APP"
 
 if [ "$MODE" = "gui" ]; then
-    # Back up existing <stub>/aura wrapper as a durable sibling on $STUB_VOL
-    # BEFORE launching GUI (defense in depth alongside AURORA_SKIP_INSTALL_COMMAND=1
-    # so <stub>/aura is neither overwritten nor backed up only in volatile /tmp).
+    # Back up existing <stub>/aura wrapper as a uniquely reserved durable sibling
+    # on $STUB_VOL BEFORE launching GUI (never colliding on PID reuse — R5-18;
+    # defense in depth alongside AURORA_SKIP_INSTALL_COMMAND=1).
     AURA_ORIG_PATH="${STUB_VOL}/aura"
     if [ -f "$AURA_ORIG_PATH" ]; then
         AURA_EXISTED_ORIG=1
-        AURA_BACKUP="${STUB_VOL}/.aurora-go-orig-aura.$$"
-        if ! cp "$AURA_ORIG_PATH" "$AURA_BACKUP" || ! files_identical "$AURA_ORIG_PATH" "$AURA_BACKUP"; then
-            rm -f "$AURA_BACKUP" 2>/dev/null || true
-            echo "ERROR: failed to back up original $AURA_ORIG_PATH to $AURA_BACKUP; refusing to launch GUI." >&2
+        if command -v mktemp >/dev/null 2>&1; then
+            AURA_BACKUP="$(mktemp "${STUB_VOL}/.aurora-go-orig-aura.XXXXXX" 2>/dev/null || true)"
+        else
+            _ab_n=0
+            AURA_BACKUP=""
+            while [ "$_ab_n" -lt 100 ]; do
+                _ab_cand="${STUB_VOL}/.aurora-go-orig-aura.$$.${_ab_n}"
+                if (set -C; : > "$_ab_cand") 2>/dev/null; then
+                    AURA_BACKUP="$_ab_cand"
+                    break
+                fi
+                _ab_n=$((_ab_n + 1))
+            done
+        fi
+        if [ -z "$AURA_BACKUP" ] || ! cp "$AURA_ORIG_PATH" "$AURA_BACKUP" || ! files_identical "$AURA_ORIG_PATH" "$AURA_BACKUP"; then
+            [ -n "$AURA_BACKUP" ] && rm -f "$AURA_BACKUP" 2>/dev/null || true
+            AURA_BACKUP=""
+            echo "ERROR: failed to back up original $AURA_ORIG_PATH; refusing to launch GUI." >&2
             exit 1
         fi
         AURA_BACKUP_OK=1

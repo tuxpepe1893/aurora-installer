@@ -437,10 +437,43 @@ restore_fstab_swap_entry() {
             log "ERROR: $STATE_DIR/fstab.pre-reclaim checksum mismatch; refusing unverified backup."
             return 1
         fi
-        local saved_line=""
+        local saved_line="" tmp_fstab=""
         saved_line="$(grep -Em1 "^[[:space:]]*${swap_ere}[[:space:]]" "$STATE_DIR/fstab.pre-reclaim")"
         log "Re-adding saved $swapfile entry to $FSTAB from verified backup"
-        printf '%s\n' "$saved_line" >> "$FSTAB" || return 1
+        tmp_fstab="${FSTAB}.aurora-restore.$$"
+        if ! cp -p "$FSTAB" "$tmp_fstab"; then
+            rm -f "$tmp_fstab" 2>/dev/null || true
+            log "ERROR: Failed to stage candidate fstab $tmp_fstab."
+            return 1
+        fi
+        if ! "$PYTHON_BIN" -B - "$tmp_fstab" "$saved_line" <<'PY'
+import sys
+path, line = sys.argv[1], sys.argv[2]
+with open(path, "rb") as f:
+    data = f.read()
+if data and not data.endswith(b"\n"):
+    data += b"\n"
+data += (line + "\n").encode("utf-8")
+with open(path, "wb") as f:
+    f.write(data)
+PY
+        then
+            rm -f "$tmp_fstab" 2>/dev/null || true
+            log "ERROR: Failed to build candidate fstab $tmp_fstab."
+            return 1
+        fi
+        rc=0
+        active_cnt="$(grep -Ec "^[[:space:]]*${swap_ere}[[:space:]]" "$tmp_fstab" 2>/dev/null)" || rc=$?
+        if (( rc != 0 )) || [[ "$active_cnt" != "1" ]]; then
+            rm -f "$tmp_fstab" 2>/dev/null || true
+            log "ERROR: Candidate $tmp_fstab did not have strictly 1 active $swapfile entry (got ${active_cnt:-0}, rc=$rc)."
+            return 1
+        fi
+        if ! mv -f "$tmp_fstab" "$FSTAB"; then
+            rm -f "$tmp_fstab" 2>/dev/null || true
+            log "ERROR: Failed to atomically replace $FSTAB."
+            return 1
+        fi
         if command -v restorecon >/dev/null 2>&1; then
             restorecon -v "$FSTAB" >> "$LOG_FILE" 2>&1 || true
         fi
@@ -496,6 +529,21 @@ mirror_log_to_usb() {
     fi
 }
 
+read_sysctl_int() {
+    local key="$1" out=""
+    out="$(sysctl -n "$key" 2>/dev/null)" || return 1
+    out="${out%$'\n'}"
+    [[ "$out" =~ ^[0-9]+$ ]] || return 1
+    printf '%s\n' "$out"
+}
+
+swap_is_absent_from_proc() {
+    local swap_ere="$1" rc=0
+    [[ -r "$SWAPS_FILE" ]] || return 1
+    grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null || rc=$?
+    (( rc == 1 ))
+}
+
 remove_temp_boot_overrides() {
     local rc=0 need_sysctl_reload=0
     if [[ -e "$GROWFS_ROOT_DROPIN" ]]; then
@@ -536,10 +584,10 @@ remove_temp_boot_overrides() {
                 log "ERROR: $SYSCTL_PENDING_FLAG is missing a numeric original kernel.hung_task_panic value; cannot verify restore."
                 rc=1
             else
-                cur_hung="$(sysctl -n kernel.hung_task_panic 2>/dev/null | tr -d '[:space:]' || true)"
+                cur_hung="$(read_sysctl_int kernel.hung_task_panic || true)"
                 if ! [[ "$cur_hung" =~ ^[0-9]+$ ]] || [[ "$cur_hung" != "$expected_hung" ]]; then
                     sysctl -w "kernel.hung_task_panic=$expected_hung" >> "$LOG_FILE" 2>&1 || true
-                    cur_hung="$(sysctl -n kernel.hung_task_panic 2>/dev/null | tr -d '[:space:]' || true)"
+                    cur_hung="$(read_sysctl_int kernel.hung_task_panic || true)"
                     if ! [[ "$cur_hung" =~ ^[0-9]+$ ]] || [[ "$cur_hung" != "$expected_hung" ]]; then
                         log "ERROR: Live kernel.hung_task_panic='${cur_hung:-unreadable}' does not match original $expected_hung after sysctl restore."
                         rc=1
@@ -625,6 +673,13 @@ restore_swapfile() {
             if ! grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
                 log "ERROR: $swapfile is not active in $SWAPS_FILE after swapon; leaving $FSTAB swap entry disabled."
                 return 1
+            fi
+            if [[ "$was_active_orig" != "1" ]]; then
+                log "Deactivating originally inactive swapfile: swapoff $swapfile"
+                if ! swapoff "$swapfile" || ! swap_is_absent_from_proc "$swap_ere"; then
+                    log "ERROR: Failed to return originally inactive $swapfile to inactive state."
+                    return 1
+                fi
             fi
         fi
     else
@@ -774,7 +829,7 @@ main() {
     # Branch A: Boot 1 finished moving & shrinking Btrfs -> reboot once into Boot 2 encrypted move.
     if [[ "$esp_state" == "ROOT_SHRUNK" && "$move_active" == "inactive" && "$move_result" == "success" && "$claim_active" == "inactive" && "$claim_result" == "success" && "$grow_active" == "inactive" && "$grow_result" == "success" ]]; then
         local counter_file="$STATE_DIR/shrunk-reboot-count"
-        local count=0
+        local count=0 raw_cnt=""
         if [[ -e "$counter_file" ]]; then
             if [[ ! -f "$counter_file" || ! -r "$counter_file" ]]; then
                 log "ERROR: Anti-loop counter $counter_file is unreadable; refusing automatic reboot."
@@ -782,13 +837,21 @@ main() {
                 mirror_log_to_usb
                 exit 1
             fi
-            count="$(tr -d '[:space:]' < "$counter_file" 2>/dev/null || true)"
-            if ! [[ "$count" =~ ^[0-9]+$ ]]; then
-                log "ERROR: Anti-loop counter $counter_file is malformed ('$count'); refusing automatic reboot."
+            if ! raw_cnt="$(cat "$counter_file" 2>/dev/null; printf 'X')"; then
+                log "ERROR: Failed to read anti-loop counter $counter_file; refusing automatic reboot."
                 dump_diagnostics
                 mirror_log_to_usb
                 exit 1
             fi
+            raw_cnt="${raw_cnt%X}"
+            raw_cnt="${raw_cnt%$'\n'}"
+            if ! [[ "$raw_cnt" =~ ^[0-9]{1,9}$ ]]; then
+                log "ERROR: Anti-loop counter $counter_file is malformed ('$raw_cnt'); refusing automatic reboot."
+                dump_diagnostics
+                mirror_log_to_usb
+                exit 1
+            fi
+            count=$(( 10#$raw_cnt ))
         fi
         if (( count >= 1 )); then
             log "ERROR: Anti-loop protection triggered: shrunk-reboot-count=$count (>= 1) while still at ROOT_SHRUNK. Refusing automatic reboot."
@@ -974,6 +1037,21 @@ mirror_log_to_usb() {
     fi
 }
 
+read_sysctl_int() {
+    local key="$1" out=""
+    out="$(sysctl -n "$key" 2>/dev/null)" || return 1
+    out="${out%$'\n'}"
+    [[ "$out" =~ ^[0-9]+$ ]] || return 1
+    printf '%s\n' "$out"
+}
+
+swap_is_absent_from_proc() {
+    local swap_ere="$1" rc=0
+    [[ -r "$SWAPS_FILE" ]] || return 1
+    grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null || rc=$?
+    (( rc == 1 ))
+}
+
 remove_temp_boot_overrides() {
     local rc=0 need_sysctl_reload=0
     if [[ -e "$GROWFS_ROOT_DROPIN" ]]; then
@@ -1014,10 +1092,10 @@ remove_temp_boot_overrides() {
                 log "ERROR: $SYSCTL_PENDING_FLAG is missing a numeric original kernel.hung_task_panic value; cannot verify restore."
                 rc=1
             else
-                cur_hung="$(sysctl -n kernel.hung_task_panic 2>/dev/null | tr -d '[:space:]' || true)"
+                cur_hung="$(read_sysctl_int kernel.hung_task_panic || true)"
                 if ! [[ "$cur_hung" =~ ^[0-9]+$ ]] || [[ "$cur_hung" != "$expected_hung" ]]; then
                     sysctl -w "kernel.hung_task_panic=$expected_hung" >> "$LOG_FILE" 2>&1 || true
-                    cur_hung="$(sysctl -n kernel.hung_task_panic 2>/dev/null | tr -d '[:space:]' || true)"
+                    cur_hung="$(read_sysctl_int kernel.hung_task_panic || true)"
                     if ! [[ "$cur_hung" =~ ^[0-9]+$ ]] || [[ "$cur_hung" != "$expected_hung" ]]; then
                         log "ERROR: Live kernel.hung_task_panic='${cur_hung:-unreadable}' does not match original $expected_hung after sysctl restore."
                         rc=1
@@ -1364,10 +1442,43 @@ restore_fstab_swap_entry() {
             log "ERROR: $STATE_DIR/fstab.pre-reclaim checksum mismatch; refusing unverified backup."
             return 1
         fi
-        local saved_line=""
+        local saved_line="" tmp_fstab=""
         saved_line="$(grep -Em1 "^[[:space:]]*${swap_ere}[[:space:]]" "$STATE_DIR/fstab.pre-reclaim")"
         log "Re-adding saved $swapfile entry to $FSTAB from verified backup"
-        printf '%s\n' "$saved_line" >> "$FSTAB" || return 1
+        tmp_fstab="${FSTAB}.aurora-restore.$$"
+        if ! cp -p "$FSTAB" "$tmp_fstab"; then
+            rm -f "$tmp_fstab" 2>/dev/null || true
+            log "ERROR: Failed to stage candidate fstab $tmp_fstab."
+            return 1
+        fi
+        if ! "$PYTHON_BIN" -B - "$tmp_fstab" "$saved_line" <<'PY'
+import sys
+path, line = sys.argv[1], sys.argv[2]
+with open(path, "rb") as f:
+    data = f.read()
+if data and not data.endswith(b"\n"):
+    data += b"\n"
+data += (line + "\n").encode("utf-8")
+with open(path, "wb") as f:
+    f.write(data)
+PY
+        then
+            rm -f "$tmp_fstab" 2>/dev/null || true
+            log "ERROR: Failed to build candidate fstab $tmp_fstab."
+            return 1
+        fi
+        rc=0
+        active_cnt="$(grep -Ec "^[[:space:]]*${swap_ere}[[:space:]]" "$tmp_fstab" 2>/dev/null)" || rc=$?
+        if (( rc != 0 )) || [[ "$active_cnt" != "1" ]]; then
+            rm -f "$tmp_fstab" 2>/dev/null || true
+            log "ERROR: Candidate $tmp_fstab did not have strictly 1 active $swapfile entry (got ${active_cnt:-0}, rc=$rc)."
+            return 1
+        fi
+        if ! mv -f "$tmp_fstab" "$FSTAB"; then
+            rm -f "$tmp_fstab" 2>/dev/null || true
+            log "ERROR: Failed to atomically replace $FSTAB."
+            return 1
+        fi
         if command -v restorecon >/dev/null 2>&1; then
             restorecon -v "$FSTAB" >> "$LOG_FILE" 2>&1 || true
         fi
@@ -1574,14 +1685,24 @@ restore_swap_explicit() {
     local has_state_env=0
     local size_spec="24g"
     local expected_bytes="0"
-    local had_fstab="1"
+    local had_fstab="0"
     local state_was_removed="0"
-    local need_swap_restore=1
+    local state_was_active="0"
+    local need_swap_restore=0
     local state_move_was_enabled=0
     local state_claim_was_enabled=0
-    local state_created_exp=1
+    local state_created_exp=0
     local state_exp_esp=""
     local state_exp_rem=""
+    local swap_ere_check
+    swap_ere_check="$(escape_ere "$SWAPFILE")"
+    local has_step3_fstab_tag=0 has_step3_artifacts=0
+    if [[ -r "$FSTAB" ]] && grep -Eq "^[[:space:]]*# aurora-whole-disk-disabled:[[:space:]]*${swap_ere_check}[[:space:]]" "$FSTAB"; then
+        has_step3_fstab_tag=1
+    fi
+    if is_already_armed || [[ -f "$SBIN_DIR/aurora-j715-whole-disk-auto.sh" ]]; then
+        has_step3_artifacts=1
+    fi
     if [[ -r "$STATE_DIR/state.env" ]]; then
         has_state_env=1
         # shellcheck source=/dev/null
@@ -1590,14 +1711,19 @@ restore_swap_explicit() {
         expected_bytes="${SWAP_SIZE_BYTES:-0}"
         had_fstab="${SWAP_HAD_FSTAB_ENTRY:-0}"
         state_was_removed="${SWAP_WAS_REMOVED:-0}"
+        state_was_active="${SWAP_WAS_ACTIVE_ORIG:-0}"
         state_move_was_enabled="${MOVE_WAS_ENABLED:-0}"
         state_claim_was_enabled="${CLAIM_WAS_ENABLED:-0}"
-        state_created_exp="${CREATED_EXP_FLAG:-1}"
+        state_created_exp="${CREATED_EXP_FLAG:-0}"
         state_exp_esp="${EXPECTED_ESP_UUID:-}"
         state_exp_rem="${EXPECTED_REMOVED_UUID:-}"
-        if [[ "${SWAP_WAS_REMOVED:-0}" != "1" && "${SWAP_EXISTED_ORIG:-0}" != "1" && "${SWAP_WAS_ACTIVE_ORIG:-0}" != "1" && "$had_fstab" != "1" ]]; then
-            need_swap_restore=0
+        if [[ "$state_was_removed" == "1" || "${SWAP_EXISTED_ORIG:-0}" == "1" || "$state_was_active" == "1" || "$had_fstab" == "1" ]]; then
+            need_swap_restore=1
         fi
+    elif (( has_step3_fstab_tag == 1 )); then
+        need_swap_restore=1
+        had_fstab="1"
+        state_was_active="1"
     fi
 
     # Centralized fail-closed ESP receipt classification (R3-05, R3-13, R4-03).
@@ -1642,19 +1768,26 @@ restore_swap_explicit() {
         fi
     fi
 
+    # R5-09: Require positive Step-3 recovery evidence before mutating swapfile,
+    # services, or experimental flag; unarmed/completed cancel is a clean no-op.
+    if (( has_state_env == 0 && has_step3_artifacts == 0 && has_step3_fstab_tag == 0 )); then
+        echo "No Step 3 recovery state, Step-3 fstab marker, or Step-3 service artifacts found; nothing to restore or disarm."
+        return 0
+    fi
+
     LOG_ENABLED=1
 
     # Disarm unstarted or completed whole-disk services & temporary overrides,
-    # honoring persisted ownership flags during pre-Boot-1 cancellation (R3-10, R3-11).
+    # honoring persisted ownership flags during pre-Boot-1 cancellation (R3-10, R3-11, R5-09).
     local disarm_rc=0
-    if [[ -f "$ETC_DIR/whole-disk-experimental" || -f "$SYSTEMD_DIR/aurora-j715-whole-disk-auto.service" || -f "$SBIN_DIR/aurora-j715-whole-disk-auto.sh" || -f "$GROWFS_ROOT_DROPIN" || -f "$GROWFS_AT_DROPIN" || -f "$SYSCTL_DROPIN" || -f "$SYSCTL_PENDING_FLAG" || -f "$WATCHDOG_DROPIN" || -f "$STATE_DIR/state.env" ]]; then
+    if (( has_step3_artifacts == 1 )); then
         log "Disarming unstarted/completed whole-disk services and temporary overrides..."
         if [[ -e "$SYSTEMD_DIR/aurora-j715-whole-disk-auto.service" ]]; then
             systemctl disable aurora-j715-whole-disk-auto.service >> "$LOG_FILE" 2>&1 || disarm_rc=1
         fi
-        if [[ "$esp_state" == "CLAIMED" ]] || (( has_state_env == 0 )); then
+        if [[ "$esp_state" == "CLAIMED" ]]; then
             systemctl disable aurora-whole-disk-move.service aurora-whole-disk-claim.service >> "$LOG_FILE" 2>&1 || disarm_rc=1
-        else
+        elif (( has_state_env == 1 )); then
             if (( state_move_was_enabled == 0 )); then
                 systemctl disable aurora-whole-disk-move.service >> "$LOG_FILE" 2>&1 || disarm_rc=1
             fi
@@ -1662,7 +1795,7 @@ restore_swap_explicit() {
                 systemctl disable aurora-whole-disk-claim.service >> "$LOG_FILE" 2>&1 || disarm_rc=1
             fi
         fi
-        if [[ "$esp_state" == "CLAIMED" ]] || (( has_state_env == 0 || state_created_exp == 1 )); then
+        if [[ "$esp_state" == "CLAIMED" ]] || (( has_state_env == 1 && state_created_exp == 1 )); then
             if [[ -e "$ETC_DIR/whole-disk-experimental" ]]; then
                 rm -f "$ETC_DIR/whole-disk-experimental" || disarm_rc=1
                 [[ ! -e "$ETC_DIR/whole-disk-experimental" ]] || disarm_rc=1
@@ -1682,9 +1815,7 @@ restore_swap_explicit() {
     if (( need_swap_restore == 1 )); then
         local swap_ere created_by_us=0 swap_owned_by_step3=0
         swap_ere="$(escape_ere "$SWAPFILE")"
-        if [[ "$state_was_removed" == "1" ]]; then
-            swap_owned_by_step3=1
-        elif (( has_state_env == 0 )) && [[ -r "$FSTAB" ]] && grep -Eq "^[[:space:]]*# aurora-whole-disk-disabled:[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB"; then
+        if [[ "$state_was_removed" == "1" ]] || (( has_state_env == 0 && has_step3_fstab_tag == 1 )); then
             swap_owned_by_step3=1
         fi
         log "Running manual swapfile restore ($SWAPFILE, size=$size_spec)..."
@@ -1692,7 +1823,7 @@ restore_swap_explicit() {
             log "ERROR: $SWAPFILE is a symlink; refusing to modify or delete it."
             return 1
         fi
-        # 1. Verify/recreate swapfile and activate via swapon FIRST before editing /etc/fstab.
+        # 1. Verify/recreate swapfile and probe activation via swapon FIRST before editing /etc/fstab.
         if ! grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
             if [[ -e "$SWAPFILE" ]] && ! verify_swapfile_valid "$SWAPFILE" "$expected_bytes"; then
                 if (( swap_owned_by_step3 == 1 )); then
@@ -1722,13 +1853,21 @@ restore_swap_explicit() {
             if command -v restorecon >/dev/null 2>&1; then
                 restorecon -v "$SWAPFILE" || true
             fi
-            if ! swapon "$SWAPFILE"; then
-                log "ERROR: swapon $SWAPFILE failed; leaving $FSTAB swap entry unchanged."
-                return 1
-            fi
-            if ! grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
-                log "ERROR: $SWAPFILE is not active in $SWAPS_FILE after swapon."
-                return 1
+            if [[ "$had_fstab" == "1" || "$state_was_active" == "1" ]]; then
+                if ! swapon "$SWAPFILE"; then
+                    log "ERROR: swapon $SWAPFILE failed; leaving $FSTAB swap entry unchanged."
+                    return 1
+                fi
+                if ! grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
+                    log "ERROR: $SWAPFILE is not active in $SWAPS_FILE after swapon."
+                    return 1
+                fi
+                if [[ "$state_was_active" != "1" ]]; then
+                    if ! swapoff "$SWAPFILE" || ! swap_is_absent_from_proc "$swap_ere"; then
+                        log "ERROR: Failed to return originally inactive $SWAPFILE to inactive state."
+                        return 1
+                    fi
+                fi
             fi
         else
             log "Swapfile $SWAPFILE is already active"
@@ -2225,7 +2364,7 @@ rollback_on_exit() {
                             rb_swap_ready=0
                             rb_errors=1
                         elif (( SWAP_WAS_ACTIVE == 0 )); then
-                            if ! swapoff "$SWAPFILE" >> "$LOG_FILE" 2>&1 || grep -Eq "^${rb_swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
+                            if ! swapoff "$SWAPFILE" >> "$LOG_FILE" 2>&1 || ! swap_is_absent_from_proc "$rb_swap_ere"; then
                                 log "ERROR: Rollback failed to deactivate originally inactive $SWAPFILE via swapoff!"
                                 rb_errors=1
                             fi
@@ -2264,9 +2403,11 @@ trap rollback_on_exit EXIT
 mkdir -p "$STATE_DIR"
 chmod 0700 "$STATE_DIR"
 
+FSTAB_EXISTED_ORIG=0
 # Always refresh fstab.pre-reclaim atomically from the live fstab (is_already_armed
-# already rejected active state.env, so any leftover backup is orphaned — R3-09).
+# already rejected active state.env, so any leftover backup is orphaned — R3-09, R5-22).
 if [[ -f "$FSTAB" ]]; then
+    FSTAB_EXISTED_ORIG=1
     cp "$FSTAB" "$STATE_DIR/fstab.pre-reclaim.tmp"
     chmod 0600 "$STATE_DIR/fstab.pre-reclaim.tmp"
     if [[ -s "$STATE_DIR/fstab.pre-reclaim.tmp" ]] && cmp -s "$FSTAB" "$STATE_DIR/fstab.pre-reclaim.tmp"; then
@@ -2291,7 +2432,6 @@ fi
 
 SWAPFILE_ERE="$(escape_ere "$SWAPFILE")"
 FSTAB_COMMENT_TAG="# aurora-whole-disk-disabled:"
-FSTAB_EXISTED_ORIG=0
 count_fstab_matches() {
     local pattern="$1" file="$2" count="" rc=0
     [[ -f "$file" && -r "$file" ]] || return 2
@@ -2308,9 +2448,13 @@ query_unit_enabled() {
     out="$(systemctl is-enabled "$unit" 2>/dev/null)" || rc=$?
     out="${out%%$'\n'*}"
     case "$out" in
-        enabled|enabled-runtime)
+        enabled)
             echo "1"
             return 0
+            ;;
+        enabled-runtime)
+            log "ERROR: Unit $unit is runtime-enabled (enabled-runtime); disable or enable it persistently before running Step 3." >&2
+            return 1
             ;;
         disabled|static|indirect|linked|linked-runtime|masked|masked-runtime|generated|transient)
             echo "0"
@@ -2484,9 +2628,8 @@ if ! command -v sysctl >/dev/null 2>&1; then
     log "ERROR: sysctl command unavailable; cannot record or override kernel.hung_task_panic."
     exit 1
 fi
-orig_hung_panic="$(sysctl -n kernel.hung_task_panic 2>/dev/null | tr -d '[:space:]' || true)"
-if ! [[ "$orig_hung_panic" =~ ^[0-9]+$ ]]; then
-    log "ERROR: Could not read numeric original kernel.hung_task_panic (got '${orig_hung_panic:-empty}'); refusing to override."
+if ! orig_hung_panic="$(read_sysctl_int kernel.hung_task_panic)"; then
+    log "ERROR: Could not read numeric original kernel.hung_task_panic; refusing to override."
     exit 1
 fi
 CREATED_SYSCTL_DROPIN=1

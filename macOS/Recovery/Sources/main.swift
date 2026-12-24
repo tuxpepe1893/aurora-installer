@@ -119,17 +119,6 @@ final class InstallerModel {
     stage = .account
   }
 
-  func refreshMacOSRemovalInterlock(_ sync: @escaping @MainActor (Bool) -> Void) {
-    guard RecoveryActions.inRecovery, !RecoveryActions.isPreview else { return }
-    DispatchQueue.global(qos: .userInitiated).async {
-      let incomplete = RecoveryActions.hasIncompleteMacOSRemoval()
-      Task { @MainActor in
-        self.macOSRemovalIncomplete = incomplete
-        sync(incomplete)
-      }
-    }
-  }
-
   func resumeAccountSetup() {
     // A staged Stage 1 keeps its own screen; the account step would replace it.
     guard RecoveryActions.inRecovery, RecoveryActions.recovering, stage1Update == nil,
@@ -733,6 +722,7 @@ final class InstallerWindow: NSWindow {
     x: 0, y: 0, width: AuroraDesign.Size.windowWidth, height: AuroraDesign.Size.windowHeight)
 }
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
   private var window: NSWindow?
   private var controller: InstallerView?
@@ -751,6 +741,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     flow.openAccountSetup = { [weak self] in self?.model.showRecoveryAccountSetup() }
     return flow
   }()
+
+  private func refreshMacOSRemovalInterlock() {
+    guard RecoveryActions.inRecovery, !RecoveryActions.isPreview else { return }
+    let generation = macOSRemoval.stateGeneration
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      let incomplete = RecoveryActions.hasIncompleteMacOSRemoval()
+      Task { @MainActor [weak self] in
+        self?.macOSRemoval.applyLaunchRefresh(incomplete, ifGenerationMatches: generation)
+      }
+    }
+  }
 
   func applicationDidBecomeActive(_ notification: Notification) {
     model.returnedFromStartupDisk()
@@ -797,19 +798,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     if renderPreviewIfRequested(window) { return }
     if model.stage1Update != nil {
       // Updating Stage 1 changes boot policy, so it checks this Recovery first.
-      model.refreshMacOSRemovalInterlock { [weak self] in self?.macOSRemoval.syncIncompleteState($0)
-      }
+      refreshMacOSRemovalInterlock()
       model.startLaunchCheck()
     } else if model.recoveryInterface && RecoveryActions.inRecovery {
       // Restoring an already enrolled stage 2 does not change boot policy.
-      model.refreshMacOSRemovalInterlock { [weak self] in self?.macOSRemoval.syncIncompleteState($0)
-      }
+      refreshMacOSRemovalInterlock()
       model.prepareRecoveryTools()
       model.resumeAccountSetup()
     } else {
       // Start the check at once: Continue waits for it, with a spinner.
-      model.refreshMacOSRemovalInterlock { [weak self] in self?.macOSRemoval.syncIncompleteState($0)
-      }
+      refreshMacOSRemovalInterlock()
       model.startLaunchCheck()
     }
   }
@@ -943,7 +941,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     RunLoop.main.add(capture, forMode: .common)
     RunLoop.main.add(capture, forMode: .modalPanel)
     if screen == "error" {
-      DispatchQueue.main.async { self.model.environmentIssue = .wrongPair }
+      Task { @MainActor [weak self] in self?.model.environmentIssue = .wrongPair }
     }
     return true
   }
@@ -996,9 +994,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   @objc private func showPreviewHelp(_ sender: Any?) {
     let alert = NSAlert()
     alert.messageText = "Aurora Installer"
+    let skipAura = ProcessInfo.processInfo.environment["AURORA_SKIP_INSTALL_COMMAND"] == "1"
     alert.informativeText =
       RecoveryActions.inRecovery
-      ? "Install or restore Aurora startup software. The aura command is available in Recovery Terminal after opening this app."
+      ? (skipAura
+        ? "Install or restore Aurora startup software. This temporary evaluation session leaves the installed aura command untouched."
+        : "Install or restore Aurora startup software. The aura command is available in Recovery Terminal after opening this app.")
       : "This preview demonstrates the Recovery installation flow. Enter any text in the preview password field. No startup software, boot policy, or disk content is changed. Restart previews the Startup Disk handoff and post-restart account finalization. Utilities → Terminal opens the real Terminal app."
     alert.runModal()
   }

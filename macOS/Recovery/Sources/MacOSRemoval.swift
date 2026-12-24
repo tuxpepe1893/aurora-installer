@@ -658,10 +658,13 @@ enum MacOSRemoval {
     nvram: [String: Any], hardwareProfile: [[String: Any]]?
   ) -> Bool {
     if findMyOn(nvram: nvram) { return true }
-    guard let hardwareProfile else { return true }
+    guard let hardwareProfile, !hardwareProfile.isEmpty else { return true }
     var explicitlyDisabled = false
     for section in hardwareProfile {
-      for item in section["_items"] as? [[String: Any]] ?? [] {
+      guard let items = section["_items"] as? [[String: Any]], !items.isEmpty else {
+        return true
+      }
+      for item in items {
         guard let raw = item["activation_lock_status"] as? String else { return true }
         if raw.lowercased() != "activation_lock_disabled" { return true }
         explicitlyDisabled = true
@@ -823,32 +826,46 @@ enum MacOSRemoval {
   }
 
   /// Intermediate `claimed.json` phases that are legitimate while `removed.json`
-  /// is still present on the EFI partition.
+  /// is still present on the EFI partition (synchronized with Fedora
+  /// `aurora_whole_disk.py` and `3-FINISH-IN-FEDORA.sh`).
   static let validIntermediateClaimPhases: Set<String> = [
-    "moved-stub", "moved-esp", "moved-boot", "root-shrunk", "moved-root",
-    "root-adding", "root-added", "root-removed", "grown",
+    "moving", "moving-stub", "moved-stub", "moving-esp", "moved-esp",
+    "moving-boot", "moved-boot", "moving-root", "moved-root",
+    "root-shrinking", "root-shrunk", "root-adding", "root-added",
+    "root-removed", "grown",
   ]
 
-  /// Rejects pre-existing or unreadable ESP whole-disk receipts before a fresh
-  /// deletion begins so an existing migration state is never clobbered.
-  static func requireNoPreRemovalReceipts(removed: ReceiptLoad, claimed: ReceiptLoad) throws {
-    if case .absent = removed, case .absent = claimed { return }
+  /// Rejects pre-existing or unreadable ESP whole-disk receipts (including an
+  /// orphan `grow-luks.json` marker) before a fresh deletion begins so an
+  /// existing migration state is never clobbered.
+  static func requireNoPreRemovalReceipts(
+    removed: ReceiptLoad, claimed: ReceiptLoad, growLuks: ReceiptLoad = .absent
+  ) throws {
+    if case .absent = removed, case .absent = claimed, case .absent = growLuks { return }
     throw MacOSRemovalRefusal(
       message:
         "An existing or unreadable aurora/whole-disk receipt is already on the EFI partition. Inspect the EFI partition before removing macOS; nothing was changed."
     )
   }
 
-  /// Validates the ESP receipt pair before publishing `removed.json` after
+  /// Validates the ESP receipt set before publishing `removed.json` after
   /// deletion (or during `.finish` resume). Any pre-existing `claimed.json`,
-  /// unreadable `removed.json`, or mismatched `removed.json` refuses.
+  /// `grow-luks.json`, unreadable `removed.json`, or mismatched `removed.json`
+  /// refuses.
   static func requireSafePublicationTarget(
-    journal: [String: Any], removed: ReceiptLoad, claimed: ReceiptLoad
+    journal: [String: Any], removed: ReceiptLoad, claimed: ReceiptLoad,
+    growLuks: ReceiptLoad = .absent
   ) throws {
     guard case .absent = claimed else {
       throw MacOSRemovalRefusal(
         message:
           "aurora/whole-disk/claimed.json already exists or couldn’t be checked on the EFI partition. Do not overwrite handoff state; inspect the EFI partition before rebooting."
+      )
+    }
+    guard case .absent = growLuks else {
+      throw MacOSRemovalRefusal(
+        message:
+          "aurora/whole-disk/grow-luks.json already exists or couldn’t be checked on the EFI partition. Do not overwrite handoff state; inspect the EFI partition before rebooting."
       )
     }
     switch removed {
@@ -860,17 +877,21 @@ enum MacOSRemoval {
           "aurora/whole-disk/removed.json on the EFI partition is unreadable or malformed (\(reason)). Inspect the EFI partition before rebooting."
       )
     case .record:
-      try verifyCompletedHandoffReceipt(journal: journal, removed: removed, claimed: .absent)
+      try verifyCompletedHandoffReceipt(
+        journal: journal, removed: removed, claimed: .absent, growLuks: .absent)
     }
   }
 
-  /// Validates that an ESP handoff receipt pair (`removed.json` and companion
-  /// `claimed.json`) matches a completed removal journal before announcing
-  /// Step 3 readiness. Intermediate `claimed.json` phases are only valid while
-  /// a full matching `removed.json` is still present. Standalone terminal
-  /// `claimed.json` is accepted ONLY when `removed.json` is genuinely absent.
+  /// Validates that an ESP handoff receipt set (`removed.json`, companion
+  /// `claimed.json`, and `grow-luks.json`) matches a completed removal journal
+  /// before announcing Step 3 readiness. Intermediate `claimed.json` phases are
+  /// only valid while a full matching `removed.json` is still present and
+  /// `grow-luks.json` is absent. Standalone terminal `claimed.json` is accepted
+  /// ONLY when `removed.json` is genuinely absent (preserving post-claim
+  /// `grow-luks.json`).
   static func verifyCompletedHandoffReceipt(
-    journal: [String: Any], removed: ReceiptLoad, claimed: ReceiptLoad
+    journal: [String: Any], removed: ReceiptLoad, claimed: ReceiptLoad,
+    growLuks: ReceiptLoad = .absent
   ) throws {
     guard diskInteger(journal["schema"]) == 1,
       let expectedRemoved = canonicalUUID(journal["removedPartitionUUID"]),
@@ -889,6 +910,12 @@ enum MacOSRemoval {
     }
     switch removed {
     case .record(let removedRecord):
+      guard case .absent = growLuks else {
+        throw MacOSRemovalRefusal(
+          message:
+            "aurora/whole-disk/grow-luks.json exists or couldn’t be checked alongside removed.json on the EFI partition. Inspect the EFI partition before rebooting."
+        )
+      }
       guard diskInteger(removedRecord["schema"]) == 1,
         removedRecord["phase"] as? String == "removed",
         canonicalUUID(removedRecord["removedPartitionUUID"]) == expectedRemoved,

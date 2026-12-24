@@ -17,6 +17,8 @@ struct MacOSRemovalIncompleteFailure: LocalizedError {
 extension RecoveryActions {
   static var wholeDiskJournal: URL { state.appendingPathComponent("whole-disk-removal.json") }
   static let claimRecordPath = "aurora/whole-disk/removed.json"
+  static let claimedRecordPath = "aurora/whole-disk/claimed.json"
+  static let growLuksRecordPath = "aurora/whole-disk/grow-luks.json"
 
   static func wholeDiskInstallation() throws -> WholeDiskInstallation {
     let config = try configuration.get()
@@ -89,7 +91,7 @@ extension RecoveryActions {
   static func hasIncompleteMacOSRemoval() -> Bool {
     do {
       guard try entryExists(wholeDiskJournal) else { return false }
-      let data = try RecoveryAccountInstaller.protectedRead(wholeDiskJournal, limit: 1 << 16)
+      let data = try RecoveryAccountInstaller.readConfinedRecord(wholeDiskJournal, limit: 1 << 16)
       guard let journal = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
         return true
       }
@@ -100,10 +102,10 @@ extension RecoveryActions {
       guard outcome == .complete else { return true }
       let espURL = try esp()
       let removedReceipt = readReceipt(at: espURL.appendingPathComponent(claimRecordPath))
-      let claimedReceipt = readReceipt(
-        at: espURL.appendingPathComponent("aurora/whole-disk/claimed.json"))
+      let claimedReceipt = readReceipt(at: espURL.appendingPathComponent(claimedRecordPath))
+      let growReceipt = readReceipt(at: espURL.appendingPathComponent(growLuksRecordPath))
       try MacOSRemoval.verifyCompletedHandoffReceipt(
-        journal: journal, removed: removedReceipt, claimed: claimedReceipt)
+        journal: journal, removed: removedReceipt, claimed: claimedReceipt, growLuks: growReceipt)
       return false
     } catch {
       return true
@@ -124,12 +126,23 @@ extension RecoveryActions {
   /// Enforces both EnrollmentGate and strict target-group `RecoveryStatus.paired`
   /// matching (heading + VUID + named pairing field) before macOS removal.
   private static func requireRemovalEnrollmentEnvironment() throws {
-    let policyText = try requireEnrollmentEnvironment()
+    let policyText: String
+    do {
+      policyText = try requireEnrollmentEnvironment()
+    } catch EnrollmentGateIssue.wrongPair {
+      throw RecoveryFailure(
+        message:
+          "This Recovery session isn’t paired to this installation’s volume group (\(groupUUID)). Shut down, hold Power for Startup Options, and open Utilities from Aurora’s paired Recovery. macOS was not removed."
+      )
+    }
     guard RecoveryStatus.paired(policy: policyText, group: groupUUID.uppercased()) else {
       let summary = EnrollmentGate.diagnosticSummary(policy: policyText)
       InstallerLog.shared.append(
         "Remove macOS pairing check failed (target=\(groupUUID), \(summary)).", level: .error)
-      throw EnrollmentGateIssue.wrongPair
+      throw RecoveryFailure(
+        message:
+          "This Recovery session isn’t paired to this installation’s volume group (\(groupUUID)). Shut down, hold Power for Startup Options, and open Utilities from Aurora’s paired Recovery. macOS was not removed."
+      )
     }
   }
 
@@ -351,7 +364,8 @@ extension RecoveryActions {
     let espURL = try esp()
     try MacOSRemoval.requireNoPreRemovalReceipts(
       removed: readReceipt(at: espURL.appendingPathComponent(claimRecordPath)),
-      claimed: readReceipt(at: espURL.appendingPathComponent("aurora/whole-disk/claimed.json")))
+      claimed: readReceipt(at: espURL.appendingPathComponent(claimedRecordPath)),
+      growLuks: readReceipt(at: espURL.appendingPathComponent(growLuksRecordPath)))
     let (owner, readiness) = try verifiedWholeDiskOwner(options: options)
     let plan = try MacOSRemoval.plan(try readWholeDisk(), installation: installation)
     return .review(
@@ -419,7 +433,8 @@ extension RecoveryActions {
     let espURL = try esp()
     try MacOSRemoval.requireNoPreRemovalReceipts(
       removed: readReceipt(at: espURL.appendingPathComponent(claimRecordPath)),
-      claimed: readReceipt(at: espURL.appendingPathComponent("aurora/whole-disk/claimed.json")))
+      claimed: readReceipt(at: espURL.appendingPathComponent(claimedRecordPath)),
+      growLuks: readReceipt(at: espURL.appendingPathComponent(growLuksRecordPath)))
     let journal = MacOSRemoval.journal(plan, removedAt: Date())
     try check(
       try MacOSRemoval.resume(journal: journal, installation: installation, now: before)
@@ -520,11 +535,13 @@ extension RecoveryActions {
   private static func publishWholeDiskClaim(_ journal: [String: Any], bootMode: BootMode) throws {
     let espURL = try esp()
     let removedURL = espURL.appendingPathComponent(claimRecordPath)
-    let claimedURL = espURL.appendingPathComponent("aurora/whole-disk/claimed.json")
+    let claimedURL = espURL.appendingPathComponent(claimedRecordPath)
+    let growURL = espURL.appendingPathComponent(growLuksRecordPath)
     try MacOSRemoval.requireSafePublicationTarget(
       journal: journal,
       removed: readReceipt(at: removedURL),
-      claimed: readReceipt(at: claimedURL))
+      claimed: readReceipt(at: claimedURL),
+      growLuks: readReceipt(at: growURL))
     try saveJSON(
       MacOSRemoval.linuxRecord(journal, bootMode: bootMode),
       to: removedURL)
@@ -555,7 +572,7 @@ extension RecoveryActions {
     let journal: [String: Any]
     do {
       guard try entryExists(wholeDiskJournal) else { return nil }
-      let data = try RecoveryAccountInstaller.protectedRead(wholeDiskJournal, limit: 1 << 16)
+      let data = try RecoveryAccountInstaller.readConfinedRecord(wholeDiskJournal, limit: 1 << 16)
       guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
         throw RecoveryFailure(message: "not an object")
       }
@@ -585,10 +602,10 @@ extension RecoveryActions {
       do {
         let espURL = try esp()
         let removedReceipt = readReceipt(at: espURL.appendingPathComponent(claimRecordPath))
-        let claimedReceipt = readReceipt(
-          at: espURL.appendingPathComponent("aurora/whole-disk/claimed.json"))
+        let claimedReceipt = readReceipt(at: espURL.appendingPathComponent(claimedRecordPath))
+        let growReceipt = readReceipt(at: espURL.appendingPathComponent(growLuksRecordPath))
         try MacOSRemoval.verifyCompletedHandoffReceipt(
-          journal: journal, removed: removedReceipt, claimed: claimedReceipt)
+          journal: journal, removed: removedReceipt, claimed: claimedReceipt, growLuks: growReceipt)
       } catch let incomplete as MacOSRemovalIncompleteFailure {
         throw incomplete
       } catch {

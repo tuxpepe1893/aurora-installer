@@ -292,8 +292,8 @@ chmod 0755 "$BIN"
 dependencies="$(xcrun otool -L "$BIN")"
 if [ -d "$LOGS_DIR" ] && [ -w "$LOGS_DIR" ]; then
     if ! {
-        printf '%s\n' "--- otool -L OmarchyRecovery ---"
-        printf '%s\n' "$dependencies"
+        printf '%s\n' "--- otool -L OmarchyRecovery ---" &&
+        printf '%s\n' "$dependencies" &&
         printf '%s\n' "--- end otool -L ---"
     } >> "$LOG_FILE" 2>/dev/null; then
         LOG_WRITE_FAILED=1
@@ -421,11 +421,19 @@ if mv "$APP_TMP" "$APP_DST" && \
     APP_OLD=""
     APP_OLD_PARENT=""
 else
-    if [ -n "$APP_OLD" ] && [ -e "$APP_OLD" ] && [ ! -e "$APP_DST" ]; then
-        if mv "$APP_OLD" "$APP_DST" 2>/dev/null; then
+    if [ -n "$APP_OLD" ] && [ -e "$APP_OLD" ]; then
+        _bad_parent=""
+        if [ -e "$APP_DST" ]; then
+            _bad_parent="$(mktemp -d "${USB_DIR}/.aurora-app-bad.XXXXXX" 2>/dev/null || true)"
+            if [ -n "$_bad_parent" ]; then
+                mv "$APP_DST" "${_bad_parent}/Aurora Installer.app" 2>/dev/null || true
+            fi
+        fi
+        if [ ! -e "$APP_DST" ] && mv "$APP_OLD" "$APP_DST" 2>/dev/null; then
             APP_OLD=""
             rmdir "$APP_OLD_PARENT" 2>/dev/null || true
             APP_OLD_PARENT=""
+            [ -n "$_bad_parent" ] && rm -rf "$_bad_parent" 2>/dev/null || true
             log_err "NOTE: Restored previous Aurora Installer.app after activation failure."
         else
             log_err "ERROR: Failed to restore previous Aurora Installer.app; backup preserved at: $APP_OLD"

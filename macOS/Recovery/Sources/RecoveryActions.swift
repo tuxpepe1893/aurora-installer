@@ -975,6 +975,7 @@ enum RecoveryActions {
             owner: owner, password: password)
         },
         shutDown: {
+          try requireNoIncompleteMacOSRemoval()
           try run("/sbin/shutdown", ["-h", "now"])
         })
     } catch RecoveryBootRepair.Failure.selectionNotVerified {
@@ -986,6 +987,7 @@ enum RecoveryActions {
 
   static func prepareStartupDiskHandoff() throws -> URL {
     try recoveryOnly()
+    try requireNoIncompleteMacOSRemoval()
     _ = try installed()
     try RecoveryVersionMetadata.showForStartupDisk(system: volume)
     let application = URL(fileURLWithPath: "/System/Applications/Utilities/Startup Disk.app")

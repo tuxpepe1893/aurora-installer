@@ -3327,6 +3327,13 @@ if args and args[0] == "-lint":
         sys.exit(0)
     except Exception:
         sys.exit(1)
+if args and args[0] == "-convert" and len(args) >= 4 and args[1] == "xml1" and args[2] == "-o":
+    dst, src = args[3], args[4]
+    with open(src, "rb") as f:
+        obj = plistlib.loads(f.read())
+    with open(dst, "wb") as f:
+        f.write(plistlib.dumps(obj, fmt=plistlib.FMT_XML))
+    sys.exit(0)
 if not args or args[0] != "-extract":
     sys.exit(1)
 keypath = args[1]
@@ -3544,6 +3551,7 @@ class J715UsbGoLauncher(unittest.TestCase):
             pf_lines.append(
                 "  RESULT: READY (mock)" if preflight_rc == 0 else "  RESULT: BLOCKED (mock)"
             )
+            pf_lines.append("== PREFLIGHT LOG COMPLETE")
         pf = os.path.join(usb, "j715-1tr-preflight.sh")
         pf_body = "\n".join(pf_lines)
         with open(pf, "w") as f:
@@ -4763,7 +4771,7 @@ sys.exit(0)
             "AURORA_AUTO_SBIN_DIR": sbin_dir,
             "AURORA_AUTO_WHOLE_DISK_BIN": wd_bin,
             "AURORA_AUTO_WHOLE_DISK_PY": wd_py,
-            "AURORA_AUTO_SKIP_USB_MIRROR": "0",
+            "AURORA_AUTO_SKIP_USB_MIRROR": os.environ.get("AURORA_AUTO_SKIP_USB_MIRROR", "1"),
             "AURORA_AUTO_PREFLIGHT_CMD": preflight_cmd,
             "AURORA_AUTO_POLL_SEC": "0",
             "AURORA_AUTO_REBOOT_DELAY": "0",
@@ -5006,7 +5014,10 @@ sys.exit(0)
             with open(sb["swaps"], "w") as f:
                 f.write("Filename\tType\tSize\tUsed\tPriority\n")
             with open(os.path.join(sb["state_dir"], "state.env"), "w") as f:
-                f.write("SWAP_SIZE_SPEC='64m'\nSWAP_HAD_FSTAB_ENTRY='1'\nSWAP_WAS_REMOVED='1'\n")
+                f.write(
+                    "SWAP_SIZE_SPEC='64m'\nSWAP_HAD_FSTAB_ENTRY='1'\n"
+                    "SWAP_WAS_ACTIVE_ORIG='1'\nSWAP_WAS_REMOVED='1'\n"
+                )
             with open(os.path.join(sb["state_dir"], "fstab.pre-reclaim"), "w") as f:
                 f.write("stale\n")
 
@@ -5675,6 +5686,74 @@ sys.exit(0)
             self.assertEqual(r_bus.returncode, 1)
             self.assertIn("Could not determine prior enabled state", r_bus.stdout + r_bus.stderr)
             self.assertTrue(os.path.isfile(sb["swapfile"]))
+
+        # 16. R5-09: Unarmed --restore-swap-only with NO Step-3 state/marker/artifacts MUST be a
+        #     clean no-op without creating a 24g swapfile or deleting an unowned experimental flag!
+        with tempfile.TemporaryDirectory() as d:
+            sb = self.make_sandbox(d, with_removed=False, with_swap=False)
+            exp_flag = os.path.join(sb["etc_dir"], "whole-disk-experimental")
+            with open(exp_flag, "w") as f:
+                f.write("")
+            r_noop = subprocess.run(["bash", sb["script"], "--restore-swap-only"],
+                                    env=sb["env"], capture_output=True, text=True)
+            self.assertEqual(r_noop.returncode, 0, r_noop.stdout + r_noop.stderr)
+            self.assertFalse(os.path.exists(sb["swapfile"]))
+            self.assertTrue(os.path.exists(exp_flag))
+
+        # 17. R5-10: Originally inactive valid swapfile (e.g. noauto in fstab) stays inactive
+        #     after Boot 3 restore_swapfile!
+        with tempfile.TemporaryDirectory() as d:
+            sb = self.make_sandbox(d, with_removed=True, preflight_rc=0, with_swap=True)
+            # Keep valid swapfile and fstab entry, but make it inactive in /proc/swaps.
+            with open(sb["swaps"], "w") as f:
+                f.write("Filename\tType\tSize\tUsed\tPriority\n")
+            r_arm = subprocess.run(["bash", sb["script"], "--yes", "--no-reboot"],
+                                   env=sb["env"], capture_output=True, text=True)
+            self.assertEqual(r_arm.returncode, 0, r_arm.stdout + r_arm.stderr)
+            finalizer = os.path.join(sb["sbin_dir"], "aurora-j715-whole-disk-auto.sh")
+            os.unlink(os.path.join(sb["esp"], "aurora", "whole-disk", "removed.json"))
+            with open(os.path.join(sb["esp"], "aurora", "whole-disk", "claimed.json"), "w") as f:
+                json.dump(self._claimed_record(phase="claimed"), f)
+            r_b3 = subprocess.run(["bash", finalizer], env=sb["env"],
+                                  capture_output=True, text=True)
+            self.assertEqual(r_b3.returncode, 0, r_b3.stdout + r_b3.stderr)
+            self.assertTrue(os.path.isfile(sb["swapfile"]))
+            with open(sb["swaps"]) as f:
+                self.assertNotIn(sb["swapfile"], f.read())
+
+        # 18. R5-11 + R5-24: Backup fallback onto unterminated fstab line preserves newline
+        #     boundary; malformed/overflowing shrunk-reboot-count counters fail closed!
+        with tempfile.TemporaryDirectory() as d:
+            sb = self.make_sandbox(d, with_removed=True, preflight_rc=0)
+            r_arm = subprocess.run(["bash", sb["script"], "--yes", "--no-reboot"],
+                                   env=sb["env"], capture_output=True, text=True)
+            self.assertEqual(r_arm.returncode, 0, r_arm.stdout + r_arm.stderr)
+            finalizer = os.path.join(sb["sbin_dir"], "aurora-j715-whole-disk-auto.sh")
+            # R5-24: malformed "0 0" and 64-bit overflow "18446744073709551616" fail closed!
+            with open(os.path.join(sb["esp"], "aurora", "whole-disk", "claimed.json"), "w") as f:
+                json.dump(self._claimed_record(phase="root-shrunk"), f)
+            for bad_cnt in ("0 0", "0\n0", "18446744073709551616"):
+                with open(os.path.join(sb["state_dir"], "shrunk-reboot-count"), "w") as f:
+                    f.write(bad_cnt)
+                r_bad = subprocess.run(["bash", finalizer], env=sb["env"],
+                                       capture_output=True, text=True)
+                self.assertEqual(r_bad.returncode, 1, bad_cnt)
+                self.assertIn("malformed", r_bad.stdout + r_bad.stderr)
+            os.unlink(os.path.join(sb["state_dir"], "shrunk-reboot-count"))
+            # R5-11: remove tagged swap line and leave fstab WITHOUT trailing newline, then Boot 3!
+            with open(sb["fstab"], "wb") as f:
+                f.write(b"UUID=1111 / btrfs defaults 0 1")
+            os.unlink(os.path.join(sb["esp"], "aurora", "whole-disk", "removed.json"))
+            with open(os.path.join(sb["esp"], "aurora", "whole-disk", "claimed.json"), "w") as f:
+                json.dump(self._claimed_record(phase="claimed"), f)
+            r_b3 = subprocess.run(["bash", finalizer], env=sb["env"],
+                                  capture_output=True, text=True)
+            self.assertEqual(r_b3.returncode, 0, r_b3.stdout + r_b3.stderr)
+            with open(sb["fstab"]) as f:
+                ft = f.read()
+            lines = ft.splitlines()
+            self.assertEqual(lines[0], "UUID=1111 / btrfs defaults 0 1")
+            self.assertTrue(lines[1].startswith(sb["swapfile"] + " "))
 
 
 if __name__ == "__main__":

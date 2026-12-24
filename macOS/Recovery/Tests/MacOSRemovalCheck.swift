@@ -623,6 +623,21 @@ import Foundation
       MacOSRemoval.activationLockBlocked(
         nvram: ["fmm-mobileme-token-FMM": Data([1])],
         hardwareProfile: [["_items": [["activation_lock_status": "activation_lock_disabled"]]]]))
+    // R5-08: Malformed/mixed-type or empty _items in any section must fail closed!
+    precondition(
+      MacOSRemoval.activationLockBlocked(
+        nvram: ["boot-args": ""],
+        hardwareProfile: [
+          ["_items": [["activation_lock_status": "activation_lock_disabled"]]],
+          ["_items": [["activation_lock_status": "activation_lock_enabled"], "malformed"]],
+        ]))
+    precondition(
+      MacOSRemoval.activationLockBlocked(
+        nvram: ["boot-args": ""],
+        hardwareProfile: [
+          ["_items": [["activation_lock_status": "activation_lock_disabled"]]],
+          ["_items": []],
+        ]))
 
     // Another Aurora startup container that has acquired an Update volume must
     // be kept as another startup container, never misclassified as macOS.
@@ -865,8 +880,36 @@ import Foundation
           "espUUID": boot,
         ]))
     }
-    // Pre-removal and publication receipt pair checks (R4-05).
-    try MacOSRemoval.requireNoPreRemovalReceipts(removed: .absent, claimed: .absent)
+    // Pre-removal and publication receipt checks (R4-05, R5-03, R5-04).
+    for phase in MacOSRemoval.validIntermediateClaimPhases {
+      try MacOSRemoval.verifyCompletedHandoffReceipt(
+        journal: complete,
+        removed: .record(matchingRemoved),
+        claimed: .record([
+          "schema": 1,
+          "phase": phase,
+          "removedPartitionUUID": macStore,
+          "espUUID": esp,
+        ]))
+    }
+    precondition(MacOSRemoval.validIntermediateClaimPhases.count == 15)
+    // Orphan grow-luks.json MUST refuse pre-removal, publication, and removed-pair verification,
+    // while legitimate post-claim growth (removed absent + terminal claimed) stays allowed (R5-04).
+    let growRecord: [String: Any] = ["schema": 1, "phase": "grow"]
+    try MacOSRemoval.verifyCompletedHandoffReceipt(
+      journal: complete, removed: .absent, claimed: .record(validClaimed),
+      growLuks: .record(growRecord))
+    refused("grow-luks.json exists") {
+      try MacOSRemoval.verifyCompletedHandoffReceipt(
+        journal: complete, removed: .record(matchingRemoved), claimed: .absent,
+        growLuks: .record(growRecord))
+    }
+    try MacOSRemoval.requireNoPreRemovalReceipts(
+      removed: .absent, claimed: .absent, growLuks: .absent)
+    refused("existing or unreadable aurora/whole-disk receipt") {
+      try MacOSRemoval.requireNoPreRemovalReceipts(
+        removed: .absent, claimed: .absent, growLuks: .record(growRecord))
+    }
     refused("existing or unreadable aurora/whole-disk receipt") {
       try MacOSRemoval.requireNoPreRemovalReceipts(
         removed: .absent, claimed: .record(validClaimed))
@@ -876,9 +919,13 @@ import Foundation
         removed: .unreadable("EIO"), claimed: .absent)
     }
     try MacOSRemoval.requireSafePublicationTarget(
-      journal: complete, removed: .absent, claimed: .absent)
+      journal: complete, removed: .absent, claimed: .absent, growLuks: .absent)
     try MacOSRemoval.requireSafePublicationTarget(
-      journal: complete, removed: .record(matchingRemoved), claimed: .absent)
+      journal: complete, removed: .record(matchingRemoved), claimed: .absent, growLuks: .absent)
+    refused("grow-luks.json already exists") {
+      try MacOSRemoval.requireSafePublicationTarget(
+        journal: complete, removed: .absent, claimed: .absent, growLuks: .record(growRecord))
+    }
     refused("claimed.json already exists") {
       try MacOSRemoval.requireSafePublicationTarget(
         journal: complete, removed: .absent, claimed: .record(validClaimed))

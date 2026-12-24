@@ -152,7 +152,8 @@ upper_uuid() {
 }
 
 is_uuid() {
-    [[ "$1" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]]
+    [[ "$1" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] &&
+        [ "$1" != "00000000-0000-0000-0000-000000000000" ]
 }
 
 plist_extract_stdin() {
@@ -357,14 +358,27 @@ if [ -n "$SYS" ]; then
                                 DATA_BINDING_FAILED=1
                                 say "  FAIL: diskutil info -plist $v_uuid failed while verifying Data volume candidates in $CONTAINER"
                             else
-                                d_container=$(plist_extract_stdin "$TMP_DATA_INFO" "APFSContainerReference" string || true)
-                                d_group=$(plist_extract_stdin "$TMP_DATA_INFO" "APFSVolumeGroupID" string || true)
-                                if [ -n "$d_group" ]; then
-                                    d_group=$(upper_uuid "$d_group")
-                                fi
-                                if [ "$d_container" = "$CONTAINER" ] && [ "$d_group" = "$GROUP" ]; then
-                                    matched_data_uuid=$(upper_uuid "$v_uuid")
-                                    data_match_count=$((data_match_count + 1))
+                                d_container=""
+                                d_group=""
+                                if ! plist_extract_raw_var d_container "$TMP_DATA_INFO" "APFSContainerReference" string || [ -z "$d_container" ]; then
+                                    DATA_BINDING_FAILED=1
+                                    say "  FAIL: Data volume candidate $v_uuid has unreadable/empty APFSContainerReference"
+                                else
+                                    if plist_extract_raw_var d_group "$TMP_DATA_INFO" "APFSVolumeGroupID" string; then
+                                        if [ -n "$d_group" ]; then
+                                            if [ "${#d_group}" -ne 36 ] || ! is_uuid "$d_group"; then
+                                                DATA_BINDING_FAILED=1
+                                                say "  FAIL: Data volume candidate $v_uuid has malformed APFSVolumeGroupID"
+                                                d_group=""
+                                            else
+                                                d_group=$(upper_uuid "$d_group")
+                                            fi
+                                        fi
+                                    fi
+                                    if [ "$DATA_BINDING_FAILED" -eq 0 ] && [ "$d_container" = "$CONTAINER" ] && [ "$d_group" = "$GROUP" ]; then
+                                        matched_data_uuid=$(upper_uuid "$v_uuid")
+                                        data_match_count=$((data_match_count + 1))
+                                    fi
                                 fi
                             fi
                         fi
@@ -462,13 +476,21 @@ else
                 } else {
                     bad++
                 }
+            } else if (index(urow, ":") > 0) {
+                c = index(urow, ":")
+                uk = substr(urow, 1, c - 1); uv = substr(urow, c + 1)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", uk)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", uv)
+                if (uk == "OS PAIRING STATUS" || uk == "PAIRING") {
+                    if (uv == "PAIRED") pairs++
+                    else bad++
+                }
             }
             if (index($0, ":") > 0) {
                 key = substr($0, 1, index($0, ":") - 1)
                 value = substr($0, index($0, ":") + 1)
                 gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
                 gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
-                ukey = toupper(key)
                 lval = tolower(value)
                 if (key == "Current OS environment") {
                     current++
@@ -477,16 +499,13 @@ else
                     older++
                     if (lval != "one true recoveryos") badOlder++
                 }
-                if (ukey == "OS PAIRING STATUS" || ukey == "PAIRING") {
-                    if (lval == "paired") pairs++
-                    else bad++
-                }
-                if (lval == "unpaired" || lval == "not paired") unpaired++
+                if (value == "Paired") gate_paired++
+                if (value == "Unpaired" || value == "Not Paired") gate_unpaired++
             }
         }
         END {
             env_ok = (current ? !badCurrent : (older && !badOlder))
-            exit !(env_ok && headings == 1 && targets == 1 && pairs == 1 && !bad && !unpaired)
+            exit !(env_ok && gate_paired > 0 && !gate_unpaired && headings == 1 && targets == 1 && pairs == 1 && !bad)
         }
     ' "$TMP_OUT"; then
         STATUS_1TR="PASS"
@@ -639,9 +658,13 @@ if [ "$HAVE_NVRAM" -ne 1 ] || [ "$HAVE_AWK" -ne 1 ]; then
 else
     if nvram -x -p > "$TMP_NVRAM" 2>"$TMP_OUT" && [ -s "$TMP_NVRAM" ]; then
         nvram_plist_ok=1
+        nvram_src="$TMP_NVRAM"
         if [ "$HAVE_PLUTIL" -eq 1 ]; then
             if ! plutil -lint "$TMP_NVRAM" >/dev/null 2>&1; then
                 nvram_plist_ok=0
+            elif plutil -convert xml1 -o "$TMP_OUT" "$TMP_NVRAM" >/dev/null 2>&1 && [ -s "$TMP_OUT" ]; then
+                # Canonical xml1 strips XML comments and normalizes character entities.
+                nvram_src="$TMP_OUT"
             fi
         fi
         if [ "$nvram_plist_ok" -ne 1 ]; then
@@ -649,12 +672,53 @@ else
         else
             nvram_awk_rc=0
             awk '
-                BEGIN { root = ""; depth = 0 }
+                BEGIN { root = ""; depth = 0; in_comment = 0; in_key = 0; key_buf = "" }
                 {
                     line = $0
-                    while (match(line, /<[^>]+>/)) {
-                        tag = substr(line, RSTART, RLENGTH)
-                        line = substr(line, RSTART + RLENGTH)
+                    while (length(line) > 0) {
+                        if (in_comment) {
+                            cend = index(line, "-->")
+                            if (cend == 0) { line = ""; continue }
+                            line = substr(line, cend + 3)
+                            in_comment = 0
+                            continue
+                        }
+                        cstart = index(line, "<!--")
+                        tstart = index(line, "<")
+                        if (cstart > 0 && cstart == tstart) {
+                            in_comment = 1
+                            line = substr(line, cstart + 4)
+                            continue
+                        }
+                        if (in_key) {
+                            kend = index(line, "</key>")
+                            if (kend == 0) {
+                                key_buf = key_buf line
+                                line = ""
+                                continue
+                            }
+                            key_buf = key_buf substr(line, 1, kend - 1)
+                            line = substr(line, kend + 6)
+                            in_key = 0
+                            if (depth == 1) {
+                                seen_top_key = 1
+                                if (key_buf == "fmm-mobileme-token-FMM" || key_buf ~ /:fmm-mobileme-token-FMM$/) {
+                                    found = 1
+                                }
+                                if (index(key_buf, "&") > 0) {
+                                    # Refuse unnormalized XML entities when plutil conversion was unavailable.
+                                    bad_entity = 1
+                                }
+                            }
+                            key_buf = ""
+                            continue
+                        }
+                        if (tstart == 0) { line = ""; continue }
+                        if (tstart > 1) { line = substr(line, tstart) }
+                        tend = index(line, ">")
+                        if (tend == 0) { bad_root = 1; line = ""; continue }
+                        tag = substr(line, 1, tend)
+                        line = substr(line, tend + 1)
                         if (tag ~ /^<\?/ || tag ~ /^<!/) continue
                         if (tag ~ /^<plist([[:space:]>]|$)/) { seen_plist = 1; continue }
                         if (tag ~ /^<\/plist>/) { seen_end_plist = 1; continue }
@@ -675,18 +739,18 @@ else
                                 depth--
                                 if (depth == 0) seen_end_dict = 1
                             } else if (depth == 1 && tag == "<key>") {
-                                seen_top_key = 1
+                                in_key = 1
+                                key_buf = ""
                             }
                         }
                     }
                 }
-                /<key>([^<]*:)?fmm-mobileme-token-FMM<\/key>/ { found = 1 }
                 END {
-                    if (bad_root || !seen_plist || !seen_dict || !seen_end_dict || !seen_end_plist || depth != 0 || !seen_top_key) exit 2
+                    if (in_comment || in_key || bad_root || bad_entity || !seen_plist || !seen_dict || !seen_end_dict || !seen_end_plist || depth != 0 || !seen_top_key) exit 2
                     if (found) exit 10
                     exit 0
                 }
-            ' "$TMP_NVRAM" || nvram_awk_rc=$?
+            ' "$nvram_src" || nvram_awk_rc=$?
             if [ "$nvram_awk_rc" -eq 0 ]; then
                 fmm_ok=1
                 say "  ok: fmm-mobileme-token-FMM absent in nvram"
@@ -710,34 +774,77 @@ else
             if ! plutil -lint "$TMP_HW" >/dev/null 2>&1; then
                 say "  FAIL: system_profiler SPHardwareDataType -xml did not return a valid property list"
             else
-                hw_sec=0
+                hw_xml="$TMP_HW"
+                if plutil -convert xml1 -o "$TMP_OUT" "$TMP_HW" >/dev/null 2>&1 && [ -s "$TMP_OUT" ]; then
+                    hw_xml="$TMP_OUT"
+                fi
+                # Determine exact top-level root <array> section count independently
+                # so a failed lookup on section 1+ can never terminate the loop early (R5-08).
+                hw_sec_count=$(awk '
+                    BEGIN { root = ""; depth = 0; count = 0; bad = 0 }
+                    {
+                        line = $0
+                        while (match(line, /<[^>]+>/)) {
+                            tag = substr(line, RSTART, RLENGTH)
+                            line = substr(line, RSTART + RLENGTH)
+                            if (tag ~ /^<\?/ || tag ~ /^<!/) continue
+                            if (tag ~ /^<plist([[:space:]>]|$)/) { seen_plist = 1; continue }
+                            if (tag ~ /^<\/plist>/) { seen_end_plist = 1; continue }
+                            if (seen_plist && !seen_end_plist && root == "") {
+                                if (tag ~ /^<array[[:space:]]*>$/) { root = "array"; depth = 1; continue }
+                                else { bad = 1 }
+                            }
+                            if (root == "array") {
+                                if (depth == 1 && tag ~ /^<dict[[:space:]]*>$/) { count++; depth++ }
+                                else if (depth == 1 && tag ~ /^<dict[[:space:]]*\/>$/) { count++ }
+                                else if (tag ~ /^<(dict|array)[[:space:]]*>$/) { depth++ }
+                                else if (tag ~ /^<\/(dict|array)>$/) { depth-- }
+                            }
+                        }
+                    }
+                    END { if (bad || !seen_plist || !seen_end_plist || root != "array" || depth != 0) print -1; else print count }
+                ' "$hw_xml")
                 hw_items_total=0
                 hw_al_bad=0
-                while plutil -extract "$hw_sec" raw -o /dev/null "$TMP_HW" >/dev/null 2>&1; do
-                    item_count=$(plist_extract_stdin "$TMP_HW" "$hw_sec._items" array || echo "")
-                    if [[ "$item_count" =~ ^[0-9]+$ ]]; then
-                        j=0
-                        while [ "$j" -lt "$item_count" ]; do
-                            hw_items_total=$((hw_items_total + 1))
-                            al_status=""
-                            if ! plist_extract_raw_var al_status "$TMP_HW" "$hw_sec._items.$j.activation_lock_status" string; then
-                                hw_al_bad=1
-                                say "  FAIL: activation_lock_status missing on SPHardwareDataType[$hw_sec]._items[$j]"
-                            else
-                                al_lower=$(printf '%s' "$al_status" | awk '{ print tolower($0) }')
-                                if [ "$al_lower" != "activation_lock_disabled" ]; then
+                if ! [[ "$hw_sec_count" =~ ^[0-9]+$ ]] || [ "$hw_sec_count" -lt 1 ]; then
+                    hw_al_bad=1
+                    say "  FAIL: SPHardwareDataType root array missing or empty (sections=$hw_sec_count)"
+                else
+                    hw_sec=0
+                    while [ "$hw_sec" -lt "$hw_sec_count" ]; do
+                        item_count=$(plist_extract_stdin "$TMP_HW" "$hw_sec._items" array || echo "")
+                        if [[ "$item_count" =~ ^[0-9]+$ ]] && [ "$item_count" -gt 0 ]; then
+                            j=0
+                            while [ "$j" -lt "$item_count" ]; do
+                                hw_items_total=$((hw_items_total + 1))
+                                al_status=""
+                                if ! plist_extract_raw_var al_status "$TMP_HW" "$hw_sec._items.$j.activation_lock_status" string; then
                                     hw_al_bad=1
-                                    say "  FAIL: activation_lock_status on item [$hw_sec][$j] is '$al_status' (expected activation_lock_disabled)"
+                                    say "  FAIL: activation_lock_status missing on SPHardwareDataType[$hw_sec]._items[$j]"
+                                else
+                                    case "$al_status" in
+                                        *$'\n'*|*$'\r'*)
+                                            hw_al_bad=1
+                                            say "  FAIL: activation_lock_status on item [$hw_sec][$j] contains unexpected newline"
+                                            ;;
+                                        *)
+                                            al_lower=$(printf '%s' "$al_status" | awk '{ print tolower($0) }')
+                                            if [ "$al_lower" != "activation_lock_disabled" ]; then
+                                                hw_al_bad=1
+                                                say "  FAIL: activation_lock_status on item [$hw_sec][$j] is '$al_status' (expected activation_lock_disabled)"
+                                            fi
+                                            ;;
+                                    esac
                                 fi
-                            fi
-                            j=$((j + 1))
-                        done
-                    else
-                        hw_al_bad=1
-                        say "  FAIL: SPHardwareDataType[$hw_sec]._items missing or not an array"
-                    fi
-                    hw_sec=$((hw_sec + 1))
-                done
+                                j=$((j + 1))
+                            done
+                        else
+                            hw_al_bad=1
+                            say "  FAIL: SPHardwareDataType[$hw_sec]._items missing, empty, or not an array"
+                        fi
+                        hw_sec=$((hw_sec + 1))
+                    done
+                fi
                 if [ "$hw_items_total" -gt 0 ] && [ "$hw_al_bad" -eq 0 ]; then
                     al_ok=1
                     say "  ok: system_profiler reports activation_lock_disabled across all $hw_items_total hardware item(s)"
@@ -748,18 +855,34 @@ else
         else
             al_awk_rc=0
             awk '
-                /<key>activation_lock_status<\/key>/ { want = 1; next }
+                BEGIN { in_items = 0; item_depth = 0; items = 0; bad = 0; item_ok = 0; want = 0 }
+                /<key>_items<\/key>/ { want_items = 1; next }
+                want_items && /<array>/ { in_items = 1; want_items = 0; item_depth = 0; next }
+                want_items { bad++; want_items = 0 }
+                in_items && /<\/array>/ && item_depth == 0 { in_items = 0; next }
+                in_items && /<dict>/ {
+                    if (item_depth == 0) { items++; item_ok = 0; item_seen = 0 }
+                    item_depth++
+                    next
+                }
+                in_items && /<\/dict>/ {
+                    item_depth--
+                    if (item_depth == 0 && (item_seen != 1 || item_ok != 1)) bad++
+                    next
+                }
+                in_items && item_depth == 1 && /<key>activation_lock_status<\/key>/ { want = 1; next }
                 want && /<string>/ {
                     val = $0
                     sub(/^.*<string>/, "", val)
                     sub(/<\/string>.*$/, "", val)
-                    found++
-                    if (tolower(val) != "activation_lock_disabled") bad++
+                    item_seen++
+                    if (tolower(val) == "activation_lock_disabled") item_ok++
+                    else bad++
                     want = 0
                     next
                 }
                 want { bad++; want = 0 }
-                END { exit !(found > 0 && bad == 0) }
+                END { exit !(items > 0 && bad == 0) }
             ' "$TMP_HW" || al_awk_rc=$?
             if [ "$al_awk_rc" -eq 0 ]; then
                 al_ok=1
@@ -840,14 +963,16 @@ fi
 if [ "$STATUS_1TR" = "PASS" ] && [ "$STATUS_OWNER" = "PASS" ] && \
    [ "$STATUS_PRK" = "PASS" ] && [ "$STATUS_FMM" = "PASS" ]; then
     say "  RESULT: READY (all preflight gates passed, including FileVault recovery key)"
-    exit 0
-fi
-
-if [ "$STATUS_1TR" = "PASS" ] && [ "$STATUS_OWNER" = "PASS" ] && \
-   [ "$STATUS_FMM" = "PASS" ] && [ "$STATUS_PRK" = "FAIL" ]; then
+    pf_exit=0
+elif [ "$STATUS_1TR" = "PASS" ] && [ "$STATUS_OWNER" = "PASS" ] && \
+     [ "$STATUS_FMM" = "PASS" ] && [ "$STATUS_PRK" = "FAIL" ]; then
     say "  RESULT: BLOCKED (missing FileVault PRK / iCloudRecovery only; issue #423 applies)"
-    exit 10
+    pf_exit=10
+else
+    say "  RESULT: BLOCKED (see FAIL items above; mandatory safety gate failed)"
+    pf_exit=1
 fi
-
-say "  RESULT: BLOCKED (see FAIL items above; mandatory safety gate failed)"
-exit 1
+if [ "$LOG_WRITE_FAILED" -eq 0 ]; then
+    printf '%s\n' "== PREFLIGHT LOG COMPLETE" >> "$LOG" 2>/dev/null || LOG_WRITE_FAILED=1
+fi
+exit "$pf_exit"

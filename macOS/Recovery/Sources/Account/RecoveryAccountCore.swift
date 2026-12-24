@@ -301,7 +301,7 @@ public enum RecoveryAccountInstaller {
   }
 
   public static func protectedRead(_ path: URL, limit: Int) throws -> Data {
-    try protectedRead(path, limit: limit, flags: O_NOFOLLOW)
+    try protectedRead(path, limit: limit, flags: O_NOFOLLOW | O_NONBLOCK)
   }
 
   /// A record on another volume must not be reached through a linked directory.
