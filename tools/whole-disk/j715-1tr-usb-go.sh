@@ -329,6 +329,7 @@ STAGED_APP="${STUB_VOL}/Aurora-WholeDisk-Eval.app"
 rm -rf "$STAGED_APP" 2>/dev/null || true
 if ! cp -R "$APP_SRC" "$STAGED_APP"; then
     echo "ERROR: failed to stage $APP_SRC -> $STAGED_APP" >&2
+    rm -rf "$STAGED_APP" 2>/dev/null || true
     STAGED_APP=""
     exit 1
 fi

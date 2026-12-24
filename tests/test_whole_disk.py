@@ -3517,6 +3517,30 @@ esac
             self.assertEqual(res.returncode, 1)
             self.assertIn("1-PREPARE-IN-MACOS.command", res.stderr)
 
+    def test_partial_staging_copy_cleaned_on_cp_failure(self):
+        with tempfile.TemporaryDirectory() as d:
+            usb, vols, stub, _, _ = self.setup_mock_env(d)
+            fake_bin = os.path.join(d, "fakebin")
+            os.makedirs(fake_bin)
+            cp_stub = os.path.join(fake_bin, "cp")
+            with open(cp_stub, "w") as f:
+                f.write("""#!/bin/sh
+# Simulate partial copy into destination before failing.
+for last in "$@"; do :; done
+mkdir -p "$last/Contents"
+echo partial > "$last/Contents/partial.tmp"
+exit 1
+""")
+            os.chmod(cp_stub, 0o755)
+            res = subprocess.run(
+                ["sh", os.path.join(usb, "go")],
+                env={**os.environ, "PATH": fake_bin + ":" + os.environ.get("PATH", ""),
+                     "AURORA_USB_TEST_VOLUMES": vols, "TMPDIR": d},
+                capture_output=True, text=True)
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("failed to stage", res.stderr)
+            self.assertFalse(os.path.exists(os.path.join(stub, "Aurora-WholeDisk-Eval.app")))
+
 
 if __name__ == "__main__":
     unittest.main()
