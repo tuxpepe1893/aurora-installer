@@ -4,7 +4,8 @@
 # experimental whole-disk preflight and macOS removal.
 #
 # Usage in macOS paired 1TR Recovery Terminal:
-#   sh /Volumes/AURORA1TR/go [--preflight | --gui | --volume <NAME>]
+#   sh /Volumes/AURORA1TR/go [--preflight | --gui | --volume <NAME> | --no-reboot]
+#   (or: sh /Volumes/AURORA1TR/2-RUN-IN-1TR.sh ...)
 #
 # Strict POSIX sh & macOS Bash 3.2-safe; uses shell builtins for path/string
 # work and checks Recovery tools dynamically before calling them.
@@ -40,6 +41,7 @@ TMP_ROOT="${TMP_ROOT%/}"
 
 MODE="interactive"
 EXPLICIT_VOL=""
+NO_REBOOT=0
 VOLUMES_ROOT="${AURORA_USB_TEST_VOLUMES:-/Volumes}"
 LOGS_DIR="${USB_DIR}/logs"
 PREFLIGHT_SCRIPT="${USB_DIR}/j715-1tr-preflight.sh"
@@ -58,6 +60,7 @@ usage() {
     echo "  --preflight         Run read-only 1TR preflight diagnostics only"
     echo "  --gui               Stage and launch Aurora-WholeDisk-Eval.app GUI"
     echo "  --volume NAME       Override internal Aurora stub volume name/path"
+    echo "  --no-reboot         Skip the post-removal reboot prompt into Fedora"
     echo "  -h, --help          Show this help"
 }
 
@@ -65,6 +68,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --preflight) MODE="preflight" ;;
         --gui) MODE="gui" ;;
+        --no-reboot) NO_REBOOT=1 ;;
         --volume)
             [ $# -ge 2 ] || { usage >&2; exit 2; }
             EXPLICIT_VOL="$2"
@@ -421,4 +425,48 @@ else
     "$STAGED_BIN" --aura-command remove-macos --accept-recovery-lockout-risk || EXEC_RC=$?
 fi
 echo "remove-macos exited with status: $EXEC_RC"
-exit "$EXEC_RC"
+if [ "$EXEC_RC" -ne 0 ]; then
+    exit "$EXEC_RC"
+fi
+
+# Clean up staged app and flush USB logs before offering reboot into Fedora.
+cleanup
+if command -v sync >/dev/null 2>&1; then
+    sync 2>/dev/null || true
+fi
+
+echo
+echo "================================================================"
+echo "  STEP 2 COMPLETE — READY FOR STEP 3 (FEDORA AURORA)"
+echo "================================================================"
+echo "After rebooting into Fedora, run Step 3 from this USB drive:"
+echo "  bash /run/media/\$USER/AURORA1TR/3-FINISH-IN-FEDORA.sh"
+echo
+
+if [ "$NO_REBOOT" -eq 0 ] && [ -t 0 ]; then
+    printf "macOS removed! Press 'r' + Enter to reboot into Fedora now, or press Enter to stay in 1TR Terminal: "
+    _rb_ans=""
+    IFS= read -r _rb_ans || _rb_ans=""
+    case "$_rb_ans" in
+        r|R)
+            echo "Syncing USB and rebooting into Fedora..."
+            if command -v sync >/dev/null 2>&1; then
+                sync 2>/dev/null || true
+            fi
+            if [ "$MOCK_MODE" -eq 1 ] && [ -n "${AURORA_USB_TEST_REBOOT_CMD:-}" ]; then
+                exec "$AURORA_USB_TEST_REBOOT_CMD"
+            elif [ -x /sbin/reboot ]; then
+                exec /sbin/reboot
+            elif command -v reboot >/dev/null 2>&1; then
+                exec reboot
+            else
+                echo "NOTE: reboot command not found. Please use Apple menu -> Restart." >&2
+            fi
+            ;;
+        *)
+            echo "Staying in 1TR Terminal. Restart into Fedora when ready for Step 3."
+            ;;
+    esac
+fi
+
+exit 0
