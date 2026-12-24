@@ -131,11 +131,21 @@ file_contains() {
     return 1
 }
 
-# Compare two small text files for line-by-line equality using shell builtins only.
+# Compare two small files for byte equality. Uses `cmp -s` when available
+# (binary/NUL-safe), falling back to a byte-size + line comparison when absent.
 files_identical() {
     _fi_a="$1"
     _fi_b="$2"
     [ -r "$_fi_a" ] && [ -r "$_fi_b" ] || return 1
+    if command -v cmp >/dev/null 2>&1; then
+        cmp -s "$_fi_a" "$_fi_b"
+        return $?
+    fi
+    if command -v wc >/dev/null 2>&1; then
+        _fi_sa="$(wc -c < "$_fi_a" 2>/dev/null || echo x)"
+        _fi_sb="$(wc -c < "$_fi_b" 2>/dev/null || echo y)"
+        [ "$_fi_sa" = "$_fi_sb" ] || return 1
+    fi
     _fi_la=""
     _fi_lb=""
     exec 7<"$_fi_a" 8<"$_fi_b"
@@ -152,6 +162,24 @@ files_identical() {
     done
     exec 7<&- 8<&-
     return 0
+}
+
+# Atomically restore <stub>/aura from its durable sibling backup on $STUB_VOL
+# via copy-to-sibling + chmod + atomic mv (never truncating $AURA_ORIG_PATH).
+restore_aura_atomically() {
+    _ra_src="$1"
+    _ra_dst="$2"
+    _ra_tmp="${_ra_dst}.restore.$$"
+    rm -f "$_ra_tmp" 2>/dev/null || true
+    if cp "$_ra_src" "$_ra_tmp" 2>/dev/null &&
+       files_identical "$_ra_src" "$_ra_tmp" &&
+       chmod 0755 "$_ra_tmp" 2>/dev/null &&
+       mv -f "$_ra_tmp" "$_ra_dst" 2>/dev/null &&
+       files_identical "$_ra_src" "$_ra_dst"; then
+        return 0
+    fi
+    rm -f "$_ra_tmp" 2>/dev/null || true
+    return 1
 }
 
 # shellcheck disable=SC2329  # invoked via trap
@@ -177,8 +205,7 @@ cleanup() {
             CLEANUP_FAILED=1
         elif [ -n "$AURA_ORIG_PATH" ] && [ -f "$AURA_ORIG_PATH" ] && [ -r "$AURA_ORIG_PATH" ]; then
             if file_contains "$AURA_ORIG_PATH" "Aurora-WholeDisk-Eval.app"; then
-                if cp "$AURA_BACKUP" "$AURA_ORIG_PATH" 2>/dev/null && files_identical "$AURA_BACKUP" "$AURA_ORIG_PATH"; then
-                    chmod 0755 "$AURA_ORIG_PATH" 2>/dev/null || true
+                if restore_aura_atomically "$AURA_BACKUP" "$AURA_ORIG_PATH"; then
                     rm -f "$AURA_BACKUP" 2>/dev/null || true
                 else
                     echo "ERROR: failed to restore original $AURA_ORIG_PATH; backup preserved at $AURA_BACKUP and staged app kept at $STAGED_APP" >&2
@@ -194,8 +221,7 @@ cleanup() {
             fi
         else
             echo "WARNING: $AURA_ORIG_PATH is missing or unreadable during cleanup; preserving backup at $AURA_BACKUP" >&2
-            if [ -n "$AURA_ORIG_PATH" ] && cp "$AURA_BACKUP" "$AURA_ORIG_PATH" 2>/dev/null; then
-                chmod 0755 "$AURA_ORIG_PATH" 2>/dev/null || true
+            if [ -n "$AURA_ORIG_PATH" ] && restore_aura_atomically "$AURA_BACKUP" "$AURA_ORIG_PATH"; then
                 echo "NOTE: Restored missing $AURA_ORIG_PATH from backup (backup also preserved at $AURA_BACKUP)." >&2
             else
                 echo "ERROR: could not restore missing/unreadable $AURA_ORIG_PATH; backup preserved at $AURA_BACKUP" >&2
@@ -477,23 +503,35 @@ if [ ! -f "$PREFLIGHT_SCRIPT" ]; then
     echo "ERROR: missing preflight script: $PREFLIGHT_SCRIPT" >&2
     exit 1
 fi
-if [ -d "$LOGS_DIR" ] && [ -w "$LOGS_DIR" ]; then
-    PF_ACTIVE_LOG="$PREFLIGHT_LOG"
-else
-    PF_TMP_LOG="${TMP_ROOT}/aurora-go-preflight.$$.log"
-    PF_ACTIVE_LOG="$PF_TMP_LOG"
-    KEEP_PF_TMP_LOG=1
-    echo "WARNING: USB logs directory ($LOGS_DIR) is not writable; using temporary preflight log $PF_ACTIVE_LOG." >&2
-fi
-bash "$PREFLIGHT_SCRIPT" --volume "$STUB_VOL" --log "$PF_ACTIVE_LOG" || PREFLIGHT_RC=$?
-if [ -r "$PF_ACTIVE_LOG" ]; then
+PF_TMP_LOG="${TMP_ROOT}/aurora-go-preflight.$$.log"
+PF_ACTIVE_LOG="$PF_TMP_LOG"
+bash "$PREFLIGHT_SCRIPT" --volume "$STUB_VOL" --log "$PF_TMP_LOG" || PREFLIGHT_RC=$?
+PF_LOG_PARTIAL=0
+if [ -r "$PF_TMP_LOG" ]; then
+    if file_contains "$PF_TMP_LOG" "Diagnostic log saved at (partial"; then
+        PF_LOG_PARTIAL=1
+    fi
+    if [ -d "$LOGS_DIR" ] && [ -w "$LOGS_DIR" ] && cp "$PF_TMP_LOG" "$PREFLIGHT_LOG" 2>/dev/null && [ -s "$PREFLIGHT_LOG" ]; then
+        PF_ACTIVE_LOG="$PREFLIGHT_LOG"
+        sync 2>/dev/null || true
+    else
+        KEEP_PF_TMP_LOG=1
+        echo "WARNING: Could not mirror preflight log to USB ($PREFLIGHT_LOG); retained temporary log at $PF_TMP_LOG." >&2
+    fi
     print_preflight_summary "$PF_ACTIVE_LOG"
+else
+    PF_LOG_PARTIAL=1
+    echo "WARNING: Preflight did not produce a readable log at $PF_TMP_LOG." >&2
 fi
 echo "Preflight exit code: $PREFLIGHT_RC"
 
 if [ "$MODE" = "preflight" ]; then
     echo
-    echo "Preflight-only mode complete. Full log: $PF_ACTIVE_LOG"
+    if [ "$PF_LOG_PARTIAL" -eq 0 ] && [ -s "$PF_ACTIVE_LOG" ]; then
+        echo "Preflight-only mode complete. Full log: $PF_ACTIVE_LOG"
+    else
+        echo "Preflight-only mode complete (partial/incomplete log: $PF_ACTIVE_LOG)."
+    fi
     exit "$PREFLIGHT_RC"
 fi
 
@@ -598,13 +636,15 @@ fi
 echo "Staged app:      $STAGED_APP"
 
 if [ "$MODE" = "gui" ]; then
-    # Back up existing <stub>/aura wrapper BEFORE launching GUI (fail closed if
-    # backup fails so we never risk losing the original <stub>/aura).
+    # Back up existing <stub>/aura wrapper as a durable sibling on $STUB_VOL
+    # BEFORE launching GUI (defense in depth alongside AURORA_SKIP_INSTALL_COMMAND=1
+    # so <stub>/aura is neither overwritten nor backed up only in volatile /tmp).
     AURA_ORIG_PATH="${STUB_VOL}/aura"
     if [ -f "$AURA_ORIG_PATH" ]; then
         AURA_EXISTED_ORIG=1
-        AURA_BACKUP="${TMP_ROOT}/aurora-go-orig-aura.$$"
-        if ! cp "$AURA_ORIG_PATH" "$AURA_BACKUP" || [ ! -f "$AURA_BACKUP" ]; then
+        AURA_BACKUP="${STUB_VOL}/.aurora-go-orig-aura.$$"
+        if ! cp "$AURA_ORIG_PATH" "$AURA_BACKUP" || ! files_identical "$AURA_ORIG_PATH" "$AURA_BACKUP"; then
+            rm -f "$AURA_BACKUP" 2>/dev/null || true
             echo "ERROR: failed to back up original $AURA_ORIG_PATH to $AURA_BACKUP; refusing to launch GUI." >&2
             exit 1
         fi
@@ -615,7 +655,7 @@ if [ "$MODE" = "gui" ]; then
     echo "      Use Utilities -> Remove macOS... inside the app."
     echo "      Temporary app will be removed when the GUI exits (unless <stub>/aura restore fails)."
     GUI_RC=0
-    "$STAGED_BIN" || GUI_RC=$?
+    AURORA_SKIP_INSTALL_COMMAND=1 "$STAGED_BIN" || GUI_RC=$?
     cleanup
     if [ "$GUI_RC" -eq 0 ] && [ "$CLEANUP_FAILED" -ne 0 ]; then
         exit 1

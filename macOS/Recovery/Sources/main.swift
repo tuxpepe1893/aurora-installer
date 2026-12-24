@@ -64,7 +64,10 @@ final class InstallerModel {
   var restartingWithoutAccount = false { didSet { changed() } }
   var restartingCompletedSetup = false { didSet { changed() } }
   var removingMacOS = false { didSet { changed() } }
-  var macOSRemovalIncomplete = false { didSet { changed() } }
+  var macOSRemovalIncomplete: Bool =
+    RecoveryActions.inRecovery && !RecoveryActions.isPreview
+    && RecoveryActions.hasJournalEntryOrLookupError()
+  { didSet { changed() } }
   var accountNeedsAuthorization = false { didSet { changed() } }
   /// A separate recovery account can be created but nothing of it exists
   /// yet. It stays out of the way: Restart defers it, and holding Shift on
@@ -114,6 +117,17 @@ final class InstallerModel {
   func showRecoveryAccountSetup() {
     guard canOpenRecoveryAccountSetup else { return }
     stage = .account
+  }
+
+  func refreshMacOSRemovalInterlock(_ sync: @escaping @MainActor (Bool) -> Void) {
+    guard RecoveryActions.inRecovery, !RecoveryActions.isPreview else { return }
+    DispatchQueue.global(qos: .userInitiated).async {
+      let incomplete = RecoveryActions.hasIncompleteMacOSRemoval()
+      Task { @MainActor in
+        self.macOSRemovalIncomplete = incomplete
+        sync(incomplete)
+      }
+    }
   }
 
   func resumeAccountSetup() {
@@ -783,13 +797,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     if renderPreviewIfRequested(window) { return }
     if model.stage1Update != nil {
       // Updating Stage 1 changes boot policy, so it checks this Recovery first.
+      model.refreshMacOSRemovalInterlock { [weak self] in self?.macOSRemoval.syncIncompleteState($0)
+      }
       model.startLaunchCheck()
     } else if model.recoveryInterface && RecoveryActions.inRecovery {
       // Restoring an already enrolled stage 2 does not change boot policy.
+      model.refreshMacOSRemovalInterlock { [weak self] in self?.macOSRemoval.syncIncompleteState($0)
+      }
       model.prepareRecoveryTools()
       model.resumeAccountSetup()
     } else {
       // Start the check at once: Continue waits for it, with a spinner.
+      model.refreshMacOSRemovalInterlock { [weak self] in self?.macOSRemoval.syncIncompleteState($0)
+      }
       model.startLaunchCheck()
     }
   }
@@ -819,9 +839,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)),
       keyEquivalent: "")
     application.addItem(.separator())
-    application.addItem(
-      withTitle: "Quit Aurora Installer", action: #selector(NSApplication.terminate(_:)),
+    let quit = application.addItem(
+      withTitle: "Quit Aurora Installer", action: #selector(quitApplication(_:)),
       keyEquivalent: "q")
+    quit.target = self
 
     let edit = submenu("Edit")
     edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
@@ -927,12 +948,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     return true
   }
 
+  @objc private func quitApplication(_ sender: Any?) { NSApp.terminate(sender) }
+
   @objc private func createRecoveryAccount(_ sender: Any?) { model.showRecoveryAccountSetup() }
 
   @objc private func removeMacOS(_ sender: Any?) { macOSRemoval.start() }
 
   @objc func validateMenuItem(_ item: NSMenuItem) -> Bool {
-    if item.action == #selector(NSApplication.terminate(_:)) {
+    if item.action == #selector(quitApplication(_:)) {
       return !macOSRemoval.running
     }
     if item.action == #selector(removeMacOS(_:)) {

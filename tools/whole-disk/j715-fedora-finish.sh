@@ -166,9 +166,21 @@ import importlib.util, json, os, sys, uuid
 esp, py_path, use_fw, exp_esp, exp_rem = sys.argv[1:6]
 ZERO = "00000000-0000-0000-0000-000000000000"
 VALID_INTERMEDIATE = {
-    "moving", "moving-stub", "moving-esp", "moving-boot",
-    "moving-root", "moved-root", "root-shrinking", "root-shrunk",
+    "moving", "moving-stub", "moved-stub", "moving-esp", "moved-esp",
+    "moving-boot", "moved-boot", "moving-root", "moved-root",
+    "root-shrinking", "root-shrunk", "root-adding", "root-added",
+    "root-removed", "grown",
 }
+
+def lstat_exists(path):
+    try:
+        os.lstat(path)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        print("INVALID_ESP_IO")
+        sys.exit(0)
 
 def canon_uuid(val):
     if not isinstance(val, str) or len(val.encode("utf-8")) != 36:
@@ -216,12 +228,12 @@ grow_p = os.path.join(base, "grow-luks.json")
 rem_p = os.path.join(base, "removed.json")
 clm_p = os.path.join(base, "claimed.json")
 
-if os.path.lexists(grow_p):
+if lstat_exists(grow_p):
     print("GROW_PENDING")
     sys.exit(0)
 
-rem_exists = os.path.lexists(rem_p)
-clm_exists = os.path.lexists(clm_p)
+rem_exists = lstat_exists(rem_p)
+clm_exists = lstat_exists(clm_p)
 
 rem_obj = None
 if rem_exists:
@@ -375,19 +387,39 @@ PY
 
 restore_fstab_swap_entry() {
     local swapfile="$1"
-    local swap_ere
+    local swap_ere active_cnt="" tag_cnt="" rc=0
+    local tag="# aurora-whole-disk-disabled:"
     swap_ere="$(escape_ere "$swapfile")"
     if [[ ! -f "$FSTAB" || ! -r "$FSTAB" ]]; then
         log "ERROR: $FSTAB is missing or unreadable; cannot restore $swapfile entry."
         return 1
     fi
-    if grep -Eq "^[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB"; then
+    active_cnt="$(grep -Ec "^[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB" 2>/dev/null)" || rc=$?
+    if (( rc > 1 )); then
+        log "ERROR: Failed to read $FSTAB while checking $swapfile entries (grep rc=$rc)."
+        return 1
+    fi
+    active_cnt="${active_cnt:-0}"
+    if (( active_cnt == 1 )); then
         log "$swapfile entry is already active in $FSTAB"
         return 0
+    elif (( active_cnt > 1 )); then
+        log "ERROR: Multiple active $swapfile entries ($active_cnt) found in $FSTAB."
+        return 1
     fi
-    if grep -Eq "^[[:space:]]*#[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB"; then
+    rc=0
+    tag_cnt="$(grep -Ec "^[[:space:]]*${tag}[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB" 2>/dev/null)" || rc=$?
+    if (( rc > 1 )); then
+        log "ERROR: Failed to read $FSTAB while searching tagged $swapfile entry (grep rc=$rc)."
+        return 1
+    fi
+    tag_cnt="${tag_cnt:-0}"
+    if (( tag_cnt > 1 )); then
+        log "ERROR: Multiple tagged disabled $swapfile entries ($tag_cnt) found in $FSTAB."
+        return 1
+    elif (( tag_cnt == 1 )); then
         log "Re-enabling $swapfile in $FSTAB"
-        if ! sed -i -E "s|^([[:space:]]*)#[[:space:]]*(${swap_ere}[[:space:]])|\1\2|" "$FSTAB"; then
+        if ! sed -i -E "s|^([[:space:]]*)${tag}[[:space:]]*(${swap_ere}[[:space:]])|\1\2|" "$FSTAB"; then
             log "ERROR: Failed to uncomment $swapfile in $FSTAB."
             return 1
         fi
@@ -413,11 +445,13 @@ restore_fstab_swap_entry() {
             restorecon -v "$FSTAB" >> "$LOG_FILE" 2>&1 || true
         fi
     else
-        log "ERROR: No commented $swapfile entry in $FSTAB and no verified backup line available."
+        log "ERROR: No Step-3 tagged disabled $swapfile entry in $FSTAB and no verified backup line available."
         return 1
     fi
-    if ! grep -Eq "^[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB"; then
-        log "ERROR: $swapfile entry is not active in $FSTAB after restore."
+    rc=0
+    active_cnt="$(grep -Ec "^[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB" 2>/dev/null)" || rc=$?
+    if (( rc != 0 )) || [[ "$active_cnt" != "1" ]]; then
+        log "ERROR: Expected exactly 1 active $swapfile entry in $FSTAB after restore (got ${active_cnt:-0}, rc=$rc)."
         return 1
     fi
     return 0
@@ -434,6 +468,7 @@ dump_diagnostics() {
 }
 
 mirror_log_to_usb() {
+    [[ "${AURORA_AUTO_SKIP_USB_MIRROR:-0}" == "1" ]] && return 0
     local target_dir=""
     if [[ -n "${USB_LOGS_DIR:-}" && -d "$USB_LOGS_DIR" && -w "$USB_LOGS_DIR" ]]; then
         target_dir="$USB_LOGS_DIR"
@@ -497,13 +532,16 @@ remove_temp_boot_overrides() {
             if [[ -r "$SYSCTL_PENDING_FLAG" ]]; then
                 expected_hung="$(tr -d '[:space:]' < "$SYSCTL_PENDING_FLAG" 2>/dev/null || true)"
             fi
-            if [[ "$expected_hung" =~ ^[0-9]+$ ]]; then
-                cur_hung="$(sysctl -n kernel.hung_task_panic 2>/dev/null || true)"
-                if [[ "$cur_hung" =~ ^[0-9]+$ && "$cur_hung" != "$expected_hung" ]]; then
+            if ! [[ "$expected_hung" =~ ^[0-9]+$ ]]; then
+                log "ERROR: $SYSCTL_PENDING_FLAG is missing a numeric original kernel.hung_task_panic value; cannot verify restore."
+                rc=1
+            else
+                cur_hung="$(sysctl -n kernel.hung_task_panic 2>/dev/null | tr -d '[:space:]' || true)"
+                if ! [[ "$cur_hung" =~ ^[0-9]+$ ]] || [[ "$cur_hung" != "$expected_hung" ]]; then
                     sysctl -w "kernel.hung_task_panic=$expected_hung" >> "$LOG_FILE" 2>&1 || true
-                    cur_hung="$(sysctl -n kernel.hung_task_panic 2>/dev/null || true)"
-                    if [[ "$cur_hung" != "$expected_hung" ]]; then
-                        log "ERROR: Live kernel.hung_task_panic=$cur_hung does not match original $expected_hung after sysctl restore."
+                    cur_hung="$(sysctl -n kernel.hung_task_panic 2>/dev/null | tr -d '[:space:]' || true)"
+                    if ! [[ "$cur_hung" =~ ^[0-9]+$ ]] || [[ "$cur_hung" != "$expected_hung" ]]; then
+                        log "ERROR: Live kernel.hung_task_panic='${cur_hung:-unreadable}' does not match original $expected_hung after sysctl restore."
                         rc=1
                     fi
                 fi
@@ -539,11 +577,21 @@ restore_swapfile() {
     fi
 
     # 1. Ensure a valid swapfile exists and activate it FIRST before committing /etc/fstab.
+    if [[ -L "$swapfile" ]]; then
+        log "ERROR: $swapfile is a symlink; refusing to modify or delete it."
+        return 1
+    fi
     if ! grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
+        local created_by_us=0
         if [[ -e "$swapfile" ]]; then
             if ! verify_swapfile_valid "$swapfile" "$expected_bytes"; then
-                log "WARNING: Existing inactive swapfile $swapfile is incomplete or invalid; removing and recreating..."
-                rm -f "$swapfile" || return 1
+                if [[ "$was_removed" == "1" ]]; then
+                    log "WARNING: Existing inactive swapfile $swapfile is incomplete or invalid; removing and recreating..."
+                    rm -f "$swapfile" || return 1
+                else
+                    log "ERROR: Existing file $swapfile is not a valid swapfile and was not removed by Step 3; refusing to delete unrecognized file."
+                    return 1
+                fi
             else
                 log "Valid swapfile already exists at $swapfile"
             fi
@@ -551,6 +599,7 @@ restore_swapfile() {
         if [[ ! -e "$swapfile" ]]; then
             log "Recreating Btrfs swapfile: $swapfile (size=$size_spec)"
             mkdir -p "$(dirname "$swapfile")" || return 1
+            created_by_us=1
             if ! btrfs filesystem mkswapfile --size "$size_spec" "$swapfile"; then
                 log "ERROR: Failed to recreate swapfile $swapfile"
                 rm -f "$swapfile" 2>/dev/null || true
@@ -559,7 +608,9 @@ restore_swapfile() {
         fi
         if ! verify_swapfile_valid "$swapfile" "$expected_bytes"; then
             log "ERROR: Swapfile $swapfile failed size/signature verification after creation."
-            rm -f "$swapfile" 2>/dev/null || true
+            if (( created_by_us == 1 )); then
+                rm -f "$swapfile" 2>/dev/null || true
+            fi
             return 1
         fi
         if command -v restorecon >/dev/null 2>&1; then
@@ -724,11 +775,20 @@ main() {
     if [[ "$esp_state" == "ROOT_SHRUNK" && "$move_active" == "inactive" && "$move_result" == "success" && "$claim_active" == "inactive" && "$claim_result" == "success" && "$grow_active" == "inactive" && "$grow_result" == "success" ]]; then
         local counter_file="$STATE_DIR/shrunk-reboot-count"
         local count=0
-        if [[ -f "$counter_file" ]]; then
-            IFS= read -r count < "$counter_file" || count=0
-        fi
-        if ! [[ "$count" =~ ^[0-9]+$ ]]; then
-            count=1
+        if [[ -e "$counter_file" ]]; then
+            if [[ ! -f "$counter_file" || ! -r "$counter_file" ]]; then
+                log "ERROR: Anti-loop counter $counter_file is unreadable; refusing automatic reboot."
+                dump_diagnostics
+                mirror_log_to_usb
+                exit 1
+            fi
+            count="$(tr -d '[:space:]' < "$counter_file" 2>/dev/null || true)"
+            if ! [[ "$count" =~ ^[0-9]+$ ]]; then
+                log "ERROR: Anti-loop counter $counter_file is malformed ('$count'); refusing automatic reboot."
+                dump_diagnostics
+                mirror_log_to_usb
+                exit 1
+            fi
         fi
         if (( count >= 1 )); then
             log "ERROR: Anti-loop protection triggered: shrunk-reboot-count=$count (>= 1) while still at ROOT_SHRUNK. Refusing automatic reboot."
@@ -900,6 +960,7 @@ acquire_lock() {
 }
 
 mirror_log_to_usb() {
+    [[ "${AURORA_AUTO_SKIP_USB_MIRROR:-0}" == "1" ]] && return 0
     if [[ -d "$USB_LOGS_DIR" && -w "$USB_LOGS_DIR" && -f "$LOG_FILE" ]]; then
         local ts dst
         ts="$(date '+%Y%m%d-%H%M%S' 2>/dev/null || echo latest)"
@@ -949,13 +1010,16 @@ remove_temp_boot_overrides() {
             if [[ -r "$SYSCTL_PENDING_FLAG" ]]; then
                 expected_hung="$(tr -d '[:space:]' < "$SYSCTL_PENDING_FLAG" 2>/dev/null || true)"
             fi
-            if [[ "$expected_hung" =~ ^[0-9]+$ ]]; then
-                cur_hung="$(sysctl -n kernel.hung_task_panic 2>/dev/null || true)"
-                if [[ "$cur_hung" =~ ^[0-9]+$ && "$cur_hung" != "$expected_hung" ]]; then
+            if ! [[ "$expected_hung" =~ ^[0-9]+$ ]]; then
+                log "ERROR: $SYSCTL_PENDING_FLAG is missing a numeric original kernel.hung_task_panic value; cannot verify restore."
+                rc=1
+            else
+                cur_hung="$(sysctl -n kernel.hung_task_panic 2>/dev/null | tr -d '[:space:]' || true)"
+                if ! [[ "$cur_hung" =~ ^[0-9]+$ ]] || [[ "$cur_hung" != "$expected_hung" ]]; then
                     sysctl -w "kernel.hung_task_panic=$expected_hung" >> "$LOG_FILE" 2>&1 || true
-                    cur_hung="$(sysctl -n kernel.hung_task_panic 2>/dev/null || true)"
-                    if [[ "$cur_hung" != "$expected_hung" ]]; then
-                        log "ERROR: Live kernel.hung_task_panic=$cur_hung does not match original $expected_hung after sysctl restore."
+                    cur_hung="$(sysctl -n kernel.hung_task_panic 2>/dev/null | tr -d '[:space:]' || true)"
+                    if ! [[ "$cur_hung" =~ ^[0-9]+$ ]] || [[ "$cur_hung" != "$expected_hung" ]]; then
+                        log "ERROR: Live kernel.hung_task_panic='${cur_hung:-unreadable}' does not match original $expected_hung after sysctl restore."
                         rc=1
                     fi
                 fi
@@ -1034,9 +1098,21 @@ import importlib.util, json, os, sys, uuid
 esp, py_path, use_fw, exp_esp, exp_rem = sys.argv[1:6]
 ZERO = "00000000-0000-0000-0000-000000000000"
 VALID_INTERMEDIATE = {
-    "moving", "moving-stub", "moving-esp", "moving-boot",
-    "moving-root", "moved-root", "root-shrinking", "root-shrunk",
+    "moving", "moving-stub", "moved-stub", "moving-esp", "moved-esp",
+    "moving-boot", "moved-boot", "moving-root", "moved-root",
+    "root-shrinking", "root-shrunk", "root-adding", "root-added",
+    "root-removed", "grown",
 }
+
+def lstat_exists(path):
+    try:
+        os.lstat(path)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        print("INVALID_ESP_IO")
+        sys.exit(0)
 
 def canon_uuid(val):
     if not isinstance(val, str) or len(val.encode("utf-8")) != 36:
@@ -1084,12 +1160,12 @@ grow_p = os.path.join(base, "grow-luks.json")
 rem_p = os.path.join(base, "removed.json")
 clm_p = os.path.join(base, "claimed.json")
 
-if os.path.lexists(grow_p):
+if lstat_exists(grow_p):
     print("GROW_PENDING")
     sys.exit(0)
 
-rem_exists = os.path.lexists(rem_p)
-clm_exists = os.path.lexists(clm_p)
+rem_exists = lstat_exists(rem_p)
+clm_exists = lstat_exists(clm_p)
 
 rem_obj = None
 if rem_exists:
@@ -1238,19 +1314,39 @@ PY
 
 restore_fstab_swap_entry() {
     local swapfile="$1"
-    local swap_ere
+    local swap_ere active_cnt="" tag_cnt="" rc=0
+    local tag="# aurora-whole-disk-disabled:"
     swap_ere="$(escape_ere "$swapfile")"
     if [[ ! -f "$FSTAB" || ! -r "$FSTAB" ]]; then
         log "ERROR: $FSTAB is missing or unreadable; cannot restore $swapfile entry."
         return 1
     fi
-    if grep -Eq "^[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB"; then
+    active_cnt="$(grep -Ec "^[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB" 2>/dev/null)" || rc=$?
+    if (( rc > 1 )); then
+        log "ERROR: Failed to read $FSTAB while checking $swapfile entries (grep rc=$rc)."
+        return 1
+    fi
+    active_cnt="${active_cnt:-0}"
+    if (( active_cnt == 1 )); then
         log "$swapfile entry is already active in $FSTAB"
         return 0
+    elif (( active_cnt > 1 )); then
+        log "ERROR: Multiple active $swapfile entries ($active_cnt) found in $FSTAB."
+        return 1
     fi
-    if grep -Eq "^[[:space:]]*#[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB"; then
+    rc=0
+    tag_cnt="$(grep -Ec "^[[:space:]]*${tag}[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB" 2>/dev/null)" || rc=$?
+    if (( rc > 1 )); then
+        log "ERROR: Failed to read $FSTAB while searching tagged $swapfile entry (grep rc=$rc)."
+        return 1
+    fi
+    tag_cnt="${tag_cnt:-0}"
+    if (( tag_cnt > 1 )); then
+        log "ERROR: Multiple tagged disabled $swapfile entries ($tag_cnt) found in $FSTAB."
+        return 1
+    elif (( tag_cnt == 1 )); then
         log "Re-enabling $swapfile in $FSTAB"
-        if ! sed -i -E "s|^([[:space:]]*)#[[:space:]]*(${swap_ere}[[:space:]])|\1\2|" "$FSTAB"; then
+        if ! sed -i -E "s|^([[:space:]]*)${tag}[[:space:]]*(${swap_ere}[[:space:]])|\1\2|" "$FSTAB"; then
             log "ERROR: Failed to uncomment $swapfile in $FSTAB."
             return 1
         fi
@@ -1276,11 +1372,13 @@ restore_fstab_swap_entry() {
             restorecon -v "$FSTAB" >> "$LOG_FILE" 2>&1 || true
         fi
     else
-        log "ERROR: No commented $swapfile entry in $FSTAB and no verified backup line available."
+        log "ERROR: No Step-3 tagged disabled $swapfile entry in $FSTAB and no verified backup line available."
         return 1
     fi
-    if ! grep -Eq "^[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB"; then
-        log "ERROR: $swapfile entry is not active in $FSTAB after restore."
+    rc=0
+    active_cnt="$(grep -Ec "^[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB" 2>/dev/null)" || rc=$?
+    if (( rc != 0 )) || [[ "$active_cnt" != "1" ]]; then
+        log "ERROR: Expected exactly 1 active $swapfile entry in $FSTAB after restore (got ${active_cnt:-0}, rc=$rc)."
         return 1
     fi
     return 0
@@ -1357,24 +1455,36 @@ escape_ere() {
 }
 
 show_status() {
-    local esp=""
-    esp="$(find_esp || true)"
+    local esp="" esp_verified=0
+    if esp="$(resolve_verified_esp 2>/dev/null)"; then
+        esp_verified=1
+    else
+        esp="$(find_esp || true)"
+    fi
     echo "================================================================"
     echo "  J715 Whole-Disk Step 3 Status (Read-Only)"
     echo "================================================================"
-    echo "ESP path:        ${esp:-unknown}"
+    if (( esp_verified == 1 )); then
+        echo "ESP path:        $esp"
+    elif [[ -n "$esp" ]]; then
+        echo "ESP path:        $esp (UNVERIFIED fallback — run with sudo for firmware-verified ESP)"
+    else
+        echo "ESP path:        unknown"
+    fi
     if [[ -n "$esp" ]]; then
+        local esp_note=""
+        (( esp_verified == 0 )) && esp_note=" [unverified fallback mount]"
         if [[ -r "$esp/aurora/whole-disk/removed.json" ]]; then
-            echo "removed.json:    PRESENT (phase=$(read_json_field "$esp/aurora/whole-disk/removed.json" phase || echo invalid))"
+            echo "removed.json:    PRESENT (phase=$(read_json_field "$esp/aurora/whole-disk/removed.json" phase || echo invalid))${esp_note}"
         elif [[ -d "$esp" && ! -r "$esp" ]]; then
             echo "removed.json:    unreadable without root (run with sudo for full ESP inspection)"
         else
-            echo "removed.json:    absent (Step 2 in 1TR has not removed macOS yet, or claim already finished)"
+            echo "removed.json:    absent (Step 2 in 1TR has not removed macOS yet, or claim already finished)${esp_note}"
         fi
         if [[ -r "$esp/aurora/whole-disk/claimed.json" ]]; then
-            echo "claimed.json:    PRESENT (phase=$(read_json_field "$esp/aurora/whole-disk/claimed.json" phase || echo invalid))"
+            echo "claimed.json:    PRESENT (phase=$(read_json_field "$esp/aurora/whole-disk/claimed.json" phase || echo invalid))${esp_note}"
         elif [[ -d "$esp" && -r "$esp" ]]; then
-            echo "claimed.json:    absent"
+            echo "claimed.json:    absent${esp_note}"
         fi
     fi
     echo "Experimental:    $([[ -f "$ETC_DIR/whole-disk-experimental" ]] && echo ENABLED || echo disabled)"
@@ -1384,7 +1494,7 @@ show_status() {
         swap_ere="$(escape_ere "$SWAPFILE")"
         if grep -Eq "^[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB"; then
             echo "fstab swap:      active entry"
-        elif grep -Eq "^[[:space:]]*#[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB"; then
+        elif grep -Eq "^[[:space:]]*# aurora-whole-disk-disabled:[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB" || grep -Eq "^[[:space:]]*#[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB"; then
             echo "fstab swap:      commented out"
         else
             echo "fstab swap:      not listed"
@@ -1465,6 +1575,7 @@ restore_swap_explicit() {
     local size_spec="24g"
     local expected_bytes="0"
     local had_fstab="1"
+    local state_was_removed="0"
     local need_swap_restore=1
     local state_move_was_enabled=0
     local state_claim_was_enabled=0
@@ -1478,6 +1589,7 @@ restore_swap_explicit() {
         size_spec="${SWAP_SIZE_SPEC:-24g}"
         expected_bytes="${SWAP_SIZE_BYTES:-0}"
         had_fstab="${SWAP_HAD_FSTAB_ENTRY:-0}"
+        state_was_removed="${SWAP_WAS_REMOVED:-0}"
         state_move_was_enabled="${MOVE_WAS_ENABLED:-0}"
         state_claim_was_enabled="${CLAIM_WAS_ENABLED:-0}"
         state_created_exp="${CREATED_EXP_FLAG:-1}"
@@ -1488,10 +1600,16 @@ restore_swap_explicit() {
         fi
     fi
 
-    # Centralized fail-closed ESP receipt classification (R3-05, R3-13).
+    # Centralized fail-closed ESP receipt classification (R3-05, R3-13, R4-03).
     esp_state="$(classify_esp_state "$esp" "$state_exp_esp" "$state_exp_rem")"
     case "$esp_state" in
-        PRE_REMOVAL|CLAIMED)
+        PRE_REMOVAL)
+            if is_already_armed; then
+                echo "ERROR: ESP shows PRE_REMOVAL while armed migration state/overrides exist; refusing to disarm without valid removal/claim receipts." >&2
+                return 1
+            fi
+            ;;
+        CLAIMED)
             ;;
         REMOVED)
             # Confirm disk geometry is still strictly at stage=initial before disarming.
@@ -1562,17 +1680,32 @@ restore_swap_explicit() {
     fi
 
     if (( need_swap_restore == 1 )); then
-        local swap_ere
+        local swap_ere created_by_us=0 swap_owned_by_step3=0
         swap_ere="$(escape_ere "$SWAPFILE")"
+        if [[ "$state_was_removed" == "1" ]]; then
+            swap_owned_by_step3=1
+        elif (( has_state_env == 0 )) && [[ -r "$FSTAB" ]] && grep -Eq "^[[:space:]]*# aurora-whole-disk-disabled:[[:space:]]*${swap_ere}[[:space:]]" "$FSTAB"; then
+            swap_owned_by_step3=1
+        fi
         log "Running manual swapfile restore ($SWAPFILE, size=$size_spec)..."
+        if [[ -L "$SWAPFILE" ]]; then
+            log "ERROR: $SWAPFILE is a symlink; refusing to modify or delete it."
+            return 1
+        fi
         # 1. Verify/recreate swapfile and activate via swapon FIRST before editing /etc/fstab.
         if ! grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
             if [[ -e "$SWAPFILE" ]] && ! verify_swapfile_valid "$SWAPFILE" "$expected_bytes"; then
-                log "WARNING: Existing inactive swapfile $SWAPFILE is incomplete or invalid; removing and recreating..."
-                rm -f "$SWAPFILE" || return 1
+                if (( swap_owned_by_step3 == 1 )); then
+                    log "WARNING: Existing inactive swapfile $SWAPFILE is incomplete or invalid; removing and recreating..."
+                    rm -f "$SWAPFILE" || return 1
+                else
+                    log "ERROR: Existing file $SWAPFILE is not a valid swapfile and was not removed by Step 3; refusing to delete unrecognized file."
+                    return 1
+                fi
             fi
             if [[ ! -e "$SWAPFILE" ]]; then
                 mkdir -p "$(dirname "$SWAPFILE")" || return 1
+                created_by_us=1
                 if ! btrfs filesystem mkswapfile --size "$size_spec" "$SWAPFILE"; then
                     rm -f "$SWAPFILE" 2>/dev/null || true
                     log "ERROR: btrfs filesystem mkswapfile failed for $SWAPFILE."
@@ -1580,7 +1713,9 @@ restore_swap_explicit() {
                 fi
             fi
             if ! verify_swapfile_valid "$SWAPFILE" "$expected_bytes"; then
-                rm -f "$SWAPFILE" 2>/dev/null || true
+                if (( created_by_us == 1 )); then
+                    rm -f "$SWAPFILE" 2>/dev/null || true
+                fi
                 log "ERROR: Swapfile $SWAPFILE failed size/signature verification."
                 return 1
             fi
@@ -1617,7 +1752,25 @@ restore_swap_explicit() {
         log "ERROR: Swapfile step finished, but disarming services/overrides was incomplete; preserving $STATE_DIR/state.env."
         return 1
     fi
-    rm -f "$STATE_DIR/state.env" "$STATE_DIR/state.env.tmp" "$STATE_DIR/shrunk-reboot-count" "$STATE_DIR/fstab.pre-reclaim" "$STATE_DIR/fstab.pre-reclaim.tmp" "$SYSCTL_PENDING_FLAG"
+    if [[ "$esp_state" == "CLAIMED" ]]; then
+        local completed_json="$STATE_DIR/completed.json"
+        local now_iso managed_swap_json="false"
+        (( need_swap_restore == 1 )) && managed_swap_json="true"
+        now_iso="$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo unknown)"
+        if ! mkdir -p "$STATE_DIR" || \
+           ! printf '{"status":"completed","completedAt":"%s","managedSwap":%s}\n' "$now_iso" "$managed_swap_json" > "${completed_json}.tmp" || \
+           ! mv -f -T "${completed_json}.tmp" "$completed_json" || \
+           [[ ! -f "$completed_json" || -L "$completed_json" || ! -s "$completed_json" ]]; then
+            rm -f "${completed_json}.tmp" 2>/dev/null || true
+            log "ERROR: Failed to publish $completed_json during CLAIMED cleanup; preserving $STATE_DIR/state.env."
+            return 1
+        fi
+    fi
+    if ! rm -f "$STATE_DIR/state.env" "$STATE_DIR/state.env.tmp" "$STATE_DIR/shrunk-reboot-count" "$STATE_DIR/fstab.pre-reclaim" "$STATE_DIR/fstab.pre-reclaim.tmp" "$SYSCTL_PENDING_FLAG" || [[ -e "$STATE_DIR/state.env" ]]; then
+        log "ERROR: Failed to remove recovery state files in $STATE_DIR."
+        return 1
+    fi
+    sync 2>/dev/null || true
     swapon --show 2>&1 || true
     log "Swapfile restore complete (disarmed and verified)."
 }
@@ -1799,7 +1952,13 @@ if [[ "$MODE" == "dry-run" ]]; then
         echo "Dry-run FAILED: could not verify mounted EFI System Partition." >&2
         exit 1
     fi
-    ESP_STATE="$(classify_esp_state "$ESP")"
+    dry_exp_esp=""
+    dry_exp_rem=""
+    if [[ -r "$STATE_DIR/state.env" ]]; then
+        dry_exp_esp="$(bash -c 'source "$1" 2>/dev/null; printf "%s" "${EXPECTED_ESP_UUID:-}"' _ "$STATE_DIR/state.env")"
+        dry_exp_rem="$(bash -c 'source "$1" 2>/dev/null; printf "%s" "${EXPECTED_REMOVED_UUID:-}"' _ "$STATE_DIR/state.env")"
+    fi
+    ESP_STATE="$(classify_esp_state "$ESP" "$dry_exp_esp" "$dry_exp_rem")"
     case "$ESP_STATE" in
         CLAIMED)
             echo "Dry-run: whole-disk reclaim is ALREADY complete (CLAIMED). Running Step 3 would be a no-op or finish swapfile restore & cleanup."
@@ -2016,16 +2175,27 @@ rollback_on_exit() {
         fi
 
         # 1. Restore/verify swapfile and activate via swapon FIRST before re-enabling /etc/fstab!
-        local rb_swap_ready=1
+        local rb_swap_ready=1 rb_created_by_us=0
         if (( SWAP_WAS_REMOVED == 1 || SWAP_EXISTED_ORIG == 1 || SWAP_WAS_ACTIVE == 1 || SWAP_HAD_FSTAB == 1 )); then
-            if ! grep -Eq "^${rb_swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
+            if [[ -L "$SWAPFILE" ]]; then
+                log "ERROR: Rollback refused because $SWAPFILE is a symlink!"
+                rb_swap_ready=0
+                rb_errors=1
+            elif ! grep -Eq "^${rb_swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
                 if [[ -e "$SWAPFILE" ]] && ! verify_swapfile_valid "$SWAPFILE" "$SWAP_SIZE_BYTES"; then
-                    log "Rollback: removing incomplete/invalid swapfile $SWAPFILE before recreation..."
-                    rm -f "$SWAPFILE" || rb_errors=1
+                    if (( SWAP_WAS_REMOVED == 1 )); then
+                        log "Rollback: removing incomplete/invalid swapfile $SWAPFILE before recreation..."
+                        rm -f "$SWAPFILE" || rb_errors=1
+                    else
+                        log "ERROR: Rollback found unrecognized non-swap file at $SWAPFILE (not deleted by Step 3); refusing to delete it."
+                        rb_swap_ready=0
+                        rb_errors=1
+                    fi
                 fi
-                if [[ ! -e "$SWAPFILE" ]]; then
+                if (( rb_swap_ready == 1 )) && [[ ! -e "$SWAPFILE" ]]; then
                     log "Rollback: recreating $SWAPFILE (size=$SWAP_SIZE_SPEC)..."
                     mkdir -p "$(dirname "$SWAPFILE")" 2>/dev/null || true
+                    rb_created_by_us=1
                     if ! btrfs filesystem mkswapfile --size "$SWAP_SIZE_SPEC" "$SWAPFILE" >> "$LOG_FILE" 2>&1; then
                         log "ERROR: Rollback failed to recreate swapfile $SWAPFILE!"
                         rm -f "$SWAPFILE" 2>/dev/null || true
@@ -2035,7 +2205,9 @@ rollback_on_exit() {
                 fi
                 if (( rb_swap_ready == 1 )) && ! verify_swapfile_valid "$SWAPFILE" "$SWAP_SIZE_BYTES"; then
                     log "ERROR: Rollback swapfile $SWAPFILE failed size/signature verification!"
-                    rm -f "$SWAPFILE" 2>/dev/null || true
+                    if (( rb_created_by_us == 1 )); then
+                        rm -f "$SWAPFILE" 2>/dev/null || true
+                    fi
                     rb_swap_ready=0
                     rb_errors=1
                 fi
@@ -2053,7 +2225,10 @@ rollback_on_exit() {
                             rb_swap_ready=0
                             rb_errors=1
                         elif (( SWAP_WAS_ACTIVE == 0 )); then
-                            swapoff "$SWAPFILE" >> "$LOG_FILE" 2>&1 || true
+                            if ! swapoff "$SWAPFILE" >> "$LOG_FILE" 2>&1 || grep -Eq "^${rb_swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
+                                log "ERROR: Rollback failed to deactivate originally inactive $SWAPFILE via swapoff!"
+                                rb_errors=1
+                            fi
                         fi
                     fi
                 fi
@@ -2115,9 +2290,46 @@ if [[ -f "$FSTAB" ]]; then
 fi
 
 SWAPFILE_ERE="$(escape_ere "$SWAPFILE")"
-# Count ONLY active (uncommented) entries consistently with leading-whitespace support (R3-06).
-if [[ -f "$FSTAB" ]]; then
-    ACTIVE_FSTAB_COUNT="$(grep -Ec "^[[:space:]]*${SWAPFILE_ERE}[[:space:]]" "$FSTAB" || true)"
+FSTAB_COMMENT_TAG="# aurora-whole-disk-disabled:"
+FSTAB_EXISTED_ORIG=0
+count_fstab_matches() {
+    local pattern="$1" file="$2" count="" rc=0
+    [[ -f "$file" && -r "$file" ]] || return 2
+    count="$(grep -Ec "$pattern" "$file" 2>/dev/null)" || rc=$?
+    if (( rc == 0 || rc == 1 )); then
+        printf '%s\n' "${count:-0}"
+        return 0
+    fi
+    return "$rc"
+}
+
+query_unit_enabled() {
+    local unit="$1" out="" rc=0
+    out="$(systemctl is-enabled "$unit" 2>/dev/null)" || rc=$?
+    out="${out%%$'\n'*}"
+    case "$out" in
+        enabled|enabled-runtime)
+            echo "1"
+            return 0
+            ;;
+        disabled|static|indirect|linked|linked-runtime|masked|masked-runtime|generated|transient)
+            echo "0"
+            return 0
+            ;;
+        *)
+            log "ERROR: Could not determine prior enabled state of $unit (output='${out:-empty}', rc=$rc); refusing to arm." >&2
+            return 1
+            ;;
+    esac
+}
+
+# Count ONLY active (uncommented) entries consistently with leading-whitespace support (R3-06, R4-12).
+if [[ -e "$FSTAB" ]]; then
+    FSTAB_EXISTED_ORIG=1
+    if ! ACTIVE_FSTAB_COUNT="$(count_fstab_matches "^[[:space:]]*${SWAPFILE_ERE}[[:space:]]" "$FSTAB")"; then
+        log "ERROR: Failed to read $FSTAB while checking $SWAPFILE entries; aborting before any mutation."
+        exit 1
+    fi
     if (( ACTIVE_FSTAB_COUNT > 1 )); then
         log "ERROR: Multiple active $SWAPFILE entries ($ACTIVE_FSTAB_COUNT) found in $FSTAB; resolve manually first."
         exit 1
@@ -2128,18 +2340,30 @@ fi
 if [[ -r "$SWAPS_FILE" ]] && grep -Eq "^${SWAPFILE_ERE}[[:space:]]" "$SWAPS_FILE"; then
     SWAP_WAS_ACTIVE=1
 fi
-if [[ -f "$SWAPFILE" ]]; then
+# Validate swapfile identity & ownership BEFORE arming or deleting (R4-04).
+if [[ -L "$SWAPFILE" ]]; then
+    log "ERROR: $SWAPFILE is a symlink; refusing to manage or delete it."
+    exit 1
+elif [[ -e "$SWAPFILE" ]]; then
+    if [[ ! -f "$SWAPFILE" ]] || ! verify_swapfile_valid "$SWAPFILE" 0; then
+        log "ERROR: Existing path $SWAPFILE is not a valid swapfile; refusing to delete unrecognized file."
+        exit 1
+    fi
+    if (( SWAP_WAS_ACTIVE == 0 && SWAP_HAD_FSTAB == 0 )); then
+        log "ERROR: Existing inactive file $SWAPFILE is neither active in $SWAPS_FILE nor listed in $FSTAB; remove or manage it manually before running Step 3."
+        exit 1
+    fi
     SWAP_EXISTED_ORIG=1
     SWAP_SIZE_BYTES="$(stat -c %s "$SWAPFILE" 2>/dev/null || echo 0)"
     if (( SWAP_SIZE_BYTES > 0 )); then
         SWAP_SIZE_SPEC="$(compute_swap_size_spec "$SWAP_SIZE_BYTES")"
     fi
 fi
-if [[ "$(systemctl is-enabled aurora-whole-disk-move.service 2>/dev/null || true)" == "enabled" ]]; then
-    MOVE_WAS_ENABLED=1
+if ! MOVE_WAS_ENABLED="$(query_unit_enabled aurora-whole-disk-move.service)"; then
+    exit 1
 fi
-if [[ "$(systemctl is-enabled aurora-whole-disk-claim.service 2>/dev/null || true)" == "enabled" ]]; then
-    CLAIM_WAS_ENABLED=1
+if ! CLAIM_WAS_ENABLED="$(query_unit_enabled aurora-whole-disk-claim.service)"; then
+    exit 1
 fi
 
 log "Swapfile state: path=$SWAPFILE existed=$SWAP_EXISTED_ORIG active=$SWAP_WAS_ACTIVE fstab=$SWAP_HAD_FSTAB removed=$SWAP_WAS_REMOVED size=${SWAP_SIZE_BYTES}B (${SWAP_SIZE_SPEC})"
@@ -2148,27 +2372,37 @@ log "Swapfile state: path=$SWAPFILE existed=$SWAP_EXISTED_ORIG active=$SWAP_WAS_
 write_state_env
 ROLLBACK_ARMED=1
 
-# 1. Disable swapfile cleanly (comment fstab + swapoff + daemon-reload, NEVER mask alone).
+# 1. Disable swapfile cleanly (tag-comment fstab + swapoff + daemon-reload, NEVER mask alone).
 if (( SWAP_WAS_ACTIVE == 1 )) && grep -Eq "^${SWAPFILE_ERE}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
     log "[1/5] Turning off swapfile: swapoff $SWAPFILE"
     swapoff "$SWAPFILE"
 fi
-if (( SWAP_HAD_FSTAB == 1 )) && [[ -f "$FSTAB" ]] && grep -Eq "^[[:space:]]*${SWAPFILE_ERE}[[:space:]]" "$FSTAB"; then
-    log "[1/5] Commenting out $SWAPFILE in $FSTAB (preserving swap.target consistency)"
-    sed -i -E "s|^([[:space:]]*)(${SWAPFILE_ERE}[[:space:]])|\1# \2|" "$FSTAB"
+if (( SWAP_HAD_FSTAB == 1 )); then
+    if [[ ! -f "$FSTAB" || ! -r "$FSTAB" ]]; then
+        log "ERROR: $FSTAB disappeared or became unreadable before disabling $SWAPFILE."
+        exit 1
+    fi
+    log "[1/5] Commenting out $SWAPFILE in $FSTAB with Step-3 marker (preserving swap.target consistency)"
+    sed -i -E "s|^([[:space:]]*)(${SWAPFILE_ERE}[[:space:]])|\1${FSTAB_COMMENT_TAG} \2|" "$FSTAB"
     SWAP_COMMENTED_BY_US=1
     if command -v restorecon >/dev/null 2>&1; then
         restorecon -v "$FSTAB" >> "$LOG_FILE" 2>&1 || true
     fi
 fi
-if [[ -f "$FSTAB" ]] && grep -Eq "^[[:space:]]*${SWAPFILE_ERE}[[:space:]]" "$FSTAB"; then
-    log "ERROR: Active $SWAPFILE entry still remains in $FSTAB (commented_by_us=$SWAP_COMMENTED_BY_US); refusing to delete swapfile!"
-    exit 1
+if (( FSTAB_EXISTED_ORIG == 1 )) || [[ -e "$FSTAB" ]]; then
+    if ! REMAINING_FSTAB_ACTIVE="$(count_fstab_matches "^[[:space:]]*${SWAPFILE_ERE}[[:space:]]" "$FSTAB")"; then
+        log "ERROR: $FSTAB became unreadable or missing before deleting $SWAPFILE; refusing to delete swapfile!"
+        exit 1
+    fi
+    if (( REMAINING_FSTAB_ACTIVE != 0 )); then
+        log "ERROR: Active $SWAPFILE entry still remains in $FSTAB (count=$REMAINING_FSTAB_ACTIVE, commented_by_us=$SWAP_COMMENTED_BY_US); refusing to delete swapfile!"
+        exit 1
+    fi
 fi
 systemctl daemon-reload
 
 # 2. Persist SWAP_WAS_REMOVED=1 durably BEFORE deleting swapfile & balancing Btrfs.
-if [[ -f "$SWAPFILE" ]]; then
+if (( SWAP_EXISTED_ORIG == 1 )) && [[ -f "$SWAPFILE" && ! -L "$SWAPFILE" ]]; then
     log "[2/5] Temporarily removing $SWAPFILE (${SWAP_SIZE_SPEC}) and balancing Btrfs for shrink headroom..."
     SWAP_WAS_REMOVED=1
     write_state_env
@@ -2245,24 +2479,24 @@ ConditionPathExists=!${STATE_DIR}/state.env
 EOF
 chmod 0644 "$GROWFS_AT_DROPIN"
 
-CREATED_SYSCTL_DROPIN=1
 orig_hung_panic=""
-if command -v sysctl >/dev/null 2>&1; then
-    orig_hung_panic="$(sysctl -n kernel.hung_task_panic 2>/dev/null || true)"
+if ! command -v sysctl >/dev/null 2>&1; then
+    log "ERROR: sysctl command unavailable; cannot record or override kernel.hung_task_panic."
+    exit 1
 fi
-if [[ "$orig_hung_panic" =~ ^[0-9]+$ ]]; then
-    printf '%s\n' "$orig_hung_panic" > "$SYSCTL_PENDING_FLAG"
-else
-    : > "$SYSCTL_PENDING_FLAG"
+orig_hung_panic="$(sysctl -n kernel.hung_task_panic 2>/dev/null | tr -d '[:space:]' || true)"
+if ! [[ "$orig_hung_panic" =~ ^[0-9]+$ ]]; then
+    log "ERROR: Could not read numeric original kernel.hung_task_panic (got '${orig_hung_panic:-empty}'); refusing to override."
+    exit 1
 fi
+CREATED_SYSCTL_DROPIN=1
+printf '%s\n' "$orig_hung_panic" > "$SYSCTL_PENDING_FLAG"
 cat > "$SYSCTL_DROPIN" <<'EOF'
 # Temporary override while aurora-whole-disk Boot 2 FIFREEZE copies encrypted root.
 kernel.hung_task_panic = 0
 EOF
 chmod 0644 "$SYSCTL_DROPIN"
-if command -v sysctl >/dev/null 2>&1; then
-    sysctl -w kernel.hung_task_panic=0 >> "$LOG_FILE" 2>&1 || true
-fi
+sysctl -w kernel.hung_task_panic=0 >> "$LOG_FILE" 2>&1 || true
 
 CREATED_WATCHDOG_DROPIN=1
 cat > "$WATCHDOG_DROPIN" <<'EOF'
@@ -2288,9 +2522,11 @@ fi
 log "[5/5] Arming /etc/aurora/whole-disk-experimental and enabling reclaim services..."
 if [[ ! -f "$ETC_DIR/whole-disk-experimental" ]]; then
     CREATED_EXP_FLAG=1
+    write_state_env
     : > "$ETC_DIR/whole-disk-experimental"
+else
+    write_state_env
 fi
-write_state_env
 systemctl daemon-reload
 TRIED_ENABLE_RECLAIM_UNITS=1
 systemctl enable \

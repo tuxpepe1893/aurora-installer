@@ -50,6 +50,8 @@ USB_DIR="$(cd "$USB_DIR" && pwd)"
 
 SRC_TAR="${USB_DIR}/aurora-installer-src.tar.gz"
 APP_DST="${USB_DIR}/Aurora Installer.app"
+USB_LOCK_DIR="${USB_DIR}/.aurora-prepare.lock"
+USB_LOCK_HELD=0
 APP_STAGE_DIR=""
 APP_TMP=""
 APP_OLD_PARENT=""
@@ -206,6 +208,9 @@ cleanup_on_exit() {
     if [ -n "${APP_STAGE_DIR:-}" ] && [ -e "$APP_STAGE_DIR" ]; then
         rm -rf "$APP_STAGE_DIR" 2>/dev/null || true
     fi
+    if [ "${USB_LOCK_HELD:-0}" -eq 1 ] && [ -d "${USB_LOCK_DIR:-}" ]; then
+        rmdir "$USB_LOCK_DIR" 2>/dev/null || true
+    fi
     if [ "$rc" -ne 0 ]; then
         log_err ""
         log_err "ERROR: Step 1 failed (exit $rc)."
@@ -286,11 +291,15 @@ chmod 0755 "$BIN"
 
 dependencies="$(xcrun otool -L "$BIN")"
 if [ -d "$LOGS_DIR" ] && [ -w "$LOGS_DIR" ]; then
-    {
+    if ! {
         printf '%s\n' "--- otool -L OmarchyRecovery ---"
         printf '%s\n' "$dependencies"
         printf '%s\n' "--- end otool -L ---"
-    } >> "$LOG_FILE" 2>/dev/null || true
+    } >> "$LOG_FILE" 2>/dev/null; then
+        LOG_WRITE_FAILED=1
+    fi
+else
+    LOG_WRITE_FAILED=1
 fi
 case "$dependencies" in
     *"/SwiftUI.framework/"*|*"/Combine.framework/"*|*"/CryptoKit.framework/"*|*"/CryptoTokenKit.framework/"*)
@@ -364,6 +373,14 @@ run_logged "$WORK/bundle-lookup-check" "$APP"
 #    (Omit extended attributes / AppleDouble files on FAT32 with
 #    COPYFILE_DISABLE=1 and macOS BSD `cp -X -R`.)
 log_msg "[5/5] Installing Aurora Installer.app onto USB ($USB_DIR)..."
+_usb_lock_err=""
+if ! _usb_lock_err="$(mkdir "$USB_LOCK_DIR" 2>&1)"; then
+    if [ -d "$USB_LOCK_DIR" ]; then
+        die "another Step 1 builder holds USB lock $USB_LOCK_DIR (wait for it to finish or remove stale lock)."
+    fi
+    die "failed to acquire USB install lock $USB_LOCK_DIR (${_usb_lock_err:-check USB permissions or free space})!"
+fi
+USB_LOCK_HELD=1
 APP_STAGE_DIR="$(mktemp -d "${USB_DIR}/.aurora-app-new.XXXXXX")" || \
     die "failed to create unique staging directory on USB ($USB_DIR)!"
 APP_TMP="${APP_STAGE_DIR}/Aurora Installer.app"
@@ -390,7 +407,11 @@ if [ -e "$APP_DST" ]; then
     mv "$APP_DST" "$APP_OLD" || \
         die "failed to back up previous Aurora Installer.app on USB!"
 fi
-if mv "$APP_TMP" "$APP_DST"; then
+if mv "$APP_TMP" "$APP_DST" && \
+   [ ! -e "$APP_DST/Aurora Installer.app" ] && \
+   [ -f "$APP_DST/Contents/MacOS/OmarchyRecovery" ] && \
+   [ -f "$APP_DST/Contents/Info.plist" ] && \
+   [ -f "$APP_DST/Contents/_CodeSignature/CodeResources" ]; then
     APP_TMP=""
     rmdir "$APP_STAGE_DIR" 2>/dev/null || rm -rf "$APP_STAGE_DIR" 2>/dev/null || true
     APP_STAGE_DIR=""
@@ -412,6 +433,8 @@ else
     fi
     die "failed to activate verified Aurora Installer.app on USB!"
 fi
+rmdir "$USB_LOCK_DIR" 2>/dev/null || true
+USB_LOCK_HELD=0
 sync
 
 log_msg ""

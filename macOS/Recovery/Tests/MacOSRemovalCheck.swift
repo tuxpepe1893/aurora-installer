@@ -840,6 +840,56 @@ import Foundation
         removed: .unreadable("corrupt JSON"),
         claimed: .record(validClaimed))
     }
+    // Companion claimed.json alongside valid removed.json MUST also validate (R4-05):
+    // terminal claimed, unreadable claimed, or mismatched intermediate claimed MUST refuse.
+    refused("conflicts with removed.json") {
+      try MacOSRemoval.verifyCompletedHandoffReceipt(
+        journal: complete,
+        removed: .record(matchingRemoved),
+        claimed: .record(validClaimed))
+    }
+    refused("unreadable or malformed") {
+      try MacOSRemoval.verifyCompletedHandoffReceipt(
+        journal: complete,
+        removed: .record(matchingRemoved),
+        claimed: .unreadable("truncated claimed.json"))
+    }
+    refused("conflicts with removed.json") {
+      try MacOSRemoval.verifyCompletedHandoffReceipt(
+        journal: complete,
+        removed: .record(matchingRemoved),
+        claimed: .record([
+          "schema": 1,
+          "phase": "root-shrunk",
+          "removedPartitionUUID": macStore,
+          "espUUID": boot,
+        ]))
+    }
+    // Pre-removal and publication receipt pair checks (R4-05).
+    try MacOSRemoval.requireNoPreRemovalReceipts(removed: .absent, claimed: .absent)
+    refused("existing or unreadable aurora/whole-disk receipt") {
+      try MacOSRemoval.requireNoPreRemovalReceipts(
+        removed: .absent, claimed: .record(validClaimed))
+    }
+    refused("existing or unreadable aurora/whole-disk receipt") {
+      try MacOSRemoval.requireNoPreRemovalReceipts(
+        removed: .unreadable("EIO"), claimed: .absent)
+    }
+    try MacOSRemoval.requireSafePublicationTarget(
+      journal: complete, removed: .absent, claimed: .absent)
+    try MacOSRemoval.requireSafePublicationTarget(
+      journal: complete, removed: .record(matchingRemoved), claimed: .absent)
+    refused("claimed.json already exists") {
+      try MacOSRemoval.requireSafePublicationTarget(
+        journal: complete, removed: .absent, claimed: .record(validClaimed))
+    }
+    refused("does not match the completed macOS removal journal") {
+      try MacOSRemoval.requireSafePublicationTarget(
+        journal: complete, removed: .record(mismatchedRemoved), claimed: .absent)
+    }
+    // WholeDiskLayout.parse must reject all-zero container/partition UUIDs (R4-01).
+    precondition(MacOSRemoval.canonicalUUID("00000000-0000-0000-0000-000000000000") == nil)
+    precondition(MacOSRemoval.canonicalUUID(macStore) == macStore)
     // Truncated 4-field removed.json missing mandatory store/container UUIDs or extents MUST refuse.
     refused("does not match the completed macOS removal journal") {
       try MacOSRemoval.verifyCompletedHandoffReceipt(

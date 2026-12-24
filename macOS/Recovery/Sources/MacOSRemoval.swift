@@ -814,7 +814,7 @@ enum MacOSRemoval {
 
   /// Strict canonical 36-byte non-zero UUID parsing (rejects embedded NULs,
   /// trailing bytes, or all-zero placeholder UUIDs).
-  private static func canonicalUUID(_ value: Any?) -> String? {
+  static func canonicalUUID(_ value: Any?) -> String? {
     guard let raw = value as? String, raw.utf8.count == 36,
       let id = UUID(uuidString: raw), id.uuidString == raw.uppercased(),
       id.uuidString != "00000000-0000-0000-0000-000000000000"
@@ -822,12 +822,53 @@ enum MacOSRemoval {
     return id.uuidString
   }
 
-  /// Validates that an ESP handoff receipt (`removed.json` or terminal
-  /// `claimed.json`) still matches a completed removal journal before
-  /// announcing Step 3 readiness. Intermediate `claimed.json` phases (such as
-  /// `root-shrunk` or `moved-root`) are only valid while a full matching
-  /// `removed.json` is still present. Standalone terminal `claimed.json` is
-  /// accepted ONLY when `removed.json` is genuinely absent (`ENOENT`).
+  /// Intermediate `claimed.json` phases that are legitimate while `removed.json`
+  /// is still present on the EFI partition.
+  static let validIntermediateClaimPhases: Set<String> = [
+    "moved-stub", "moved-esp", "moved-boot", "root-shrunk", "moved-root",
+    "root-adding", "root-added", "root-removed", "grown",
+  ]
+
+  /// Rejects pre-existing or unreadable ESP whole-disk receipts before a fresh
+  /// deletion begins so an existing migration state is never clobbered.
+  static func requireNoPreRemovalReceipts(removed: ReceiptLoad, claimed: ReceiptLoad) throws {
+    if case .absent = removed, case .absent = claimed { return }
+    throw MacOSRemovalRefusal(
+      message:
+        "An existing or unreadable aurora/whole-disk receipt is already on the EFI partition. Inspect the EFI partition before removing macOS; nothing was changed."
+    )
+  }
+
+  /// Validates the ESP receipt pair before publishing `removed.json` after
+  /// deletion (or during `.finish` resume). Any pre-existing `claimed.json`,
+  /// unreadable `removed.json`, or mismatched `removed.json` refuses.
+  static func requireSafePublicationTarget(
+    journal: [String: Any], removed: ReceiptLoad, claimed: ReceiptLoad
+  ) throws {
+    guard case .absent = claimed else {
+      throw MacOSRemovalRefusal(
+        message:
+          "aurora/whole-disk/claimed.json already exists or couldn’t be checked on the EFI partition. Do not overwrite handoff state; inspect the EFI partition before rebooting."
+      )
+    }
+    switch removed {
+    case .absent:
+      return
+    case .unreadable(let reason):
+      throw MacOSRemovalRefusal(
+        message:
+          "aurora/whole-disk/removed.json on the EFI partition is unreadable or malformed (\(reason)). Inspect the EFI partition before rebooting."
+      )
+    case .record:
+      try verifyCompletedHandoffReceipt(journal: journal, removed: removed, claimed: .absent)
+    }
+  }
+
+  /// Validates that an ESP handoff receipt pair (`removed.json` and companion
+  /// `claimed.json`) matches a completed removal journal before announcing
+  /// Step 3 readiness. Intermediate `claimed.json` phases are only valid while
+  /// a full matching `removed.json` is still present. Standalone terminal
+  /// `claimed.json` is accepted ONLY when `removed.json` is genuinely absent.
   static func verifyCompletedHandoffReceipt(
     journal: [String: Any], removed: ReceiptLoad, claimed: ReceiptLoad
   ) throws {
@@ -864,7 +905,28 @@ enum MacOSRemoval {
             "aurora/whole-disk/removed.json on the EFI partition does not match the completed macOS removal journal. Do not assume Fedora is ready for Step 3; inspect the EFI partition and disk layout before rebooting."
         )
       }
-      return
+      switch claimed {
+      case .absent:
+        return
+      case .unreadable(let reason):
+        throw MacOSRemovalRefusal(
+          message:
+            "aurora/whole-disk/claimed.json on the EFI partition is unreadable or malformed (\(reason)) alongside removed.json. Inspect the EFI partition before rebooting."
+        )
+      case .record(let claimedRecord):
+        guard diskInteger(claimedRecord["schema"]) == 1,
+          let phase = claimedRecord["phase"] as? String,
+          validIntermediateClaimPhases.contains(phase),
+          canonicalUUID(claimedRecord["removedPartitionUUID"]) == expectedRemoved,
+          canonicalUUID(claimedRecord["espUUID"]) == expectedESP
+        else {
+          throw MacOSRemovalRefusal(
+            message:
+              "aurora/whole-disk/claimed.json on the EFI partition conflicts with removed.json or the completed macOS removal journal. Inspect the EFI partition before rebooting."
+          )
+        }
+        return
+      }
     case .unreadable(let reason):
       throw MacOSRemovalRefusal(
         message:
@@ -1020,8 +1082,7 @@ extension WholeDiskLayout {
         message: "diskutil’s listing of \(what) couldn’t be read. Nothing was changed.")
     }
     func uuid(_ value: Any?) -> String? {
-      guard let raw = value as? String, let id = UUID(uuidString: raw) else { return nil }
-      return id.uuidString
+      MacOSRemoval.canonicalUUID(value)
     }
     guard let whole = list["AllDisksAndPartitions"] as? [[String: Any]],
       whole.filter({ $0["DeviceIdentifier"] as? String == disk }).count == 1,

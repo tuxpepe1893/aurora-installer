@@ -109,17 +109,17 @@ if [ "$HAVE_DATE" -eq 1 ]; then
     now_stamp=$(date 2>/dev/null || echo "unknown-date")
 fi
 
+LOG_WRITE_FAILED=0
+
 if ! { echo ""; echo "=== j715-1tr-preflight.sh ($now_stamp) ==="; } >> "$LOG"; then
     echo "Cannot write diagnostic log: $LOG" >&2
     exit 2
 fi
 
 say() {
-    if [ "$HAVE_TEE" -eq 1 ]; then
-        printf '%s\n' "$*" | tee -a "$LOG"
-    else
-        printf '%s\n' "$*"
-        printf '%s\n' "$*" >> "$LOG"
+    printf '%s\n' "$*"
+    if ! printf '%s\n' "$*" >> "$LOG" 2>/dev/null; then
+        LOG_WRITE_FAILED=1
     fi
 }
 
@@ -127,10 +127,16 @@ log_file_contents() {
     local src="$1"
     local line
     if [ "$HAVE_SED" -eq 1 ]; then
-        sed -n 'p' "$src" >> "$LOG" 2>/dev/null || return 1
+        if ! sed -n 'p' "$src" >> "$LOG" 2>/dev/null; then
+            LOG_WRITE_FAILED=1
+            return 1
+        fi
     else
         while IFS= read -r line || [ -n "$line" ]; do
-            printf '%s\n' "$line" >> "$LOG"
+            if ! printf '%s\n' "$line" >> "$LOG" 2>/dev/null; then
+                LOG_WRITE_FAILED=1
+                return 1
+            fi
         done < "$src"
     fi
 }
@@ -155,6 +161,22 @@ plist_extract_stdin() {
     local expect_type="${3:-string}"
     [ "$HAVE_PLUTIL" -eq 1 ] || return 1
     plutil -extract "$keypath" raw -expect "$expect_type" -o - "$xml_file" 2>/dev/null
+}
+
+# Extract a raw plist string into a variable name while preserving any embedded
+# or trailing newline characters in the plist value (stripping only plutil's
+# single output terminator newline via a sentinel).
+plist_extract_raw_var() {
+    local out_var="$1"
+    local xml_file="$2"
+    local keypath="$3"
+    local expect_type="${4:-string}"
+    local raw rc=0
+    [ "$HAVE_PLUTIL" -eq 1 ] || return 1
+    raw=$(plutil -extract "$keypath" raw -expect "$expect_type" -o - "$xml_file" 2>/dev/null; rc=$?; printf 'X'; exit "$rc") || return 1
+    raw="${raw%X}"
+    raw="${raw%$'\n'}"
+    printf -v "$out_var" '%s' "$raw"
 }
 
 TMP_BASE="${TMPDIR:-/tmp}/j715-preflight.$$"
@@ -326,8 +348,15 @@ if [ -n "$SYS" ]; then
                                 ;;
                         esac
                         if [ "$is_data_role" -eq 1 ]; then
-                            v_uuid=$(plist_extract_stdin "$TMP_APFS" "Containers.0.Volumes.$i.APFSVolumeUUID" string || true)
-                            if [ -n "$v_uuid" ] && diskutil info -plist "$v_uuid" > "$TMP_DATA_INFO" 2>/dev/null && [ -s "$TMP_DATA_INFO" ]; then
+                            v_uuid=""
+                            if ! plist_extract_raw_var v_uuid "$TMP_APFS" "Containers.0.Volumes.$i.APFSVolumeUUID" string || \
+                               [ "${#v_uuid}" -ne 36 ] || ! is_uuid "$v_uuid"; then
+                                DATA_BINDING_FAILED=1
+                                say "  FAIL: Data volume candidate #$i in $CONTAINER has missing or invalid APFSVolumeUUID"
+                            elif ! diskutil info -plist "$v_uuid" > "$TMP_DATA_INFO" 2>/dev/null || [ ! -s "$TMP_DATA_INFO" ]; then
+                                DATA_BINDING_FAILED=1
+                                say "  FAIL: diskutil info -plist $v_uuid failed while verifying Data volume candidates in $CONTAINER"
+                            else
                                 d_container=$(plist_extract_stdin "$TMP_DATA_INFO" "APFSContainerReference" string || true)
                                 d_group=$(plist_extract_stdin "$TMP_DATA_INFO" "APFSVolumeGroupID" string || true)
                                 if [ -n "$d_group" ]; then
@@ -341,6 +370,10 @@ if [ -n "$SYS" ]; then
                         fi
                         i=$((i + 1))
                     done
+                    ;;
+                *)
+                    DATA_BINDING_FAILED=1
+                    say "  FAIL: could not parse volume count from diskutil apfs list -plist $CONTAINER"
                     ;;
             esac
         else
@@ -407,24 +440,54 @@ elif [ -z "$GROUP" ] || ! is_uuid "$GROUP"; then
 else
     bputil -d -v "$GROUP" > "$TMP_OUT" 2>&1
     bp_rc=$?
-    log_file_contents "$TMP_OUT"
-    if [ "$bp_rc" -eq 0 ] && awk '
-        index($0, ":") {
-            key = substr($0, 1, index($0, ":") - 1)
-            value = substr($0, index($0, ":") + 1)
-            gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
-            gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
-            if (key == "Current OS environment") {
-                current++
-                if (tolower(value) != "one true recoveryos") badCurrent++
-            } else if (key == "OS Type") {
-                older++
-                if (tolower(value) != "one true recoveryos") badOlder++
+    log_file_contents "$TMP_OUT" || true
+    if [ "$bp_rc" -eq 0 ] && awk -v expected_group="$GROUP" '
+        {
+            row = $0
+            gsub(/[[:space:]]+/, " ", row)
+            sub(/^ /, "", row)
+            sub(/ $/, "", row)
+            urow = toupper(row)
+            if (index(urow, "OPERATING ON VOLUME GROUP UUID") == 1) {
+                if (urow == "OPERATING ON VOLUME GROUP UUID " expected_group) headings++
+                else bad++
+            } else if (index(urow, "VOLUME GROUP UUID") == 1) {
+                c = index(urow, ":")
+                if (c > 0) {
+                    k = substr(urow, 1, c - 1); v = substr(urow, c + 1)
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+                    if (k == "VOLUME GROUP UUID (VUID)" && v == expected_group) targets++
+                    else bad++
+                } else {
+                    bad++
+                }
             }
-            if (tolower(value) == "paired") paired++
-            if (tolower(value) == "unpaired" || tolower(value) == "not paired") unpaired++
+            if (index($0, ":") > 0) {
+                key = substr($0, 1, index($0, ":") - 1)
+                value = substr($0, index($0, ":") + 1)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
+                ukey = toupper(key)
+                lval = tolower(value)
+                if (key == "Current OS environment") {
+                    current++
+                    if (lval != "one true recoveryos") badCurrent++
+                } else if (key == "OS Type") {
+                    older++
+                    if (lval != "one true recoveryos") badOlder++
+                }
+                if (ukey == "OS PAIRING STATUS" || ukey == "PAIRING") {
+                    if (lval == "paired") pairs++
+                    else bad++
+                }
+                if (lval == "unpaired" || lval == "not paired") unpaired++
+            }
         }
-        END { exit !((current ? !badCurrent : older && !badOlder) && paired && !unpaired) }
+        END {
+            env_ok = (current ? !badCurrent : (older && !badOlder))
+            exit !(env_ok && headings == 1 && targets == 1 && pairs == 1 && !bad && !unpaired)
+        }
     ' "$TMP_OUT"; then
         STATUS_1TR="PASS"
         say "  PASS: 1TR is paired with volume group $GROUP"
@@ -452,11 +515,20 @@ else
             seen_uuids=" "
             i=0
             while [ "$i" -lt "$user_count" ]; do
-                u_id=$(plist_extract_stdin "$TMP_USERS" "Users.$i.APFSCryptoUserUUID" string || true)
-                u_type=$(plist_extract_stdin "$TMP_USERS" "Users.$i.APFSCryptoUserType" string || true)
+                u_id=""
+                u_type=""
+                u_owner=""
+                u_id_ok=0
+                u_type_ok=0
+                if plist_extract_raw_var u_id "$TMP_USERS" "Users.$i.APFSCryptoUserUUID" string; then
+                    u_id_ok=1
+                fi
+                if plist_extract_raw_var u_type "$TMP_USERS" "Users.$i.APFSCryptoUserType" string; then
+                    u_type_ok=1
+                fi
                 u_owner=$(plist_extract_stdin "$TMP_USERS" "Users.$i.VolumeOwner" bool || true)
                 say "  user[$i]: uuid=${u_id:-<missing>} type=${u_type:-<missing>} VolumeOwner=${u_owner:-<missing>}"
-                if [ -z "$u_id" ] || [ "${#u_id}" -ne 36 ] || ! is_uuid "$u_id" || [ -z "$u_type" ]; then
+                if [ "$u_id_ok" -ne 1 ] || [ "$u_type_ok" -ne 1 ] || [ -z "$u_id" ] || [ "${#u_id}" -ne 36 ] || ! is_uuid "$u_id" || [ -z "$u_type" ]; then
                     users_valid=0
                     i=$((i + 1))
                     continue
@@ -577,13 +649,40 @@ else
         else
             nvram_awk_rc=0
             awk '
-                /<plist[[:space:]>]/ { seen_plist = 1 }
-                /<dict>/ { seen_dict = 1 }
-                /<\/dict>/ { seen_end_dict = 1 }
-                /<\/plist>/ { seen_end_plist = 1 }
+                BEGIN { root = ""; depth = 0 }
+                {
+                    line = $0
+                    while (match(line, /<[^>]+>/)) {
+                        tag = substr(line, RSTART, RLENGTH)
+                        line = substr(line, RSTART + RLENGTH)
+                        if (tag ~ /^<\?/ || tag ~ /^<!/) continue
+                        if (tag ~ /^<plist([[:space:]>]|$)/) { seen_plist = 1; continue }
+                        if (tag ~ /^<\/plist>/) { seen_end_plist = 1; continue }
+                        if (seen_plist && !seen_end_plist && root == "") {
+                            if (tag ~ /^<dict[[:space:]]*>$/) {
+                                root = "dict"
+                                depth = 1
+                                seen_dict = 1
+                                continue
+                            } else {
+                                bad_root = 1
+                            }
+                        }
+                        if (root == "dict") {
+                            if (tag ~ /^<(dict|array)[[:space:]]*>$/) {
+                                depth++
+                            } else if (tag ~ /^<\/(dict|array)>$/) {
+                                depth--
+                                if (depth == 0) seen_end_dict = 1
+                            } else if (depth == 1 && tag == "<key>") {
+                                seen_top_key = 1
+                            }
+                        }
+                    }
+                }
                 /<key>([^<]*:)?fmm-mobileme-token-FMM<\/key>/ { found = 1 }
                 END {
-                    if (!seen_plist || !seen_dict || !seen_end_dict || !seen_end_plist) exit 2
+                    if (bad_root || !seen_plist || !seen_dict || !seen_end_dict || !seen_end_plist || depth != 0 || !seen_top_key) exit 2
                     if (found) exit 10
                     exit 0
                 }
@@ -594,11 +693,11 @@ else
             elif [ "$nvram_awk_rc" -eq 10 ]; then
                 say "  FAIL: nvram contains fmm-mobileme-token-FMM (Find My Mac token present)"
             else
-                say "  FAIL: nvram -x -p output is malformed or could not be parsed (awk rc=$nvram_awk_rc)"
+                say "  FAIL: nvram -x -p output is malformed, empty, or not a dictionary (awk rc=$nvram_awk_rc)"
             fi
         fi
     else
-        log_file_contents "$TMP_OUT"
+        log_file_contents "$TMP_OUT" || true
         say "  FAIL: nvram -x -p unreadable or empty"
     fi
 fi
@@ -607,35 +706,70 @@ if [ "$HAVE_SYSTEM_PROFILER" -ne 1 ] || [ "$HAVE_AWK" -ne 1 ]; then
     say "  FAIL: system_profiler or awk unavailable"
 else
     if system_profiler SPHardwareDataType -xml > "$TMP_HW" 2>"$TMP_OUT" && [ -s "$TMP_HW" ]; then
-        al_status=""
         if [ "$HAVE_PLUTIL" -eq 1 ]; then
-            al_status=$(plist_extract_stdin "$TMP_HW" "0._items.0.activation_lock_status" string || true)
-        fi
-        if [ -z "$al_status" ]; then
-            al_status=$(awk '
+            if ! plutil -lint "$TMP_HW" >/dev/null 2>&1; then
+                say "  FAIL: system_profiler SPHardwareDataType -xml did not return a valid property list"
+            else
+                hw_sec=0
+                hw_items_total=0
+                hw_al_bad=0
+                while plutil -extract "$hw_sec" raw -o /dev/null "$TMP_HW" >/dev/null 2>&1; do
+                    item_count=$(plist_extract_stdin "$TMP_HW" "$hw_sec._items" array || echo "")
+                    if [[ "$item_count" =~ ^[0-9]+$ ]]; then
+                        j=0
+                        while [ "$j" -lt "$item_count" ]; do
+                            hw_items_total=$((hw_items_total + 1))
+                            al_status=""
+                            if ! plist_extract_raw_var al_status "$TMP_HW" "$hw_sec._items.$j.activation_lock_status" string; then
+                                hw_al_bad=1
+                                say "  FAIL: activation_lock_status missing on SPHardwareDataType[$hw_sec]._items[$j]"
+                            else
+                                al_lower=$(printf '%s' "$al_status" | awk '{ print tolower($0) }')
+                                if [ "$al_lower" != "activation_lock_disabled" ]; then
+                                    hw_al_bad=1
+                                    say "  FAIL: activation_lock_status on item [$hw_sec][$j] is '$al_status' (expected activation_lock_disabled)"
+                                fi
+                            fi
+                            j=$((j + 1))
+                        done
+                    else
+                        hw_al_bad=1
+                        say "  FAIL: SPHardwareDataType[$hw_sec]._items missing or not an array"
+                    fi
+                    hw_sec=$((hw_sec + 1))
+                done
+                if [ "$hw_items_total" -gt 0 ] && [ "$hw_al_bad" -eq 0 ]; then
+                    al_ok=1
+                    say "  ok: system_profiler reports activation_lock_disabled across all $hw_items_total hardware item(s)"
+                elif [ "$hw_items_total" -eq 0 ] && [ "$hw_al_bad" -eq 0 ]; then
+                    say "  FAIL: SPHardwareDataType reported no hardware items"
+                fi
+            fi
+        else
+            al_awk_rc=0
+            awk '
                 /<key>activation_lock_status<\/key>/ { want = 1; next }
                 want && /<string>/ {
-                    sub(/^.*<string>/, "")
-                    sub(/<\/string>.*$/, "")
-                    print
-                    exit
+                    val = $0
+                    sub(/^.*<string>/, "", val)
+                    sub(/<\/string>.*$/, "", val)
+                    found++
+                    if (tolower(val) != "activation_lock_disabled") bad++
+                    want = 0
+                    next
                 }
-                want { want = 0 }
-            ' "$TMP_HW")
-        fi
-        if [ -n "$al_status" ]; then
-            al_lower=$(printf '%s' "$al_status" | awk '{ print tolower($0) }')
-            if [ "$al_lower" = "activation_lock_disabled" ]; then
+                want { bad++; want = 0 }
+                END { exit !(found > 0 && bad == 0) }
+            ' "$TMP_HW" || al_awk_rc=$?
+            if [ "$al_awk_rc" -eq 0 ]; then
                 al_ok=1
                 say "  ok: system_profiler reports activation_lock_disabled"
             else
-                say "  FAIL: activation_lock_status is '$al_status' (expected activation_lock_disabled)"
+                say "  FAIL: activation_lock_status missing or not disabled across all hardware items"
             fi
-        else
-            say "  FAIL: activation_lock_status missing from SPHardwareDataType"
         fi
     else
-        log_file_contents "$TMP_OUT"
+        log_file_contents "$TMP_OUT" || true
         say "  FAIL: system_profiler SPHardwareDataType -xml failed"
     fi
 fi
@@ -657,23 +791,23 @@ if [ -r "$INSTALL_LOG" ]; then
     else
         say "  install.log: $INSTALL_LOG"
     fi
-    { echo "--- begin $INSTALL_LOG ---"; } >> "$LOG"
+    { echo "--- begin $INSTALL_LOG ---"; } >> "$LOG" 2>/dev/null || LOG_WRITE_FAILED=1
     if log_file_contents "$INSTALL_LOG"; then
         diag_install_ok=1
     fi
-    { echo "--- end $INSTALL_LOG ---"; } >> "$LOG"
+    { echo "--- end $INSTALL_LOG ---"; } >> "$LOG" 2>/dev/null || LOG_WRITE_FAILED=1
 else
     say "  warn: $INSTALL_LOG absent or unreadable"
 fi
 
 if [ "$HAVE_LOG" -eq 1 ]; then
-    { echo "--- begin log show (last $LOG_LAST: KeyRecoveryAssistant, storagekitd, diskarbitrationd) ---"; } >> "$LOG"
+    { echo "--- begin log show (last $LOG_LAST: KeyRecoveryAssistant, storagekitd, diskarbitrationd) ---"; } >> "$LOG" 2>/dev/null || LOG_WRITE_FAILED=1
     log show --style syslog --last "$LOG_LAST" \
         --predicate 'process == "KeyRecoveryAssistant" OR process == "storagekitd" OR process == "diskarbitrationd"' \
         > "$TMP_OUT" 2>&1
     log_rc=$?
-    log_file_contents "$TMP_OUT"
-    { echo "--- end log show (rc=$log_rc) ---"; } >> "$LOG"
+    log_file_contents "$TMP_OUT" || true
+    { echo "--- end log show (rc=$log_rc) ---"; } >> "$LOG" 2>/dev/null || LOG_WRITE_FAILED=1
     if [ "$log_rc" -eq 0 ]; then
         diag_log_ok=1
         say "  log show: captured KeyRecoveryAssistant, storagekitd, diskarbitrationd (last $LOG_LAST)"
@@ -697,7 +831,11 @@ say "  Local APFS VolumeOwner:                $STATUS_OWNER"
 say "  FileVault PRK / iCloudRecovery:        $STATUS_PRK"
 say "  Find My / Activation Lock off:         $STATUS_FMM"
 say "  #423 Diagnostic log capture:           $STATUS_DIAG"
-say "  Diagnostic log saved at:               $LOG"
+if [ "$LOG_WRITE_FAILED" -eq 0 ]; then
+    say "  Diagnostic log saved at:               $LOG"
+else
+    say "  Diagnostic log saved at (partial — some writes failed): $LOG"
+fi
 
 if [ "$STATUS_1TR" = "PASS" ] && [ "$STATUS_OWNER" = "PASS" ] && \
    [ "$STATUS_PRK" = "PASS" ] && [ "$STATUS_FMM" = "PASS" ]; then

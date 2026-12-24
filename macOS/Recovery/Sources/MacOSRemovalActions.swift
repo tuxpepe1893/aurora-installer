@@ -76,6 +76,63 @@ extension RecoveryActions {
     throw RecoveryFailure(message: "Couldn’t inspect \(url.lastPathComponent).")
   }
 
+  /// Fast fail-closed journal presence probe for launch interlock and error
+  /// handlers: returns `false` ONLY on genuine `ENOENT`, `true` if a journal
+  /// exists or `lstat` fails.
+  static func hasJournalEntryOrLookupError() -> Bool {
+    (try? entryExists(wholeDiskJournal)) ?? true
+  }
+
+  /// Full read-only check used at GUI launch and immediately before restart.
+  /// Returns `true` whenever an incomplete/unreadable journal or invalid ESP
+  /// handoff receipt pair makes restarting unsafe.
+  static func hasIncompleteMacOSRemoval() -> Bool {
+    do {
+      guard try entryExists(wholeDiskJournal) else { return false }
+      let data = try RecoveryAccountInstaller.protectedRead(wholeDiskJournal, limit: 1 << 16)
+      guard let journal = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        return true
+      }
+      let installation = try wholeDiskInstallation()
+      let layout = try readWholeDisk()
+      let outcome = try MacOSRemoval.resume(
+        journal: journal, installation: installation, now: layout)
+      guard outcome == .complete else { return true }
+      let espURL = try esp()
+      let removedReceipt = readReceipt(at: espURL.appendingPathComponent(claimRecordPath))
+      let claimedReceipt = readReceipt(
+        at: espURL.appendingPathComponent("aurora/whole-disk/claimed.json"))
+      try MacOSRemoval.verifyCompletedHandoffReceipt(
+        journal: journal, removed: removedReceipt, claimed: claimedReceipt)
+      return false
+    } catch {
+      return true
+    }
+  }
+
+  /// Refuses restart whenever an incomplete or unverifiable macOS removal
+  /// journal exists on this stub.
+  static func requireNoIncompleteMacOSRemoval() throws {
+    if hasIncompleteMacOSRemoval() {
+      throw MacOSRemovalIncompleteFailure(
+        message:
+          "An earlier macOS removal is incomplete or its handoff record couldn’t be verified. Don’t restart: run Utilities → Remove macOS… (or `aura remove-macos`) to inspect or finish the handoff first."
+      )
+    }
+  }
+
+  /// Enforces both EnrollmentGate and strict target-group `RecoveryStatus.paired`
+  /// matching (heading + VUID + named pairing field) before macOS removal.
+  private static func requireRemovalEnrollmentEnvironment() throws {
+    let policyText = try requireEnrollmentEnvironment()
+    guard RecoveryStatus.paired(policy: policyText, group: groupUUID.uppercased()) else {
+      let summary = EnrollmentGate.diagnosticSummary(policy: policyText)
+      InstallerLog.shared.append(
+        "Remove macOS pairing check failed (target=\(groupUUID), \(summary)).", level: .error)
+      throw EnrollmentGateIssue.wrongPair
+    }
+  }
+
   /// Check both the device and the path before trusting a negative result.
   /// A mount disappearing halfway through a probe would also give ENOENT.
   private static func isAuroraStartupVolume(_ id: String, container: String) throws -> Bool {
@@ -283,7 +340,7 @@ extension RecoveryActions {
     _ = try installed()
     // Paired Recovery of this installation: after removal it is the Mac's
     // only paired Recovery, so prove it works by running in it.
-    try requireEnrollmentEnvironment()
+    try requireRemovalEnrollmentEnvironment()
     // The journal lives on this volume; the app may get here before its
     // background setup made the volume writable.
     if !dryRun { try run("/sbin/mount", ["-u", "-w", volume.path]) }
@@ -291,6 +348,10 @@ extension RecoveryActions {
     if let resumed = try resumeWholeDiskRemoval(installation, dryRun: dryRun) {
       return .resumed(resumed)
     }
+    let espURL = try esp()
+    try MacOSRemoval.requireNoPreRemovalReceipts(
+      removed: readReceipt(at: espURL.appendingPathComponent(claimRecordPath)),
+      claimed: readReceipt(at: espURL.appendingPathComponent("aurora/whole-disk/claimed.json")))
     let (owner, readiness) = try verifiedWholeDiskOwner(options: options)
     let plan = try MacOSRemoval.plan(try readWholeDisk(), installation: installation)
     return .review(
@@ -332,7 +393,7 @@ extension RecoveryActions {
     // A confirmation window can stay open while ownership, Startup Disk,
     // Activation Lock or the Recovery metadata changes. Recheck them all.
     try recoveryOnly()
-    try requireEnrollmentEnvironment()
+    try requireRemovalEnrollmentEnvironment()
     let installation = try wholeDiskInstallation()
     let (currentOwner, currentReadiness) = try verifiedWholeDiskOwner(options: review.options)
     try check(
@@ -342,7 +403,8 @@ extension RecoveryActions {
     try verifyOwnerPassword(review.owner, password)
     let plan = review.plan
     // The disk must still be the one reviewed, immediately before deletion.
-    try MacOSRemoval.requireUnchanged(plan, now: try readWholeDisk(), installation: installation)
+    let before = try readWholeDisk()
+    try MacOSRemoval.requireUnchanged(plan, now: before, installation: installation)
     // Delete by the partition's UUID, not its position: resolve it once more
     // and require it to be the reviewed partition of the reviewed disk.
     let target = try disk(plan.partition.uuid)
@@ -354,7 +416,16 @@ extension RecoveryActions {
     try check(
       try !entryExists(wholeDiskJournal),
       "A removal record appeared during review. Check the disk again before continuing.")
+    let espURL = try esp()
+    try MacOSRemoval.requireNoPreRemovalReceipts(
+      removed: readReceipt(at: espURL.appendingPathComponent(claimRecordPath)),
+      claimed: readReceipt(at: espURL.appendingPathComponent("aurora/whole-disk/claimed.json")))
     let journal = MacOSRemoval.journal(plan, removedAt: Date())
+    try check(
+      try MacOSRemoval.resume(journal: journal, installation: installation, now: before)
+        == .notStarted,
+      "The removal record didn’t validate against the reviewed disk. Nothing was changed."
+    )
     try saveJournal(journal)
     InstallerLog.shared.append("Removing macOS: deleting container \(plan.macOS.uuid).")
     do {
@@ -447,9 +518,16 @@ extension RecoveryActions {
 
   /// The record Linux reads, written only after the deletion verified.
   private static func publishWholeDiskClaim(_ journal: [String: Any], bootMode: BootMode) throws {
+    let espURL = try esp()
+    let removedURL = espURL.appendingPathComponent(claimRecordPath)
+    let claimedURL = espURL.appendingPathComponent("aurora/whole-disk/claimed.json")
+    try MacOSRemoval.requireSafePublicationTarget(
+      journal: journal,
+      removed: readReceipt(at: removedURL),
+      claimed: readReceipt(at: claimedURL))
     try saveJSON(
       MacOSRemoval.linuxRecord(journal, bootMode: bootMode),
-      to: try esp().appendingPathComponent(claimRecordPath))
+      to: removedURL)
     var done = journal
     done["phase"] = "complete"
     try saveJournal(done)

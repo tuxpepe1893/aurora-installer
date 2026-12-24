@@ -4,6 +4,7 @@ import AppKit
 /// runs the same preparation and deletion; this only shows the plan, takes the
 /// phrase and the owner's password, and reports the outcome. When the
 /// installation has no owner of its own yet, it offers the account step.
+@MainActor
 final class MacOSRemovalFlow {
   private(set) var running = false
   private(set) var incomplete = false
@@ -13,6 +14,11 @@ final class MacOSRemovalFlow {
   /// Whether Create Recovery Account… can open right now, and opening it.
   var canOpenAccountSetup: () -> Bool = { false }
   var openAccountSetup: () -> Void = {}
+
+  func syncIncompleteState(_ incomplete: Bool) {
+    guard !running else { return }
+    updateState(running: false, incomplete: incomplete)
+  }
 
   private func updateState(running: Bool, incomplete: Bool) {
     self.running = running
@@ -36,9 +42,11 @@ final class MacOSRemovalFlow {
     }
     updateState(running: true, incomplete: incomplete)
     InstallerLog.shared.append("Remove macOS: checking this Mac.")
-    DispatchQueue.global(qos: .userInitiated).async {
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       let prepared = Result { try RecoveryActions.prepareMacOSRemoval() }
-      DispatchQueue.main.async { self.review(prepared) }
+      Task { @MainActor [weak self] in
+        self?.review(prepared)
+      }
     }
   }
 
@@ -65,7 +73,7 @@ final class MacOSRemovalFlow {
         "Remove macOS incomplete: " + error.localizedDescription, level: .error)
       inform("macOS removal incomplete — do not restart", error.localizedDescription)
     case .failure(let error):
-      let hasJournal = FileManager.default.fileExists(atPath: RecoveryActions.wholeDiskJournal.path)
+      let hasJournal = RecoveryActions.hasJournalEntryOrLookupError()
       updateState(running: false, incomplete: hasJournal)
       InstallerLog.shared.append(
         "Remove macOS refused: " + error.localizedDescription, level: .error)
@@ -119,13 +127,14 @@ final class MacOSRemovalFlow {
     }
     let passwordData = Data(secretText.utf8)
     InstallerLog.shared.append("Remove macOS: confirmed; deleting.")
-    DispatchQueue.global(qos: .userInitiated).async {
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       var workerPassword = passwordData
       let outcome = Result {
         try RecoveryActions.performMacOSRemoval(review, phrase: typed, password: workerPassword)
       }
       workerPassword.resetBytes(in: 0..<workerPassword.count)
-      DispatchQueue.main.async {
+      Task { @MainActor [weak self] in
+        guard let self else { return }
         switch outcome {
         case .success(let message):
           self.updateState(running: false, incomplete: false)
@@ -136,8 +145,7 @@ final class MacOSRemovalFlow {
             "Remove macOS incomplete: " + error.localizedDescription, level: .error)
           self.inform("macOS removal incomplete — do not restart", error.localizedDescription)
         case .failure(let error):
-          let hasJournal = FileManager.default.fileExists(
-            atPath: RecoveryActions.wholeDiskJournal.path)
+          let hasJournal = RecoveryActions.hasJournalEntryOrLookupError()
           self.updateState(running: false, incomplete: hasJournal)
           let title =
             hasJournal

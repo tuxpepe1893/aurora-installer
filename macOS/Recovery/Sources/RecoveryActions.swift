@@ -139,7 +139,8 @@ enum RecoveryActions {
       return false
     #endif
   }
-  static func requireEnrollmentEnvironment() throws {
+  @discardableResult
+  static func requireEnrollmentEnvironment() throws -> String {
     // Check cheap prerequisites before querying a target policy.
     if !inRecovery { throw EnrollmentGateIssue.notRecovery }
     if geteuid() != 0 { throw EnrollmentGateIssue.rootRequired }
@@ -157,6 +158,7 @@ enum RecoveryActions {
         level: .error)
       throw issue
     }
+    return policyText
   }
   static func payloadRoot() throws -> URL {
     try RecoveryInstallData.payloadDirectory(system: volume)
@@ -1078,6 +1080,7 @@ enum RecoveryActions {
 
   static func restartCompletedSetup() throws {
     try recoveryOnly()
+    try requireNoIncompleteMacOSRemoval()
     let record = try installed()
     try RecoveryDirectRestart.perform(
       receipt: record,
@@ -1093,6 +1096,7 @@ enum RecoveryActions {
 
   static func skipRecoveryAccountAndRestart() throws {
     try recoveryOnly()
+    try requireNoIncompleteMacOSRemoval()
     let record = try installed()
     try checkInstalledStage2()
     try RecoveryAccountRestart.perform(
@@ -1296,6 +1300,7 @@ extension RecoveryActions {
   static func installCommand() throws {
     guard inRecovery else { return }
     try recoveryOnly()
+    if ProcessInfo.processInfo.environment["AURORA_SKIP_INSTALL_COMMAND"] == "1" { return }
     try run("/sbin/mount", ["-u", "-w", volume.path])
     let fm = FileManager.default
     guard let executable = Bundle.main.executableURL else {
@@ -1529,6 +1534,7 @@ extension RecoveryActions {
   /// unlike setup it doesn't compare Stage 2 with the recovery copy.
   static func restartAfterStage1Update() throws {
     try recoveryOnly()
+    try requireNoIncompleteMacOSRemoval()
     _ = try installed()
     try check(
       pendingStage1Update() == nil,
