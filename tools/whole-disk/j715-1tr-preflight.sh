@@ -365,25 +365,37 @@ if [ -n "$SYS" ]; then
                                     say "  FAIL: Data volume candidate $v_uuid has unreadable or unexpected APFSContainerReference ('${d_container:-<empty>}')"
                                 else
                                     has_group_key=0
-                                    if [ "$HAVE_AWK" -eq 1 ] && awk '/<key>APFSVolumeGroupID<\/key>/ { found = 1 } END { exit !found }' "$TMP_DATA_INFO"; then
-                                        has_group_key=1
+                                    if [ "$HAVE_AWK" -ne 1 ]; then
+                                        DATA_BINDING_FAILED=1
+                                        say "  FAIL: awk unavailable; cannot verify APFSVolumeGroupID key presence on Data candidate $v_uuid"
+                                    else
+                                        gk_rc=0
+                                        awk '/<key>APFSVolumeGroupID<\/key>/ { found = 1 } END { exit(found ? 10 : 0) }' "$TMP_DATA_INFO" || gk_rc=$?
+                                        if [ "$gk_rc" -eq 10 ]; then
+                                            has_group_key=1
+                                        elif [ "$gk_rc" -ne 0 ]; then
+                                            DATA_BINDING_FAILED=1
+                                            say "  FAIL: failed to inspect APFSVolumeGroupID key on Data candidate $v_uuid (awk rc=$gk_rc)"
+                                        fi
                                     fi
-                                    if plist_extract_raw_var d_group "$TMP_DATA_INFO" "APFSVolumeGroupID" string; then
-                                        if [ -n "$d_group" ]; then
-                                            if [ "${#d_group}" -ne 36 ] || ! is_uuid "$d_group"; then
+                                    if [ "$DATA_BINDING_FAILED" -eq 0 ]; then
+                                        if plist_extract_raw_var d_group "$TMP_DATA_INFO" "APFSVolumeGroupID" string; then
+                                            if [ -n "$d_group" ]; then
+                                                if [ "${#d_group}" -ne 36 ] || ! is_uuid "$d_group"; then
+                                                    DATA_BINDING_FAILED=1
+                                                    say "  FAIL: Data volume candidate $v_uuid has malformed APFSVolumeGroupID"
+                                                    d_group=""
+                                                else
+                                                    d_group=$(upper_uuid "$d_group")
+                                                fi
+                                            elif [ "$has_group_key" -eq 1 ]; then
                                                 DATA_BINDING_FAILED=1
-                                                say "  FAIL: Data volume candidate $v_uuid has malformed APFSVolumeGroupID"
-                                                d_group=""
-                                            else
-                                                d_group=$(upper_uuid "$d_group")
+                                                say "  FAIL: Data volume candidate $v_uuid has empty APFSVolumeGroupID"
                                             fi
                                         elif [ "$has_group_key" -eq 1 ]; then
                                             DATA_BINDING_FAILED=1
-                                            say "  FAIL: Data volume candidate $v_uuid has empty APFSVolumeGroupID"
+                                            say "  FAIL: Data volume candidate $v_uuid has unreadable/non-string APFSVolumeGroupID"
                                         fi
-                                    elif [ "$has_group_key" -eq 1 ]; then
-                                        DATA_BINDING_FAILED=1
-                                        say "  FAIL: Data volume candidate $v_uuid has unreadable/non-string APFSVolumeGroupID"
                                     fi
                                     if [ "$DATA_BINDING_FAILED" -eq 0 ] && [ "$d_container" = "$CONTAINER" ] && [ "$d_group" = "$GROUP" ]; then
                                         matched_data_uuid=$(upper_uuid "$v_uuid")
@@ -868,43 +880,7 @@ else
                 fi
             fi
         else
-            al_awk_rc=0
-            awk '
-                BEGIN { in_items = 0; item_depth = 0; items = 0; bad = 0; item_ok = 0; item_seen = 0; want = 0; want_items = 0 }
-                /<key>_items<\/key>/ { want_items = 1; next }
-                want_items && /^[[:space:]]*<array>[[:space:]]*$/ { in_items = 1; want_items = 0; item_depth = 0; next }
-                want_items { bad++; want_items = 0 }
-                in_items && /^[[:space:]]*<\/array>[[:space:]]*$/ && item_depth == 0 { in_items = 0; next }
-                in_items && item_depth == 0 && /^[[:space:]]*<dict>[[:space:]]*$/ {
-                    items++; item_ok = 0; item_seen = 0; item_depth = 1; next
-                }
-                in_items && item_depth == 0 && !/^[[:space:]]*$/ { bad++; next }
-                in_items && item_depth > 0 && /<(dict|array)[[:space:]]*>/ { item_depth++; next }
-                in_items && item_depth > 0 && /<\/(dict|array)>/ {
-                    item_depth--
-                    if (item_depth == 0 && (item_seen != 1 || item_ok != 1)) bad++
-                    next
-                }
-                in_items && item_depth == 1 && /<key>activation_lock_status<\/key>/ { want = 1; next }
-                want && /<string>[^<]*<\/string>/ {
-                    val = $0
-                    sub(/^.*<string>/, "", val)
-                    sub(/<\/string>.*$/, "", val)
-                    item_seen++
-                    if (tolower(val) == "activation_lock_disabled") item_ok++
-                    else bad++
-                    want = 0
-                    next
-                }
-                want { bad++; want = 0 }
-                END { exit !(items > 0 && !in_items && item_depth == 0 && !want && !want_items && bad == 0) }
-            ' "$TMP_HW" || al_awk_rc=$?
-            if [ "$al_awk_rc" -eq 0 ]; then
-                al_ok=1
-                say "  ok: system_profiler reports activation_lock_disabled"
-            else
-                say "  FAIL: activation_lock_status missing or not disabled across all hardware items"
-            fi
+            say "  FAIL: plutil unavailable; cannot reliably parse SPHardwareDataType -xml for Activation Lock status"
         fi
     else
         log_file_contents "$TMP_OUT" || true

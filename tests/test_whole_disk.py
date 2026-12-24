@@ -5757,9 +5757,11 @@ sys.exit(0)
             self.assertEqual(lines[0], "UUID=1111 / btrfs defaults 0 1")
             self.assertTrue(lines[1].startswith(sb["swapfile"] + " "))
 
-        # 19. R6-04: --restore-swap-only during REMOVED with missing state.env but surviving
-        #     drop-in + enabled migration worker/experimental flag MUST fail closed BEFORE
-        #     stripping protective boot overrides!
+        # 19. R6-04 + R7-01: --restore-swap-only during REMOVED with missing state.env MUST
+        #     fail closed BEFORE stripping protective overrides OR returning no-op whenever:
+        #     (a) surviving drop-in + enabled worker/flag,
+        #     (b) zero Step-3 drop-ins but worker/flag armed, OR
+        #     (c) systemctl is-enabled query returns failure/unknown!
         with tempfile.TemporaryDirectory() as d:
             sb = self.make_sandbox(
                 d, with_removed=True, preflight_rc=0, move_initially_enabled=True)
@@ -5775,6 +5777,38 @@ sys.exit(0)
                 sb["sysctl_dir"], "99-zz-aurora-whole-disk-no-hung-panic.conf")))
             self.assertTrue(os.path.isfile(os.path.join(
                 sb["system_conf_dir"], "99-zz-aurora-whole-disk-watchdog.conf")))
+
+        # (b) R7-01: REMOVED + missing state.env + NO Step-3 drop-ins, but move enabled / exp flag present!
+        with tempfile.TemporaryDirectory() as d:
+            sb = self.make_sandbox(
+                d, with_removed=True, preflight_rc=0, move_initially_enabled=True)
+            with open(os.path.join(sb["etc_dir"], "whole-disk-experimental"), "w") as f:
+                f.write("")
+            r_armed_noart = subprocess.run(["bash", sb["script"], "--restore-swap-only"],
+                                           env=sb["env"], capture_output=True, text=True)
+            self.assertEqual(r_armed_noart.returncode, 1)
+            self.assertIn("remain armed or unverifiable", r_armed_noart.stderr)
+
+        # (c) R7-01: REMOVED + missing state.env + surviving drop-in + is-enabled query failure MUST fail closed!
+        with tempfile.TemporaryDirectory() as d:
+            sb = self.make_sandbox(d, with_removed=True, preflight_rc=0)
+            r_arm = subprocess.run(["bash", sb["script"], "--yes", "--no-reboot"],
+                                   env=sb["env"], capture_output=True, text=True)
+            self.assertEqual(r_arm.returncode, 0, r_arm.stdout + r_arm.stderr)
+            os.unlink(os.path.join(sb["state_dir"], "state.env"))
+            os.unlink(os.path.join(sb["etc_dir"], "whole-disk-experimental"))
+            # Replace systemctl stub so `show` returns inactive, while `is-enabled` fails with bus error!
+            sc_path = os.path.join(os.path.dirname(sb["env"]["PATH"].split(":")[0]), "fakebin", "systemctl")
+            with open(sc_path, "w") as f:
+                f.write("#!/bin/sh\nif [ \"$1\" = show ]; then echo inactive; exit 0; fi\n"
+                        "if [ \"$1\" = is-enabled ]; then exit 1; fi\nexit 0\n")
+            os.chmod(sc_path, 0o755)
+            r_isen = subprocess.run(["bash", sb["script"], "--restore-swap-only"],
+                                    env=sb["env"], capture_output=True, text=True)
+            self.assertEqual(r_isen.returncode, 1)
+            self.assertIn("remain armed or unverifiable", r_isen.stderr)
+            self.assertTrue(os.path.isfile(os.path.join(
+                sb["sysctl_dir"], "99-zz-aurora-whole-disk-no-hung-panic.conf")))
 
         # 20. R6-05: Retry after transient swapoff failure on originally inactive swapfile
         #     MUST still deactivate the already-active swapfile before clearing state.env!

@@ -679,13 +679,24 @@ restore_swapfile() {
         log "Swapfile $swapfile is already active"
     fi
 
-    # R6-05: Always reconcile originally inactive swapfiles after both branches converge
-    # (including retry after a prior transient swapoff failure left the swapfile active).
-    if [[ "$was_active_orig" != "1" ]] && grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
-        log "Deactivating originally inactive swapfile: swapoff $swapfile"
-        if ! swapoff "$swapfile" || ! swap_is_absent_from_proc "$swap_ere"; then
-            log "ERROR: Failed to return originally inactive $swapfile to inactive state."
+    # R6-05 + R7-03: Always reconcile originally inactive swapfiles after both branches
+    # converge, distinguishing grep read errors (>=2) from genuine absence (1).
+    if [[ "$was_active_orig" != "1" ]]; then
+        local swap_check_rc=0
+        if [[ ! -r "$SWAPS_FILE" ]]; then
+            log "ERROR: Cannot read $SWAPS_FILE to verify originally inactive swapfile $swapfile."
             return 1
+        fi
+        grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null || swap_check_rc=$?
+        if (( swap_check_rc > 1 )); then
+            log "ERROR: Failed to inspect $SWAPS_FILE (grep rc=$swap_check_rc)."
+            return 1
+        elif (( swap_check_rc == 0 )); then
+            log "Deactivating originally inactive swapfile: swapoff $swapfile"
+            if ! swapoff "$swapfile" || ! swap_is_absent_from_proc "$swap_ere"; then
+                log "ERROR: Failed to return originally inactive $swapfile to inactive state."
+                return 1
+            fi
         fi
     fi
 
@@ -834,13 +845,26 @@ main() {
         local counter_file="$STATE_DIR/shrunk-reboot-count"
         local count=0
         if [[ -e "$counter_file" ]]; then
+            if [[ ! -f "$counter_file" || -L "$counter_file" ]]; then
+                log "ERROR: Anti-loop counter $counter_file is not a regular file; refusing automatic reboot."
+                dump_diagnostics
+                mirror_log_to_usb
+                exit 1
+            fi
             if ! count="$("$PYTHON_BIN" -I -B - "$counter_file" <<'PY'
-import re, sys
+import os, re, stat, sys
+fd = -1
 try:
-    with open(sys.argv[1], "rb") as f:
-        raw = f.read(64)
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(1)
+    raw = os.read(fd, 64)
 except Exception:
     sys.exit(1)
+finally:
+    if fd >= 0:
+        os.close(fd)
 if raw.endswith(b"\n"):
     raw = raw[:-1]
 if not re.fullmatch(rb"[0-9]{1,9}", raw):
@@ -1656,6 +1680,30 @@ show_status() {
     fi
 }
 
+query_unit_enabled() {
+    local unit="$1" out="" rc=0
+    out="$(systemctl is-enabled "$unit" 2>/dev/null)" || rc=$?
+    out="${out%%$'\n'*}"
+    case "$out" in
+        enabled)
+            echo "1"
+            return 0
+            ;;
+        enabled-runtime)
+            log "ERROR: Unit $unit is runtime-enabled (enabled-runtime); disable or enable it persistently before running Step 3." >&2
+            return 1
+            ;;
+        disabled|static|indirect|linked|linked-runtime|masked|masked-runtime|generated|transient)
+            echo "0"
+            return 0
+            ;;
+        *)
+            log "ERROR: Could not determine prior enabled state of $unit (output='${out:-empty}', rc=$rc); refusing to arm." >&2
+            return 1
+            ;;
+    esac
+}
+
 restore_swap_explicit() {
     local esp="" esp_state=""
     if ! esp="$(resolve_verified_esp)"; then
@@ -1769,25 +1817,25 @@ restore_swap_explicit() {
         fi
     fi
 
+    # R6-04 + R7-01: Never strip protective boot overrides or return no-op during
+    # REMOVED when state.env is missing if migration worker enablement is enabled,
+    # runtime-enabled, or unverifiable (D-Bus/unknown error), or if
+    # whole-disk-experimental exists.
+    if [[ "$esp_state" == "REMOVED" ]] && (( has_state_env == 0 )); then
+        local m_en="" c_en=""
+        if ! m_en="$(query_unit_enabled aurora-whole-disk-move.service)" || \
+           ! c_en="$(query_unit_enabled aurora-whole-disk-claim.service)" || \
+           [[ "$m_en" != "0" || "$c_en" != "0" || -e "$ETC_DIR/whole-disk-experimental" ]]; then
+            echo "ERROR: Whole-disk migration workers or experimental flag remain armed or unverifiable while $STATE_DIR/state.env is missing (ownership unknown); refusing to strip protective boot overrides." >&2
+            return 1
+        fi
+    fi
+
     # R5-09: Require positive Step-3 recovery evidence before mutating swapfile,
     # services, or experimental flag; unarmed/completed cancel is a clean no-op.
     if (( has_state_env == 0 && has_step3_artifacts == 0 && has_step3_fstab_tag == 0 )); then
         echo "No Step 3 recovery state, Step-3 fstab marker, or Step-3 service artifacts found; nothing to restore or disarm."
         return 0
-    fi
-
-    # R6-04: Never strip protective boot overrides during REMOVED if state.env is
-    # missing while migration workers or experimental flag remain armed (ownership unknown).
-    if [[ "$esp_state" == "REMOVED" ]] && (( has_state_env == 0 )); then
-        local m_en="" c_en=""
-        m_en="$(systemctl is-enabled aurora-whole-disk-move.service 2>/dev/null || true)"
-        c_en="$(systemctl is-enabled aurora-whole-disk-claim.service 2>/dev/null || true)"
-        m_en="${m_en%%$'\n'*}"
-        c_en="${c_en%%$'\n'*}"
-        if [[ "$m_en" == "enabled" || "$m_en" == "enabled-runtime" || "$c_en" == "enabled" || "$c_en" == "enabled-runtime" || -e "$ETC_DIR/whole-disk-experimental" ]]; then
-            echo "ERROR: Whole-disk migration workers or experimental flag remain armed while $STATE_DIR/state.env is missing (ownership unknown); refusing to strip protective boot overrides." >&2
-            return 1
-        fi
     fi
 
     LOG_ENABLED=1
@@ -1882,11 +1930,23 @@ restore_swap_explicit() {
             log "Swapfile $SWAPFILE is already active"
         fi
 
-        # R6-05: Always reconcile originally inactive swapfiles after both branches converge.
-        if (( has_state_env == 1 )) && [[ "$state_was_active" != "1" ]] && grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
-            if ! swapoff "$SWAPFILE" || ! swap_is_absent_from_proc "$swap_ere"; then
-                log "ERROR: Failed to return originally inactive $SWAPFILE to inactive state."
+        # R6-05 + R7-03: Always reconcile originally inactive swapfiles after both branches
+        # converge, distinguishing grep read errors (>=2) from genuine absence (1).
+        if (( has_state_env == 1 )) && [[ "$state_was_active" != "1" ]]; then
+            local swap_check_rc=0
+            if [[ ! -r "$SWAPS_FILE" ]]; then
+                log "ERROR: Cannot read $SWAPS_FILE to verify originally inactive swapfile $SWAPFILE."
                 return 1
+            fi
+            grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null || swap_check_rc=$?
+            if (( swap_check_rc > 1 )); then
+                log "ERROR: Failed to inspect $SWAPS_FILE (grep rc=$swap_check_rc)."
+                return 1
+            elif (( swap_check_rc == 0 )); then
+                if ! swapoff "$SWAPFILE" || ! swap_is_absent_from_proc "$swap_ere"; then
+                    log "ERROR: Failed to return originally inactive $SWAPFILE to inactive state."
+                    return 1
+                fi
             fi
         fi
 
@@ -2458,30 +2518,6 @@ count_fstab_matches() {
         return 0
     fi
     return "$rc"
-}
-
-query_unit_enabled() {
-    local unit="$1" out="" rc=0
-    out="$(systemctl is-enabled "$unit" 2>/dev/null)" || rc=$?
-    out="${out%%$'\n'*}"
-    case "$out" in
-        enabled)
-            echo "1"
-            return 0
-            ;;
-        enabled-runtime)
-            log "ERROR: Unit $unit is runtime-enabled (enabled-runtime); disable or enable it persistently before running Step 3." >&2
-            return 1
-            ;;
-        disabled|static|indirect|linked|linked-runtime|masked|masked-runtime|generated|transient)
-            echo "0"
-            return 0
-            ;;
-        *)
-            log "ERROR: Could not determine prior enabled state of $unit (output='${out:-empty}', rc=$rc); refusing to arm." >&2
-            return 1
-            ;;
-    esac
 }
 
 # Count ONLY active (uncommented) entries consistently with leading-whitespace support (R3-06, R4-12).

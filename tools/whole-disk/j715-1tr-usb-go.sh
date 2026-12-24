@@ -132,6 +132,21 @@ file_contains() {
     return 1
 }
 
+# Verify the exact final line of a file equals the expected string (POSIX builtins).
+file_last_line_equals() {
+    _fll_file="$1"
+    _fll_want="$2"
+    _fll_line=""
+    _fll_last=""
+    _fll_seen=0
+    [ -r "$_fll_file" ] || return 1
+    while IFS= read -r _fll_line || [ -n "$_fll_line" ]; do
+        _fll_last="$_fll_line"
+        _fll_seen=1
+    done < "$_fll_file"
+    [ "$_fll_seen" -eq 1 ] && [ "$_fll_last" = "$_fll_want" ]
+}
+
 # Compare two small files for exact byte equality (binary/NUL-safe).
 # Prefers `cmp -s`, then macOS `md5 -q`, then POSIX `cksum`; fails closed if
 # no byte-safe comparator is available (never accepts NUL-blind line reads).
@@ -503,11 +518,13 @@ if [ ! -f "$PREFLIGHT_SCRIPT" ]; then
 fi
 PF_TMP_LOG="${TMP_ROOT}/aurora-go-preflight.$$.log"
 PF_ACTIVE_LOG="$PF_TMP_LOG"
+rm -f "$PF_TMP_LOG" 2>/dev/null || true
+: > "$PF_TMP_LOG" 2>/dev/null || true
 bash "$PREFLIGHT_SCRIPT" --volume "$STUB_VOL" --log "$PF_TMP_LOG" || PREFLIGHT_RC=$?
 PF_LOG_PARTIAL=0
 if [ -r "$PF_TMP_LOG" ]; then
     if file_contains "$PF_TMP_LOG" "Diagnostic log saved at (partial" ||
-       ! file_contains "$PF_TMP_LOG" "== PREFLIGHT LOG COMPLETE"; then
+       ! file_last_line_equals "$PF_TMP_LOG" "== PREFLIGHT LOG COMPLETE"; then
         PF_LOG_PARTIAL=1
     fi
     if [ -d "$LOGS_DIR" ] && [ -w "$LOGS_DIR" ] &&
