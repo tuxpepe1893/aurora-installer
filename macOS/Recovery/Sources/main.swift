@@ -744,11 +744,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
   private func refreshMacOSRemovalInterlock() {
     guard RecoveryActions.inRecovery, !RecoveryActions.isPreview else { return }
-    let generation = macOSRemoval.stateGeneration
-    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+    let flow = macOSRemoval
+    let generation = flow.stateGeneration
+    DispatchQueue.global(qos: .userInitiated).async { [weak flow] in
       let incomplete = RecoveryActions.hasIncompleteMacOSRemoval()
-      Task { @MainActor [weak self] in
-        self?.macOSRemoval.applyLaunchRefresh(incomplete, ifGenerationMatches: generation)
+      Task { @MainActor [weak flow] in
+        flow?.applyLaunchRefresh(incomplete, ifGenerationMatches: generation)
       }
     }
   }
@@ -1035,15 +1036,17 @@ if CommandLine.arguments.dropFirst().first == "--aura-command" {
 }
 
 RecoveryTiming.shared.launched()
-LaunchTrace.mark("entry.beforeNSApplication")
-let app = NSApplication.shared
-LaunchTrace.mark("entry.NSApplicationCreated")
-LaunchTrace.mark("entry.beforeDelegate")
-let delegate = AppDelegate()
-LaunchTrace.mark("entry.delegateCreated")
-app.delegate = delegate
-LaunchTrace.mark("entry.beforeActivationPolicy")
-app.setActivationPolicy(.regular)
-LaunchTrace.mark("entry.activationPolicySet")
-LaunchTrace.mark("entry.beforeRun")
-app.run()
+MainActor.assumeIsolated {
+  LaunchTrace.mark("entry.beforeNSApplication")
+  let app = NSApplication.shared
+  LaunchTrace.mark("entry.NSApplicationCreated")
+  LaunchTrace.mark("entry.beforeDelegate")
+  let delegate = AppDelegate()
+  LaunchTrace.mark("entry.delegateCreated")
+  app.delegate = delegate
+  LaunchTrace.mark("entry.beforeActivationPolicy")
+  app.setActivationPolicy(.regular)
+  LaunchTrace.mark("entry.activationPolicySet")
+  LaunchTrace.mark("entry.beforeRun")
+  withExtendedLifetime(delegate) { app.run() }
+}

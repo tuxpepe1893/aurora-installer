@@ -674,16 +674,19 @@ restore_swapfile() {
                 log "ERROR: $swapfile is not active in $SWAPS_FILE after swapon; leaving $FSTAB swap entry disabled."
                 return 1
             fi
-            if [[ "$was_active_orig" != "1" ]]; then
-                log "Deactivating originally inactive swapfile: swapoff $swapfile"
-                if ! swapoff "$swapfile" || ! swap_is_absent_from_proc "$swap_ere"; then
-                    log "ERROR: Failed to return originally inactive $swapfile to inactive state."
-                    return 1
-                fi
-            fi
         fi
     else
         log "Swapfile $swapfile is already active"
+    fi
+
+    # R6-05: Always reconcile originally inactive swapfiles after both branches converge
+    # (including retry after a prior transient swapoff failure left the swapfile active).
+    if [[ "$was_active_orig" != "1" ]] && grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
+        log "Deactivating originally inactive swapfile: swapoff $swapfile"
+        if ! swapoff "$swapfile" || ! swap_is_absent_from_proc "$swap_ere"; then
+            log "ERROR: Failed to return originally inactive $swapfile to inactive state."
+            return 1
+        fi
     fi
 
     # 2. ONLY AFTER swap activation is verified, restore /etc/fstab and reload systemd.
@@ -829,29 +832,27 @@ main() {
     # Branch A: Boot 1 finished moving & shrinking Btrfs -> reboot once into Boot 2 encrypted move.
     if [[ "$esp_state" == "ROOT_SHRUNK" && "$move_active" == "inactive" && "$move_result" == "success" && "$claim_active" == "inactive" && "$claim_result" == "success" && "$grow_active" == "inactive" && "$grow_result" == "success" ]]; then
         local counter_file="$STATE_DIR/shrunk-reboot-count"
-        local count=0 raw_cnt=""
+        local count=0
         if [[ -e "$counter_file" ]]; then
-            if [[ ! -f "$counter_file" || ! -r "$counter_file" ]]; then
-                log "ERROR: Anti-loop counter $counter_file is unreadable; refusing automatic reboot."
+            if ! count="$("$PYTHON_BIN" -I -B - "$counter_file" <<'PY'
+import re, sys
+try:
+    with open(sys.argv[1], "rb") as f:
+        raw = f.read(64)
+except Exception:
+    sys.exit(1)
+if raw.endswith(b"\n"):
+    raw = raw[:-1]
+if not re.fullmatch(rb"[0-9]{1,9}", raw):
+    sys.exit(1)
+print(int(raw.decode("ascii")))
+PY
+)"; then
+                log "ERROR: Anti-loop counter $counter_file is unreadable or malformed; refusing automatic reboot."
                 dump_diagnostics
                 mirror_log_to_usb
                 exit 1
             fi
-            if ! raw_cnt="$(cat "$counter_file" 2>/dev/null; printf 'X')"; then
-                log "ERROR: Failed to read anti-loop counter $counter_file; refusing automatic reboot."
-                dump_diagnostics
-                mirror_log_to_usb
-                exit 1
-            fi
-            raw_cnt="${raw_cnt%X}"
-            raw_cnt="${raw_cnt%$'\n'}"
-            if ! [[ "$raw_cnt" =~ ^[0-9]{1,9}$ ]]; then
-                log "ERROR: Anti-loop counter $counter_file is malformed ('$raw_cnt'); refusing automatic reboot."
-                dump_diagnostics
-                mirror_log_to_usb
-                exit 1
-            fi
-            count=$(( 10#$raw_cnt ))
         fi
         if (( count >= 1 )); then
             log "ERROR: Anti-loop protection triggered: shrunk-reboot-count=$count (>= 1) while still at ROOT_SHRUNK. Refusing automatic reboot."
@@ -1775,6 +1776,20 @@ restore_swap_explicit() {
         return 0
     fi
 
+    # R6-04: Never strip protective boot overrides during REMOVED if state.env is
+    # missing while migration workers or experimental flag remain armed (ownership unknown).
+    if [[ "$esp_state" == "REMOVED" ]] && (( has_state_env == 0 )); then
+        local m_en="" c_en=""
+        m_en="$(systemctl is-enabled aurora-whole-disk-move.service 2>/dev/null || true)"
+        c_en="$(systemctl is-enabled aurora-whole-disk-claim.service 2>/dev/null || true)"
+        m_en="${m_en%%$'\n'*}"
+        c_en="${c_en%%$'\n'*}"
+        if [[ "$m_en" == "enabled" || "$m_en" == "enabled-runtime" || "$c_en" == "enabled" || "$c_en" == "enabled-runtime" || -e "$ETC_DIR/whole-disk-experimental" ]]; then
+            echo "ERROR: Whole-disk migration workers or experimental flag remain armed while $STATE_DIR/state.env is missing (ownership unknown); refusing to strip protective boot overrides." >&2
+            return 1
+        fi
+    fi
+
     LOG_ENABLED=1
 
     # Disarm unstarted or completed whole-disk services & temporary overrides,
@@ -1862,15 +1877,17 @@ restore_swap_explicit() {
                     log "ERROR: $SWAPFILE is not active in $SWAPS_FILE after swapon."
                     return 1
                 fi
-                if [[ "$state_was_active" != "1" ]]; then
-                    if ! swapoff "$SWAPFILE" || ! swap_is_absent_from_proc "$swap_ere"; then
-                        log "ERROR: Failed to return originally inactive $SWAPFILE to inactive state."
-                        return 1
-                    fi
-                fi
             fi
         else
             log "Swapfile $SWAPFILE is already active"
+        fi
+
+        # R6-05: Always reconcile originally inactive swapfiles after both branches converge.
+        if (( has_state_env == 1 )) && [[ "$state_was_active" != "1" ]] && grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
+            if ! swapoff "$SWAPFILE" || ! swap_is_absent_from_proc "$swap_ere"; then
+                log "ERROR: Failed to return originally inactive $SWAPFILE to inactive state."
+                return 1
+            fi
         fi
 
         # 2. ONLY AFTER swap is verified active, commit /etc/fstab and daemon-reload (R3-08).

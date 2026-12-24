@@ -360,10 +360,14 @@ if [ -n "$SYS" ]; then
                             else
                                 d_container=""
                                 d_group=""
-                                if ! plist_extract_raw_var d_container "$TMP_DATA_INFO" "APFSContainerReference" string || [ -z "$d_container" ]; then
+                                if ! plist_extract_raw_var d_container "$TMP_DATA_INFO" "APFSContainerReference" string || ! [[ "$d_container" =~ ^disk[0-9]+$ ]]; then
                                     DATA_BINDING_FAILED=1
-                                    say "  FAIL: Data volume candidate $v_uuid has unreadable/empty APFSContainerReference"
+                                    say "  FAIL: Data volume candidate $v_uuid has unreadable or unexpected APFSContainerReference ('${d_container:-<empty>}')"
                                 else
+                                    has_group_key=0
+                                    if [ "$HAVE_AWK" -eq 1 ] && awk '/<key>APFSVolumeGroupID<\/key>/ { found = 1 } END { exit !found }' "$TMP_DATA_INFO"; then
+                                        has_group_key=1
+                                    fi
                                     if plist_extract_raw_var d_group "$TMP_DATA_INFO" "APFSVolumeGroupID" string; then
                                         if [ -n "$d_group" ]; then
                                             if [ "${#d_group}" -ne 36 ] || ! is_uuid "$d_group"; then
@@ -373,7 +377,13 @@ if [ -n "$SYS" ]; then
                                             else
                                                 d_group=$(upper_uuid "$d_group")
                                             fi
+                                        elif [ "$has_group_key" -eq 1 ]; then
+                                            DATA_BINDING_FAILED=1
+                                            say "  FAIL: Data volume candidate $v_uuid has empty APFSVolumeGroupID"
                                         fi
+                                    elif [ "$has_group_key" -eq 1 ]; then
+                                        DATA_BINDING_FAILED=1
+                                        say "  FAIL: Data volume candidate $v_uuid has unreadable/non-string APFSVolumeGroupID"
                                     fi
                                     if [ "$DATA_BINDING_FAILED" -eq 0 ] && [ "$d_container" = "$CONTAINER" ] && [ "$d_group" = "$GROUP" ]; then
                                         matched_data_uuid=$(upper_uuid "$v_uuid")
@@ -795,10 +805,15 @@ else
                                 else { bad = 1 }
                             }
                             if (root == "array") {
-                                if (depth == 1 && tag ~ /^<dict[[:space:]]*>$/) { count++; depth++ }
-                                else if (depth == 1 && tag ~ /^<dict[[:space:]]*\/>$/) { count++ }
-                                else if (tag ~ /^<(dict|array)[[:space:]]*>$/) { depth++ }
-                                else if (tag ~ /^<\/(dict|array)>$/) { depth-- }
+                                if (depth == 1) {
+                                    if (tag ~ /^<dict[[:space:]]*>$/) { count++; depth++ }
+                                    else if (tag ~ /^<dict[[:space:]]*\/>$/) { count++ }
+                                    else if (tag ~ /^<\/array>$/) { depth-- }
+                                    else { bad = 1 }
+                                } else {
+                                    if (tag ~ /^<(dict|array)[[:space:]]*>$/) { depth++ }
+                                    else if (tag ~ /^<\/(dict|array)>$/) { depth-- }
+                                }
                             }
                         }
                     }
@@ -855,23 +870,23 @@ else
         else
             al_awk_rc=0
             awk '
-                BEGIN { in_items = 0; item_depth = 0; items = 0; bad = 0; item_ok = 0; want = 0 }
+                BEGIN { in_items = 0; item_depth = 0; items = 0; bad = 0; item_ok = 0; item_seen = 0; want = 0; want_items = 0 }
                 /<key>_items<\/key>/ { want_items = 1; next }
-                want_items && /<array>/ { in_items = 1; want_items = 0; item_depth = 0; next }
+                want_items && /^[[:space:]]*<array>[[:space:]]*$/ { in_items = 1; want_items = 0; item_depth = 0; next }
                 want_items { bad++; want_items = 0 }
-                in_items && /<\/array>/ && item_depth == 0 { in_items = 0; next }
-                in_items && /<dict>/ {
-                    if (item_depth == 0) { items++; item_ok = 0; item_seen = 0 }
-                    item_depth++
-                    next
+                in_items && /^[[:space:]]*<\/array>[[:space:]]*$/ && item_depth == 0 { in_items = 0; next }
+                in_items && item_depth == 0 && /^[[:space:]]*<dict>[[:space:]]*$/ {
+                    items++; item_ok = 0; item_seen = 0; item_depth = 1; next
                 }
-                in_items && /<\/dict>/ {
+                in_items && item_depth == 0 && !/^[[:space:]]*$/ { bad++; next }
+                in_items && item_depth > 0 && /<(dict|array)[[:space:]]*>/ { item_depth++; next }
+                in_items && item_depth > 0 && /<\/(dict|array)>/ {
                     item_depth--
                     if (item_depth == 0 && (item_seen != 1 || item_ok != 1)) bad++
                     next
                 }
                 in_items && item_depth == 1 && /<key>activation_lock_status<\/key>/ { want = 1; next }
-                want && /<string>/ {
+                want && /<string>[^<]*<\/string>/ {
                     val = $0
                     sub(/^.*<string>/, "", val)
                     sub(/<\/string>.*$/, "", val)
@@ -882,7 +897,7 @@ else
                     next
                 }
                 want { bad++; want = 0 }
-                END { exit !(items > 0 && bad == 0) }
+                END { exit !(items > 0 && !in_items && item_depth == 0 && !want && !want_items && bad == 0) }
             ' "$TMP_HW" || al_awk_rc=$?
             if [ "$al_awk_rc" -eq 0 ]; then
                 al_ok=1

@@ -3990,6 +3990,8 @@ exec {real_cp!r} "$@"
             self.assertEqual(res.returncode, 1)
             self.assertIn("failed to back up original", res.stderr)
             self.assertTrue(os.path.isfile(orig_aura))
+            # R6-08: Pre-launch backup failure must cleanly remove staged app (GUI never ran).
+            self.assertFalse(os.path.exists(os.path.join(stub, "Aurora-WholeDisk-Eval.app")))
             with open(orig_aura) as f:
                 self.assertIn("Aurora Installer.app", f.read())
 
@@ -5729,11 +5731,11 @@ sys.exit(0)
                                    env=sb["env"], capture_output=True, text=True)
             self.assertEqual(r_arm.returncode, 0, r_arm.stdout + r_arm.stderr)
             finalizer = os.path.join(sb["sbin_dir"], "aurora-j715-whole-disk-auto.sh")
-            # R5-24: malformed "0 0" and 64-bit overflow "18446744073709551616" fail closed!
+            # R5-24 + R6-09: malformed "0 0", embedded NUL "0\0", and 64-bit overflow fail closed!
             with open(os.path.join(sb["esp"], "aurora", "whole-disk", "claimed.json"), "w") as f:
                 json.dump(self._claimed_record(phase="root-shrunk"), f)
-            for bad_cnt in ("0 0", "0\n0", "18446744073709551616"):
-                with open(os.path.join(sb["state_dir"], "shrunk-reboot-count"), "w") as f:
+            for bad_cnt in (b"0 0", b"0\n0", b"0\x00", b"18446744073709551616"):
+                with open(os.path.join(sb["state_dir"], "shrunk-reboot-count"), "wb") as f:
                     f.write(bad_cnt)
                 r_bad = subprocess.run(["bash", finalizer], env=sb["env"],
                                        capture_output=True, text=True)
@@ -5754,6 +5756,49 @@ sys.exit(0)
             lines = ft.splitlines()
             self.assertEqual(lines[0], "UUID=1111 / btrfs defaults 0 1")
             self.assertTrue(lines[1].startswith(sb["swapfile"] + " "))
+
+        # 19. R6-04: --restore-swap-only during REMOVED with missing state.env but surviving
+        #     drop-in + enabled migration worker/experimental flag MUST fail closed BEFORE
+        #     stripping protective boot overrides!
+        with tempfile.TemporaryDirectory() as d:
+            sb = self.make_sandbox(
+                d, with_removed=True, preflight_rc=0, move_initially_enabled=True)
+            r_arm = subprocess.run(["bash", sb["script"], "--yes", "--no-reboot"],
+                                   env=sb["env"], capture_output=True, text=True)
+            self.assertEqual(r_arm.returncode, 0, r_arm.stdout + r_arm.stderr)
+            os.unlink(os.path.join(sb["state_dir"], "state.env"))
+            r_refuse = subprocess.run(["bash", sb["script"], "--restore-swap-only"],
+                                      env=sb["env"], capture_output=True, text=True)
+            self.assertEqual(r_refuse.returncode, 1)
+            self.assertIn("refusing to strip protective boot overrides", r_refuse.stderr)
+            self.assertTrue(os.path.isfile(os.path.join(
+                sb["sysctl_dir"], "99-zz-aurora-whole-disk-no-hung-panic.conf")))
+            self.assertTrue(os.path.isfile(os.path.join(
+                sb["system_conf_dir"], "99-zz-aurora-whole-disk-watchdog.conf")))
+
+        # 20. R6-05: Retry after transient swapoff failure on originally inactive swapfile
+        #     MUST still deactivate the already-active swapfile before clearing state.env!
+        with tempfile.TemporaryDirectory() as d:
+            sb = self.make_sandbox(d, with_removed=True, preflight_rc=0, with_swap=True)
+            with open(sb["swaps"], "w") as f:
+                f.write("Filename\tType\tSize\tUsed\tPriority\n")
+            r_arm = subprocess.run(["bash", sb["script"], "--yes", "--no-reboot"],
+                                   env=sb["env"], capture_output=True, text=True)
+            self.assertEqual(r_arm.returncode, 0, r_arm.stdout + r_arm.stderr)
+            finalizer = os.path.join(sb["sbin_dir"], "aurora-j715-whole-disk-auto.sh")
+            os.unlink(os.path.join(sb["esp"], "aurora", "whole-disk", "removed.json"))
+            with open(os.path.join(sb["esp"], "aurora", "whole-disk", "claimed.json"), "w") as f:
+                json.dump(self._claimed_record(phase="claimed"), f)
+            # Simulate attempt 1 having recreated & activated swapfile, then swapoff failed.
+            self._write_valid_swap_file(sb["swapfile"], 64 * 1024 * 1024)
+            with open(sb["swaps"], "a") as f:
+                f.write(f"{sb['swapfile']} file 65536 0 -1\n")
+            r_retry = subprocess.run(["bash", finalizer], env=sb["env"],
+                                     capture_output=True, text=True)
+            self.assertEqual(r_retry.returncode, 0, r_retry.stdout + r_retry.stderr)
+            with open(sb["swaps"]) as f:
+                self.assertNotIn(sb["swapfile"], f.read())
+            self.assertTrue(os.path.isfile(os.path.join(sb["state_dir"], "completed.json")))
 
 
 if __name__ == "__main__":

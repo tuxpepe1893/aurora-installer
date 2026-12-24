@@ -62,6 +62,7 @@ AURA_BACKUP=""
 AURA_BACKUP_OK=0
 AURA_EXISTED_ORIG=0
 AURA_ORIG_PATH=""
+GUI_LAUNCHED=0
 PRK_ONLY_BLOCK=0
 CLEANUP_FAILED=0
 CLEANED_UP=0
@@ -191,45 +192,49 @@ cleanup() {
     # aura wrapper before deleting the temporary staged app; fail closed on
     # missing backup, ambiguous/unrecognized wrapper, or failed restoration.
     _keep_staged_for_aura=0
-    if [ "$AURA_EXISTED_ORIG" -eq 1 ]; then
-        if [ "$AURA_BACKUP_OK" -ne 1 ] || [ -z "$AURA_BACKUP" ] || [ ! -f "$AURA_BACKUP" ]; then
-            echo "ERROR: backup of original $AURA_ORIG_PATH is missing; preserving $STAGED_APP to avoid leaving $AURA_ORIG_PATH broken." >&2
-            _keep_staged_for_aura=1
-            CLEANUP_FAILED=1
-        elif [ -n "$AURA_ORIG_PATH" ] && [ -f "$AURA_ORIG_PATH" ] && [ -r "$AURA_ORIG_PATH" ]; then
-            if file_contains "$AURA_ORIG_PATH" "Aurora-WholeDisk-Eval.app"; then
-                if restore_aura_atomically "$AURA_BACKUP" "$AURA_ORIG_PATH"; then
+    if [ "$GUI_LAUNCHED" -eq 1 ]; then
+        if [ "$AURA_EXISTED_ORIG" -eq 1 ]; then
+            if [ "$AURA_BACKUP_OK" -ne 1 ] || [ -z "$AURA_BACKUP" ] || [ ! -f "$AURA_BACKUP" ]; then
+                echo "ERROR: backup of original $AURA_ORIG_PATH is missing; preserving $STAGED_APP to avoid leaving $AURA_ORIG_PATH broken." >&2
+                _keep_staged_for_aura=1
+                CLEANUP_FAILED=1
+            elif [ -n "$AURA_ORIG_PATH" ] && [ -f "$AURA_ORIG_PATH" ] && [ -r "$AURA_ORIG_PATH" ]; then
+                if file_contains "$AURA_ORIG_PATH" "Aurora-WholeDisk-Eval.app"; then
+                    if restore_aura_atomically "$AURA_BACKUP" "$AURA_ORIG_PATH"; then
+                        rm -f "$AURA_BACKUP" 2>/dev/null || true
+                    else
+                        echo "ERROR: failed to restore original $AURA_ORIG_PATH; backup preserved at $AURA_BACKUP and staged app kept at $STAGED_APP" >&2
+                        _keep_staged_for_aura=1
+                        CLEANUP_FAILED=1
+                    fi
+                elif files_identical "$AURA_BACKUP" "$AURA_ORIG_PATH"; then
                     rm -f "$AURA_BACKUP" 2>/dev/null || true
                 else
-                    echo "ERROR: failed to restore original $AURA_ORIG_PATH; backup preserved at $AURA_BACKUP and staged app kept at $STAGED_APP" >&2
+                    echo "WARNING: $AURA_ORIG_PATH differs unexpectedly from its original backup; preserving backup at $AURA_BACKUP and staged app at $STAGED_APP." >&2
                     _keep_staged_for_aura=1
                     CLEANUP_FAILED=1
                 fi
-            elif files_identical "$AURA_BACKUP" "$AURA_ORIG_PATH"; then
-                rm -f "$AURA_BACKUP" 2>/dev/null || true
             else
-                echo "WARNING: $AURA_ORIG_PATH differs unexpectedly from its original backup; preserving backup at $AURA_BACKUP and staged app at $STAGED_APP." >&2
-                _keep_staged_for_aura=1
-                CLEANUP_FAILED=1
+                echo "WARNING: $AURA_ORIG_PATH is missing or unreadable during cleanup; preserving backup at $AURA_BACKUP" >&2
+                if [ -n "$AURA_ORIG_PATH" ] && restore_aura_atomically "$AURA_BACKUP" "$AURA_ORIG_PATH"; then
+                    echo "NOTE: Restored missing $AURA_ORIG_PATH from backup (backup also preserved at $AURA_BACKUP)." >&2
+                else
+                    echo "ERROR: could not restore missing/unreadable $AURA_ORIG_PATH; backup preserved at $AURA_BACKUP" >&2
+                    _keep_staged_for_aura=1
+                    CLEANUP_FAILED=1
+                fi
             fi
-        else
-            echo "WARNING: $AURA_ORIG_PATH is missing or unreadable during cleanup; preserving backup at $AURA_BACKUP" >&2
-            if [ -n "$AURA_ORIG_PATH" ] && restore_aura_atomically "$AURA_BACKUP" "$AURA_ORIG_PATH"; then
-                echo "NOTE: Restored missing $AURA_ORIG_PATH from backup (backup also preserved at $AURA_BACKUP)." >&2
-            else
-                echo "ERROR: could not restore missing/unreadable $AURA_ORIG_PATH; backup preserved at $AURA_BACKUP" >&2
-                _keep_staged_for_aura=1
-                CLEANUP_FAILED=1
+        elif [ -n "$AURA_ORIG_PATH" ] && [ -f "$AURA_ORIG_PATH" ]; then
+            if file_contains "$AURA_ORIG_PATH" "Aurora-WholeDisk-Eval.app"; then
+                if ! rm -f "$AURA_ORIG_PATH" 2>/dev/null || [ -e "$AURA_ORIG_PATH" ]; then
+                    echo "ERROR: failed to remove temporary $AURA_ORIG_PATH; keeping $STAGED_APP in place." >&2
+                    _keep_staged_for_aura=1
+                    CLEANUP_FAILED=1
+                fi
             fi
         fi
-    elif [ -n "$AURA_ORIG_PATH" ] && [ -f "$AURA_ORIG_PATH" ]; then
-        if file_contains "$AURA_ORIG_PATH" "Aurora-WholeDisk-Eval.app"; then
-            if ! rm -f "$AURA_ORIG_PATH" 2>/dev/null || [ -e "$AURA_ORIG_PATH" ]; then
-                echo "ERROR: failed to remove temporary $AURA_ORIG_PATH; keeping $STAGED_APP in place." >&2
-                _keep_staged_for_aura=1
-                CLEANUP_FAILED=1
-            fi
-        fi
+    elif [ -n "$AURA_BACKUP" ] && [ -f "$AURA_BACKUP" ]; then
+        rm -f "$AURA_BACKUP" 2>/dev/null || true
     fi
     if [ "$STAGED_BY_US" -eq 1 ] && [ -n "$STAGED_APP" ] && [ -e "$STAGED_APP" ]; then
         if [ "$_keep_staged_for_aura" -eq 1 ]; then
@@ -526,10 +531,25 @@ if [ "$MODE" = "preflight" ]; then
     echo
     if [ "$PF_LOG_PARTIAL" -eq 0 ] && [ -s "$PF_ACTIVE_LOG" ]; then
         echo "Preflight-only mode complete. Full log: $PF_ACTIVE_LOG"
+        exit "$PREFLIGHT_RC"
     else
-        echo "Preflight-only mode complete (partial/incomplete log: $PF_ACTIVE_LOG)."
+        echo "ERROR: Preflight log was incomplete/truncated (missing completion trailer): $PF_ACTIVE_LOG" >&2
+        if [ "$PREFLIGHT_RC" -ne 0 ]; then
+            exit "$PREFLIGHT_RC"
+        fi
+        exit 1
     fi
-    exit "$PREFLIGHT_RC"
+fi
+
+# Fail closed before staging or #423 waiver if preflight log capture was partial/truncated (R6-03).
+if [ "$PF_LOG_PARTIAL" -ne 0 ]; then
+    echo >&2
+    echo "ERROR: Preflight log was incomplete/truncated (missing completion trailer; preflight exit $PREFLIGHT_RC)." >&2
+    echo "       Aborting safely before staging or deleting macOS. Review: $PF_ACTIVE_LOG" >&2
+    if [ "$PREFLIGHT_RC" -ne 0 ]; then
+        exit "$PREFLIGHT_RC"
+    fi
+    exit 1
 fi
 
 # Stop early on hard non-#423 preflight failures (wrong 1TR, missing local
@@ -666,6 +686,7 @@ if [ "$MODE" = "gui" ]; then
     echo "      Use Utilities -> Remove macOS... inside the app."
     echo "      Temporary app will be removed when the GUI exits (unless <stub>/aura restore fails)."
     GUI_RC=0
+    GUI_LAUNCHED=1
     AURORA_SKIP_INSTALL_COMMAND=1 "$STAGED_BIN" || GUI_RC=$?
     cleanup
     if [ "$GUI_RC" -eq 0 ] && [ "$CLEANUP_FAILED" -ne 0 ]; then
