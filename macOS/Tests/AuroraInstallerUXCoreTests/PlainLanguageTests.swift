@@ -655,11 +655,11 @@
       }
     }
 
-    func testAnEarlierInstallationOfThisReleaseIsNamedAndLeftForThePersonToRemove() throws {
+    func testAnEarlierInstallationOfThisReleaseIsNamedAndNeverOfferedForErasing() throws {
       let summary =
         "This disk still holds an earlier install of this release: disk0s4 (EFI ID, 524.3 MB), "
         + "disk0s5 (Boot ID, 2.1 GB), disk0s6 (Root ID, 120.0 GB). "
-        + "Remove it first, then install again."
+        + "Start that one once, or choose another version."
       let display = PlainLanguage.engineFailure(
         EngineFailureNotice(
           reason: .earlierInstallationPresent, exitStatus: 1, diskUnchanged: true,
@@ -669,15 +669,15 @@
         display.headline, "An earlier installation of this release is still on this Mac")
       XCTAssertEqual(display.plainDetail, summary + " The disk wasn’t changed.")
       let remedy = try XCTUnwrap(display.remedy)
-      XCTAssertTrue(remedy.contains("Partitions on this Mac"), remedy)
+      XCTAssertFalse(remedy.localizedCaseInsensitiveContains("erase"), remedy)
       XCTAssertTrue(remedy.contains("Check again"), remedy)
       XCTAssertFalse(display.replanAvailable)
     }
 
-    func testARetryKeepsTheEarlierInstallationsPartitionsAndRemovalInstructions() throws {
+    func testAFailureAfterDiskChangesKeepsTheEarlierInstallationAndOffersNoRetry() throws {
       let summary =
         "This disk still holds an earlier install of this release: disk0s6 (Root ID, 120.0 GB). "
-        + "Remove it first, then install again."
+        + "Start that one once, or choose another version."
       let error = EngineXPCSubmissionError.engineFailed(
         EngineFailureNotice(
           reason: .earlierInstallationPresent, exitStatus: 1, diskUnchanged: false,
@@ -688,9 +688,11 @@
       XCTAssertTrue(display.plainDetail.hasPrefix(summary), display.plainDetail)
       XCTAssertEqual(display.technicalDetail, String(describing: error))
       let remedy = try XCTUnwrap(display.remedy)
-      XCTAssertTrue(remedy.contains("Partitions on this Mac"), remedy)
-      XCTAssertTrue(remedy.contains(PlainLanguage.retry), remedy)
-      XCTAssertTrue(display.retryRecoveryAvailable)
+      XCTAssertFalse(remedy.localizedCaseInsensitiveContains("erase"), remedy)
+      XCTAssertTrue(remedy.contains("Remove only what this attempt left"), remedy)
+      XCTAssertTrue(display.plainDetail.contains("made its own partitions"), display.plainDetail)
+      // Trying again would meet the same earlier installation.
+      XCTAssertFalse(display.retryRecoveryAvailable)
     }
 
     func testAResetOnlyErasingFixesOffersEraseLinuxNotCheckAgain() throws {
@@ -1407,8 +1409,6 @@
     }
 
     func testEncryptionCopyNamesTheCheckboxAndDefaultOnFailure() {
-      XCTAssertEqual(
-        PlainLanguage.encryptLinuxDiskTitle, "Encrypt the Aurora disk")
       XCTAssertEqual(
         PlainLanguage.encryptLinuxDiskPassword,
         "Your Aurora password unlocks the disk. You create it the first time Aurora starts."

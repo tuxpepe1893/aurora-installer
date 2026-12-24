@@ -694,7 +694,7 @@
       XCTAssertEqual(calls, 9)
     }
 
-    func testStatusReportsTheStepARunningJobIsOnAndForgetsItWhenTheJobEnds() throws {
+    func testStatusReportsTheStepAJobIsOnAndKeepsTheOneItFailedIn() throws {
       let root = try workspace()
       let jobs = InstallerJobRegistry(workingDirectory: root, work: HelperWorkState())
       let request = try request()
@@ -710,7 +710,8 @@
         try jobs.status(status, initiatingUID: 501).preparationStep, "stub_files_preflight")
       jobs.finish(request.ticket.identifier, result: .failure(InstallerJobError.interrupted))
       jobs.note(request.ticket.identifier, step: "finishing_preflight")
-      XCTAssertNil(try jobs.status(status, initiatingUID: 501).preparationStep)
+      XCTAssertEqual(
+        try jobs.status(status, initiatingUID: 501).preparationStep, "stub_files_preflight")
     }
 
     func testObservationReportsEachNewHelperStepOnce() async throws {

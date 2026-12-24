@@ -20,7 +20,6 @@
     private let lock = NSLock()
     private var on = false
     private var stub: StubOverrideChoice?
-    private var stubs = [StubOverrideChoice]()
     private var mode: DeveloperInstallMode?
     private var customStubName: String?
     private var stage1Path: String?
@@ -193,17 +192,9 @@
       set { lock.withLock { stub = on ? newValue : nil } }
     }
 
-    /// The stubs the engine lets a developer pick for this Mac
-    /// (`NativeStubOverride.candidates`). Empty when the policy knows fewer
-    /// than two; the menu then shows no stub choice at all.
-    public var stubOverrideCandidates: [StubOverrideChoice] {
-      get { lock.withLock { stubs } }
-      set { lock.withLock { stubs = newValue } }
-    }
-
     /// The stub a fresh installation asks the engine for: `--stub-version`
     /// from the command line if given, which works whether or not Developer
-    /// mode is on, else the Developer mode menu's pick (`nil` outside
+    /// mode is on, else Developer setup's pick (`nil` outside
     /// Developer mode). A build is asked for by build, so it names one entry.
     public var requestedStubVersion: String? {
       Self.stubVersionArgument() ?? stubOverride.map { $0.build.isEmpty ? $0.version : $0.build }

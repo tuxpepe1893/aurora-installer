@@ -226,7 +226,7 @@
       try fixture.prepare()
       XCTAssertEqual(fixture.commands.count, 4)
 
-      // Refusals: a second Update volume, grouped Update, unrelated volume, or other container.
+      // Refusals: a second Update volume, grouped Update, or unrelated volume.
       let secondUpdate = RemovalVolume(
         uuid: "00000000-0000-0000-0000-000000000471", name: "Update",
         roles: ["Update"], identifier: "disk8s6")
@@ -254,7 +254,9 @@
             uuid: "00000000-0000-0000-0000-000000000474", name: "Update",
             roles: ["Update"], identifier: "disk3s9")
         ])
-      XCTAssertThrowsError(try fixture.prepare())
+      // macOS may add its own Update volume too.
+      try fixture.prepare()
+      XCTAssertEqual(fixture.commands.count, 4)
     }
 
     func testChangedResolutionAfterFormatStopsBeforeAnotherCommand() throws {

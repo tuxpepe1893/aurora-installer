@@ -302,10 +302,6 @@ def macos_problem(vols):
     return None
 
 
-def holds_macos(vols):
-    return looks_like_macos(vols) and macos_problem(vols) is None
-
-
 def classify(gpt, chosen, inspect=None):
     """The same rule as Recovery's MacOSRemoval: Apple's iSC first, System
     Recovery last, this installation's container found by its volume group,
@@ -1119,7 +1115,7 @@ def disk_io(disk):
     return FileIO(disk)
 
 
-def gpt_edit(disk, gpt, ops, check_kernel=True, before_store=None):
+def gpt_edit(disk, gpt, ops, before_store=None):
     """One edit of the table (gpt_apply), written to both copies, read back
     and compared: both copies must hold exactly the planned entry array and
     keep the header fields. Returns the new table as read_gpt sees it."""

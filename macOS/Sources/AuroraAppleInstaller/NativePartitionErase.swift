@@ -42,7 +42,18 @@
       let erased = Set(members.map(\.uuid))
       guard members.contains(where: { $0.type == "EFI" }) else { return nil }
       func unknown(_ name: String) -> String {
-        "The bootloader of \(name) couldn’t be read, so any EFI partition might be the one it starts from. Erase \(name) first."
+        "The installer can’t tell which EFI partition \(name) starts from, so it won’t erase any while \(name) is there. Erase \(name) first."
+      }
+      let strandsNothing = holdsAllLinux(
+        members, disk: disk, deferPermissionDenied: deferPermissionDenied)
+      // The row brings its own startup volume, so its EFI partition is that
+      // one's. A kept startup volume that never got a boot object can't start
+      // from it, and must not hold back every other installation.
+      let hasOwnStub = members.contains { part in
+        part.type == "Apple_APFS"
+          && disk.containers.contains {
+            $0.storeUUID == part.uuid && $0.systems.contains(where: \.stub)
+          }
       }
       for part in parts
       where part.type == "Apple_APFS" && !erased.contains(part.uuid)
@@ -57,6 +68,8 @@
         for system in facts.systems where system.stub {
           guard let boot = system.bootPartitions else {
             if deferPermissionDenied, system.bootPartitionsPermissionDenied == true { continue }
+            if strandsNothing { continue }
+            if hasOwnStub, system.bootObjectMissing == true { continue }
             return unknown("“\(system.label)”")
           }
           if let part = members.first(where: { $0.type == "EFI" && boot.contains($0.uuid) }) {
@@ -66,6 +79,31 @@
         }
       }
       return nil
+    }
+
+    /// Whether `members` are one system with the disk's only EFI partition,
+    /// which its own startup container names, and every partition that isn't
+    /// Apple's. Another startup container, such as one left by an old
+    /// installation, then has no Linux on this disk that it could start.
+    private static func holdsAllLinux(
+      _ members: [RemovalPartition], disk: NativeCollectedDisk, deferPermissionDenied: Bool
+    ) -> Bool {
+      let erased = Set(members.map(\.uuid))
+      let esps = members.filter { $0.type == "EFI" }
+      guard esps.count == 1, let esp = esps.first,
+        disk.snapshot.partitions.allSatisfy({
+          erased.contains($0.uuid) || $0.type.hasPrefix("Apple_APFS")
+        })
+      else { return false }
+      return disk.containers.contains { container in
+        erased.contains(container.storeUUID)
+          && container.systems.contains { system in
+            guard system.stub else { return false }
+            // The helper reads what the unprivileged screen can't, and decides.
+            return system.bootPartitions?.contains(esp.uuid)
+              ?? (deferPermissionDenied && system.bootPartitionsPermissionDenied == true)
+          }
+      }
     }
 
     /// The disk once `members` are gone: the free extent their space joins,

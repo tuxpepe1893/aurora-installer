@@ -826,6 +826,40 @@
       XCTAssertFalse(FileManager.default.fileExists(atPath: apfs.path))
     }
 
+    /// J413: the payload was still downloading, so the refusal came after the
+    /// partitions had been made.
+    func testAnEarlierCopyStopsADeferredPayloadBeforeAnyDiskChange() async throws {
+      let fixture = try makeFixture(deferredPayload: true)
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let apfs = fixture.root.appendingPathComponent("apfs")
+      let stager = CancellableDeferredPayloadStager()
+      let refusal = NativeSharedImageIDRefusal(matches: [
+        .init(identifier: "disk0s12", bytes: 1_073_741_824, role: .boot, id: "boot")
+      ])
+      let executor = fixtureExecutor(
+        effectiveUserID: { 0 }, apfsPreparer: NativeAPFSFixture(marker: apfs),
+        deferredPayloadStager: stager,
+        validateMetadataOnly: { _ in
+          NativeFirmwareSelection.Facts(
+            deviceIdentifier: "apple,j314s",
+            hardware: NativeInspectionHardware(
+              chipID: 0x6000, bootVersion: "13822.1.1", macOSVersion: "27.2",
+              recoveryVersion: "27.2"))
+        },
+        refuseMetadataLeftovers: { _ in throw refusal })
+      await assertThrowsErrorAsync(
+        try await executor.execute(fixture.package, authorization: machineOwnerAuthorization())
+      ) {
+        guard case .engineFailed(let report) = $0 as? NativeInstallerExecutionError else {
+          return XCTFail("Expected the earlier installation to be refused")
+        }
+        XCTAssertEqual(report.notice.reason, .earlierInstallationPresent)
+        XCTAssertTrue(report.notice.diskUnchanged)
+      }
+      XCTAssertFalse(FileManager.default.fileExists(atPath: apfs.path))
+      XCTAssertFalse(stager.wasCancelled)
+    }
+
     func testPreflightSummaryNamesStageAndCaseWithoutAssociatedValues() {
       enum Probe: Error {
         case plain
@@ -1501,7 +1535,8 @@
         {
           _ in
         },
-      refuseMetadataLeftovers: @escaping @Sendable (ImportedEngineHandoffPackage) throws -> Void =
+      refuseMetadataLeftovers:
+        @escaping @Sendable (ImportedEngineHandoffPackage) async throws -> Void =
         {
           _ in
         },

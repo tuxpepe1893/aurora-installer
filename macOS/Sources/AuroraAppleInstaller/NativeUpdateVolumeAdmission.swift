@@ -1,11 +1,12 @@
 #if os(macOS)
   import Foundation
 
-  /// macOS 27.2 can add an Update volume outside any volume group to the new
-  /// startup container after the installer first records its layout. Admit at
-  /// most one such volume in that container under the same rule as initial
-  /// preparation; refuse a second Update volume, a grouped Update volume, or
-  /// any other volume or container change.
+  /// macOS can add an Update volume outside any volume group while the
+  /// installer works: to the new startup container (seen on 27.2), and to its
+  /// own container when it prepares its first software update. Admit at most
+  /// one such volume in each of these two containers; refuse a second Update
+  /// volume, a grouped Update volume, any other volume, or any change to
+  /// another container. Partitions must match exactly.
   enum NativeUpdateVolumeAdmission {
     static func isUpdateVolume(_ volume: RemovalVolume) -> Bool {
       volume.roles == ["Update"] && volume.group == nil
@@ -62,9 +63,10 @@
 
     /// True when `live` matches `recorded`, allowing renumbered synthesized APFS
     /// container/volume BSD identifiers and at most one late-appearing ungrouped
-    /// Update volume in the startup container named by `stubStoreUUID`.
+    /// Update volume in the running macOS container and in the startup container
+    /// named by `stubStoreUUID`, which is nil before that container exists.
     static func matches(
-      _ live: RemovalSnapshot, recorded: RemovalSnapshot, stubStoreUUID: String
+      _ live: RemovalSnapshot, recorded: RemovalSnapshot, stubStoreUUID: String?
     ) -> Bool {
       guard live.disk == recorded.disk, live.devicePath == recorded.devicePath,
         live.diskSize == recorded.diskSize, live.macOSStoreUUID == recorded.macOSStoreUUID,
@@ -77,7 +79,7 @@
       let liveContainers = live.containers.sorted { $0.uuid < $1.uuid }
       let recordedContainers = recorded.containers.sorted { $0.uuid < $1.uuid }
       return zip(liveContainers, recordedContainers).allSatisfy { current, saved in
-        saved.storeUUID == stubStoreUUID
+        saved.storeUUID == stubStoreUUID || saved.storeUUID == recorded.macOSStoreUUID
           ? matches(current, recorded: saved)
           : sameContainer(current, saved)
       }

@@ -777,6 +777,53 @@
       }
     }
 
+    /// macOS can create its first Update volume in its own container at any
+    /// moment, for example while the installer waits for the shrink.
+    func testAnUpdateVolumeMacOSAddsToItsOwnContainerDoesNotStopPreparation() throws {
+      let update = RemovalVolume(
+        uuid: "00000000-0000-0000-0000-000000000480", name: "Update",
+        roles: ["Update"], identifier: "disk3s9")
+      let undisturbed = try InputFixture(kind: "resize")
+      defer { undisturbed.remove() }
+      undisturbed.addMacOSContainer()
+      try undisturbed.prepare()
+      XCTAssertGreaterThan(undisturbed.snapshotReads, 3)
+
+      // Read 1 is before the shrink, 2 after it, 3 after the new partition.
+      for read in 1...undisturbed.snapshotReads {
+        let fixture = try InputFixture(kind: "resize")
+        defer { fixture.remove() }
+        fixture.addMacOSContainer()
+        fixture.macOSVolumesBeforeRead = (read, [update])
+        try fixture.prepare()
+        XCTAssertEqual(fixture.commands, undisturbed.commands, "read \(read)")
+        XCTAssertEqual(
+          try AppleInstallerTrustCore().validateEngineTranscript(
+            Data(contentsOf: fixture.journal)
+          ).checkpoints.map(\.identifier), ["apfs-target-prepared"], "read \(read)")
+      }
+
+      let second = RemovalVolume(
+        uuid: "00000000-0000-0000-0000-000000000481", name: "Update",
+        roles: ["Update"], identifier: "disk3s10")
+      let grouped = RemovalVolume(
+        uuid: "00000000-0000-0000-0000-000000000482", name: "Update",
+        roles: ["Update"], group: "00000000-0000-0000-0000-000000000900", identifier: "disk3s9")
+      let other = RemovalVolume(
+        uuid: "00000000-0000-0000-0000-000000000483", name: "Other",
+        roles: [], identifier: "disk3s9")
+      for volumes in [[update, second], [grouped], [other]] {
+        for read in 1...3 {
+          let fixture = try InputFixture(kind: "resize")
+          defer { fixture.remove() }
+          fixture.addMacOSContainer()
+          fixture.macOSVolumesBeforeRead = (read, volumes)
+          XCTAssertThrowsError(try fixture.prepare(), "read \(read)")
+          XCTAssertEqual(fixture.commands.count, read - 1)
+        }
+      }
+    }
+
     func testWrongVolumeGraphAndUnrelatedChangesCannotPublishAnAPFSCheckpoint() throws {
       for fault in [
         "duplicate-preboot", "wrong-group", "unrelated-volume", "renumber-before-command",
@@ -1136,6 +1183,25 @@
       var stopAtCommand: Int?
       var targetReadbacks = 0
       var uuidGeneration = "0"
+      var snapshotReads = 0
+      /// Volumes macOS adds to its own container just before this layout read.
+      var macOSVolumesBeforeRead: (read: Int, volumes: [RemovalVolume])?
+
+      /// The inspection vector lists partitions only.
+      func addMacOSContainer() {
+        let group = "00000000-0000-0000-0000-000000000490"
+        snapshot.containers.append(
+          RemovalContainer(
+            uuid: snapshot.macOSContainerUUID, storeUUID: snapshot.macOSStoreUUID,
+            volumes: [
+              RemovalVolume(
+                uuid: "00000000-0000-0000-0000-000000000491", name: "Macintosh HD",
+                roles: ["System"], group: group, identifier: "disk3s1"),
+              RemovalVolume(
+                uuid: "00000000-0000-0000-0000-000000000492", name: "Data",
+                roles: ["Data"], group: group, identifier: "disk3s5"),
+            ]))
+      }
 
       init(
         kind: String, label: String = "Omarchy", existingInstallation: Bool = false,
@@ -1297,6 +1363,16 @@
                 snapshot: snapshot, containers: self.original.disk.containers))
           },
           snapshot: {
+            self.snapshotReads += 1
+            if let added = self.macOSVolumesBeforeRead, added.read == self.snapshotReads {
+              let index = try XCTUnwrap(
+                self.snapshot.containers.firstIndex {
+                  $0.storeUUID == self.snapshot.macOSStoreUUID
+                })
+              let old = self.snapshot.containers[index]
+              self.snapshot.containers[index] = RemovalContainer(
+                uuid: old.uuid, storeUUID: old.storeUUID, volumes: old.volumes + added.volumes)
+            }
             if self.commands.count == 1 && self.fault == "resize-container-snapshot-failed" {
               throw NativeAPFSError.changedLayout
             }

@@ -25,7 +25,9 @@
       var frames: [String: CGRect] = [:]
     }
 
-    private func layout(_ size: CGSize, name: String) -> [String: CGRect] {
+    private func layout(
+      _ size: CGSize, name: String, dialog: Bool = true
+    ) -> [String: CGRect] {
       let window = NSWindow(
         contentRect: CGRect(origin: .zero, size: size), styleMask: [.borderless],
         backing: .buffered, defer: false)
@@ -34,7 +36,8 @@
       let hosting = NSHostingView(
         rootView: RecoveryHandoffView(
           volumeName: name, device: .simulation,
-          onLayoutFrame: { id, frame in box.frames[id] = frame }
+          onLayoutFrame: { id, frame in box.frames[id] = frame },
+          showingShutdownConfirmation: dialog
         )
         .frame(width: size.width, height: size.height))
       hosting.sizingOptions = []
@@ -46,6 +49,12 @@
       }
       window.orderOut(nil)
       return box.frames
+    }
+
+    func testTheDialogWaitsForShutDown() {
+      let frames = layout(Self.sizes[1], name: Self.names[0], dialog: false)
+      XCTAssertNotNil(frames["handoff-steps"])
+      XCTAssertNil(frames["handoff-dialog"])
     }
 
     func testDialogSitsLowUnderTheArtAndTheSteps() throws {

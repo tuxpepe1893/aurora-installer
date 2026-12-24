@@ -328,13 +328,15 @@ class ProResTest(unittest.TestCase):
         self.assertEqual(P.name_for(0x6031), "apple/prores-t6031-init.bin")
         self.assertEqual(P.name_for(0x6032), "apple/prores-t6031-init.bin")
         self.assertEqual(P.name_for(0x6040), "apple/prores-t6041-init.bin")
-        self.assertEqual(set(P.STANDALONE_PROFILES), {0x6031, 0x6032, 0x6041})
+        self.assertEqual(set(P.STANDALONE_PROFILES), {0x6031, 0x6032, 0x6041, 0x6050})
         self.assertEqual(P.name_for(0x6031, standalone=True),
                          "apple/prores-t6031-standalone-init.bin")
         self.assertEqual(P.name_for(0x6032, standalone=True),
                          "apple/prores-t6031-standalone-init.bin")
         self.assertEqual(P.name_for(0x6041, standalone=True),
                          "apple/prores-t6041-standalone-init.bin")
+        self.assertEqual(P.name_for(0x6050, standalone=True),
+                         "apple/prores-t6050-standalone-init.bin")
         self.assertIsNone(P.name_for(0x6040, standalone=True))
         self.assertEqual(P.name_for(0x6041), "apple/prores-t6041-init.bin")
         self.assertEqual(P.name_for(0x6050), "apple/prores-t6050-init.bin")
@@ -581,6 +583,44 @@ class ProResTest(unittest.TestCase):
         tables[3][2].pop()
         with self.assertRaisesRegex(P.ProResError, "ProRes wrapper: .* found 0"):
             P.extract(image(tables, selectors), chip=0x6041, standalone=True)
+
+    def test_t6050_standalone_engine(self):
+        # T6050 apr1 has core rows of its own, and its wrapper has a second
+        # table that only turns on parity checks. The engine's default
+        # wrappers pick the two tables; each die has its own selectors.
+        tables = [["prores", 53, rows(80, 17), True],
+                  ["prores", 88, rows(80, 29), True],
+                  ["af_proresaxi2af", 77, rows(47, 23), True],
+                  ["af_proresaxi2af", 78, rows(2, 61), True]]
+        selectors = [("prores", 79, 0x6050, 0),
+                     ("prores", 93, 0x6050, 1),
+                     ("prores", 104, 0x6050, 1),
+                     ("af_proresaxi2af", 87, 0x6050, 2),
+                     ("af_proresaxi2af", 95, 0x6050, 2),
+                     ("af_proresaxi2af", 88, 0x6050, 3)]
+        gfx = "_tunableh_%s_gfx_die_soc_subsystem1_sprotop_prores"
+        callers = [
+            ("_tunableh_primary_cpu_die_soc_subsystem7_s_codec_prores0_default_apply_to", 0),
+            (gfx % "primary" + "_default_apply_to", 1),
+            (gfx % "secondary" + "_default_apply_to", 2),
+            (gfx % "primary" + "_axi2af_af_proresaxi2af_default_apply_to", 3),
+            (gfx % "secondary" + "_axi2af_af_proresaxi2af_default_apply_to", 4),
+            (gfx % "primary" + "_axi2af_af_proresaxi2af_parity_check_enable_apply_to", 5),
+        ]
+        raw = image(tables, selectors, callers=callers)
+        exp = self.apri(0x6050, [[], tables[1][2], tables[2][2]])
+        self.assertEqual(len(exp), 1564)
+        self.assertEqual(P.extract(raw, chip=0x6050, standalone=True), exp)
+        self.assertEqual(P.extract(collection(raw), chip=0x6050, standalone=True), exp)
+        self.assertIsNone(P.extract(raw, chip=0x6041, standalone=True))
+        # The SCODEC engine's core rows are never taken for this engine.
+        with self.assertRaisesRegex(P.ProResError, "1 T6050 block"):
+            P.extract(image(tables, selectors, callers=[callers[0]] + callers[3:]),
+                      chip=0x6050, standalone=True)
+        # Dies that pick different core tables are refused.
+        selectors[2] = ("prores", 104, 0x6050, 0)
+        with self.assertRaisesRegex(P.ProResError, "ProRes core: .* found 2"):
+            P.extract(image(tables, selectors, callers=callers), chip=0x6050, standalone=True)
 
     def test_t6031_standalone_engine(self):
         # T6031/T6032 apr1: the standalone engine's own die wrappers choose

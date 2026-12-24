@@ -49,6 +49,22 @@ BOARD_STAGE2_REQUIRED = ('j604', 'j623', 'j624', 'j713', 'j715', 'j773g', 'j614s
                          'j804', 'j833ct') + T6050_STAGE2_REQUIRED
 
 
+def qualified_machines(identifiers):
+    """The macOS versions of the stub firmware each Mac may start the common Stage 1 from.
+
+    The manifest uses apple,jXXX identifiers; Stage 1 qualification uses jXXXap classes.
+    The admitted T6050 policy selects macOS 27.2. The serialized field name
+    qualified_machines is the existing boot-chain contract; admission here
+    does not claim physical qualification of an experimental board.
+    """
+    return {
+        identifier.removeprefix('apple,') + 'ap':
+            ['27.2'] if identifier.removeprefix('apple,') in T6050_STAGE2_REQUIRED
+            else ['13.5', '14.8.3', '26.6', '26.6.2', '27.0', '27.2']
+        for identifier in identifiers
+    }
+
+
 def digest(path):
     with path.open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -555,22 +571,13 @@ def assemble(bundle, recovery, output, reuse_payload=False, release_id=None):
             'boot_uuid': image['boot_uuid'].lower(), 'root_uuid': image['root_uuid'].lower()}
     elif image.get('install_ids', 0) != 0:
         raise ValueError('unknown install_ids')
-    # The manifest uses apple,jXXX identifiers; Stage 1 qualification uses jXXXap classes.
     import supported_models
     identifiers, _ = supported_models.load()
     # Every supported Mac is admitted for the common Stage 1. Boards with an
     # unqualified installer composition (stage1_caution) stay installable
     # after the owner acknowledges the installer's experimental note.
     supported_models.stage1_caution()
-    # The admitted T6050 policy selects macOS 27.2. The serialized field name
-    # qualified_machines is the existing boot-chain contract; admission here
-    # does not claim physical qualification of an experimental board.
-    template['aurora_stage1'] = {'kind': 'common-raw-v1', 'qualified_machines': {
-        identifier.removeprefix('apple,') + 'ap':
-            ['27.2'] if identifier.removeprefix('apple,') in T6050_STAGE2_REQUIRED
-            else ['13.5', '14.8.3', '26.6', '26.6.2', '27.0', '27.2']
-        for identifier in identifiers
-    }}
+    template['aurora_stage1'] = {'kind': 'common-raw-v1', 'qualified_machines': qualified_machines(identifiers)}
     if stage2_members:
         template['aurora_stage2'] = {'kind': 'board-file-v1', 'board_members': stage2_members}
     # What M4 and later Macs start from, so the installer can refuse one before

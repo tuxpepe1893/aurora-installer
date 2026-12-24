@@ -116,6 +116,44 @@
           metadata: metadata, stubBytes: stub))
     }
 
+    /// J413: after "Remove It and Start Again" the freed 19 GB were called too
+    /// small, measured against an Omarchy image instead of the chosen system.
+    func testTheSpaceOfARemovedInstallationIsOfferedAgain() async throws {
+      let value = try first()
+      let freed: UInt64 = 18_999_148_544
+      var snapshot = value.disk.snapshot
+      let facts = value.disk.containers[0]
+      let index = try XCTUnwrap(
+        snapshot.partitions.firstIndex { $0.uuid == facts.storeUUID })
+      let macOS = snapshot.partitions[index]
+      let size = snapshot.partitions[index + 1].offset - macOS.offset - freed
+      snapshot.partitions[index].size = size
+      let disk = NativeCollectedDisk(
+        snapshot: snapshot,
+        containers: [
+          NativeContainerFacts(
+            storeUUID: facts.storeUUID, capacity: size, free: facts.free + size - macOS.size,
+            preferredMinimum: facts.preferredMinimum, systems: facts.systems)
+        ])
+      func inspect(_ imageBytes: UInt64?) async throws -> [ValidatedEngineCandidate] {
+        let inspector = NativeInstallerInspector(
+          policy: { try NativeInspectionPolicy.sealed() }, hardware: { value.hardware },
+          collect: { _ in disk }, firstLookImageBytes: imageBytes)
+        let result = try await inspector.inspect(host: value.host)
+        return try XCTUnwrap(result.validated.inventory).candidates
+      }
+      let offered = try await inspect(NativeInstallerInspector.smallestImageBytes)
+      let free = try XCTUnwrap(offered.first { $0.kind == "free" })
+      XCTAssertEqual(free.offsetBytes, macOS.offset + size)
+      XCTAssertEqual(free.lengthBytes, freed)
+      XCTAssertLessThanOrEqual(free.minimumInstallBytes, freed)
+      // Omarchy itself doesn't fit there, and a larger first look changes nothing.
+      let baseline = try await inspect(nil)
+      XCTAssertFalse(baseline.contains { $0.kind == "free" })
+      let raised = try await inspect(1 << 40)
+      XCTAssertEqual(raised, baseline)
+    }
+
     func testUnknownChipIsRefusedBeforeDiskCollection() async throws {
       let value = try first()
       let inspector = NativeInstallerInspector(

@@ -39,6 +39,9 @@
       public let hasStartupVolume: Bool
       /// Derived from the first partition's type, independent of its name.
       public let startsWithEFI: Bool
+      /// Another installer's startup container with no EFI or Linux partition
+      /// on this disk that could belong to it.
+      public internal(set) var isLeftover: Bool
       /// The macOS that is running now.
       public let isRunningMacOS: Bool
       /// The partitions in this region, in disk order. Erase deletes exactly
@@ -58,8 +61,9 @@
         systemVolumeUUID: String? = nil, recognized: Bool = false, partial: Bool = false,
         hasStartupVolume: Bool = true, startsWithEFI: Bool = false, isRunningMacOS: Bool = false,
         memberUUIDs: [String] = [],
-        eraseRefusal: String? = nil
+        eraseRefusal: String? = nil, isLeftover: Bool = false
       ) {
+        self.isLeftover = isLeftover
         self.memberUUIDs = memberUUIDs
         self.eraseRefusal = eraseRefusal
         self.kind = kind
@@ -196,6 +200,17 @@
       }
       regions = Self.joiningStartupVolumes(
         regions, disk: disk, deferPermissionDenied: deferPermissionDenied)
+      // Linux without a startup container of its own may be started by any.
+      let hasLooseLinux = regions.contains { $0.kind == .linux && !$0.hasStartupVolume }
+      let present = Set(snapshot.partitions.map(\.uuid))
+      func starts(_ region: Region) -> Bool {
+        disk.containers.contains { container in
+          container.storeUUID == region.uuid
+            && container.systems.contains {
+              $0.bootPartitions?.contains(where: present.contains) == true
+            }
+        }
+      }
       // Each region's partitions, and whether Erase may delete them, by the
       // rule the helper applies again to its own scan.
       for index in regions.indices where regions[index].kind != .free {
@@ -204,6 +219,9 @@
           $0.offset >= region.offsetBytes && $0.end <= region.endBytes
         }.sorted { $0.offset < $1.offset }
         regions[index].memberUUIDs = members.map(\.uuid)
+        regions[index].isLeftover =
+          region.kind == .linux && region.hasStartupVolume && !region.recognized
+          && members.count == 1 && !hasLooseLinux && !starts(region)
         switch region.kind {
         case .appleSystem:
           regions[index].eraseRefusal = "Apple’s system partitions are never erased."

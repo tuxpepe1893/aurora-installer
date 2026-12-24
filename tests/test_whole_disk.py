@@ -85,7 +85,9 @@ class StartupMarkers(unittest.TestCase):
             for marked in (False, True):
                 with open(image, "wb") as f:
                     f.write(fx.container(fx.MAC_VOLUMES, startup_marker=marked))
-                self.assertEqual(wd.holds_macos(wd.container_info(image)), not marked)
+                vols = wd.container_info(image)
+                self.assertEqual(wd.looks_like_macos(vols), not marked)
+                self.assertIsNone(wd.macos_problem(vols))
             # Damage the fs tree without touching the container or volume roles.
             with open(image, "r+b") as f:
                 f.seek(-1, os.SEEK_END)

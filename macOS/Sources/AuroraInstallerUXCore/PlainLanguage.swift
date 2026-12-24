@@ -21,13 +21,10 @@
     /// Back to the distribution and desktop chooser.
     public static let chooseSystem = "Choose a system"
     public static let inspectingHeadline = "Checking this Mac…"
-    public static let inspectingSubheadline =
-      "Checking the Mac model, macOS version, power, FileVault, and free disk space."
 
     // MARK: Screen A2 — Existing install
 
     public static let existingInstallHeadline = "Linux is already on this Mac"
-    public static let closeInstaller = "Close"
 
     // MARK: Partitions on this Mac
 
@@ -85,7 +82,6 @@
       "I have a current backup, and I approve erasing Linux. Stage 1 and the partition sizes stay."
     public static let planInstall = "Install"
     public static let downloadingPackagesTitle = "Downloading Aurora"
-    public static let encryptLinuxDiskTitle = "Encrypt the Aurora disk"
     public static let encryptLinuxDiskPassword =
       "Your Aurora password unlocks the disk. You create it the first time Aurora starts."
     public static let encryptLinuxDiskRecoveryKey =
@@ -167,11 +163,8 @@
     public static let authorizeRetryTitle = "Approve the Recovery step"
     public static let authorizeUsernameLabel = "User name"
     public static let authorizeChecking = "Checking your macOS account…"
-    public static let authorizeStillWorking =
-      "This can take a few minutes. Once your account is confirmed, the installer prepares Aurora’s files."
     public static let authorizePasswordLabel = "Password"
     public static let authorizeCancel = "Cancel"
-    public static let authorizeRetryAction = "Authorize"
     public static let authorizeRejected =
       "The user name or password was incorrect."
     public static let authorizeHelperCancelled =
@@ -229,6 +222,11 @@
     public static let startOverFailed =
       "Couldn’t start over. The disk wasn’t changed. If the installation is still running, let it finish."
     public static let cancel = "Cancel"
+    /// From the restart page to the Partitions screen: install another
+    /// system, reset one or erase one.
+    public static let otherSystems = "Other Systems…"
+    /// Puts a panel away and changes nothing.
+    public static let hide = "Hide"
 
     // MARK: Screen D — Install
 
@@ -521,11 +519,15 @@
 
     public static let doneHeadline = "Aurora is installed"
     public static let startOver = "Start over"
+    public static let removeUnfinished = "Remove It and Start Again"
+    public static let unfinishedCanStartOver =
+      "This installation can’t continue. Start over to choose a system again."
+    public static let unfinishedCanBeRemoved =
+      "This installation can’t continue. The installer can remove what it left on the disk, and you can start again. You see the list before anything is deleted. macOS and other systems stay."
     public static let downloadInstaller = "Download installer"
     public static let rcBadge = "Beta"
     public static let channelMenuTitle = "Release channel"
     public static let channelStable = "Stable"
-    public static let channelRC = "Beta"
     public static let channelNightly = "Nightly"
     public static let channelEdge = "Edge"
     public static let channelEdgeNotPublished = "No release"
@@ -546,11 +548,9 @@
       "Developer mode is on. Expert options are shown."
     public static let developerModeOffLog =
       "Developer mode is off. Developer-only choices were reset to their defaults."
-    public static let developerStubMenuTitle = "macOS Stub"
-    public static let developerStubDefault = "Qualified Default"
     public static let stubOverrideRefusedHeadline = "This macOS stub can’t be used on this Mac"
     public static let stubOverrideRefusedRemedy =
-      "Choose Qualified Default in Installation → macOS Stub, or start the installer without --stub-version."
+      "Choose Qualified Default in Developer setup, or start the installer without --stub-version."
 
     /// Whether checking this Mac again can end differently. A Mac model the
     /// release doesn't support, or a macOS stub the policy doesn't know, gives
@@ -744,11 +744,9 @@
       "This Mac model has not been approved for this release."
     public static let blockedExplainer =
       "Each release supports the Macs it has device trees for. Newer models need a newer installer."
-    public static let blockedBadge = "Not supported"
     public static let notReadyHeadline = "This Mac isn’t ready yet"
     public static let notReadyDetail =
       "The installer couldn’t confirm that this Mac meets the installation requirements."
-    public static let supportedBadge = "Supported"
 
     /// "MacBook Pro 14-inch (M3, 2023) · Mac15,3 · apple,j504", leaving out
     /// what isn't known.
@@ -1023,11 +1021,13 @@
           plainDetail: notice.summary.isEmpty
             ? "Partitions from an earlier installation of this release are still on the disk. "
               + diskState
-            : cause,
+            : unchanged
+              ? cause
+              : "\(notice.summary) This attempt had already made its own partitions.",
           technicalDetail: technicalDetail,
-          remedy:
-            "Back up anything you need from it, then erase it in Partitions on this Mac and "
-            + "choose \(unchanged ? "Check again" : retry). The installer never removes it for you."
+          remedy: unchanged
+            ? "Your earlier installation is fine, and you can keep it. Start it once, then choose Check again, or choose another version."
+            : "Remove only what this attempt left on the disk. Your earlier installation is fine and stays. Start it once, or choose another version."
         )
       case .unclassified:
         return FailureDisplay(
@@ -1143,7 +1143,8 @@
           return FailureDisplay(
             headline: display.headline, plainDetail: display.plainDetail,
             technicalDetail: display.technicalDetail, remedy: display.remedy,
-            retryRecoveryAvailable: true)
+            // Trying again meets the same earlier installation.
+            retryRecoveryAvailable: notice.reason != .earlierInstallationPresent)
         }
         return FailureDisplay(
           headline: "Installation paused",

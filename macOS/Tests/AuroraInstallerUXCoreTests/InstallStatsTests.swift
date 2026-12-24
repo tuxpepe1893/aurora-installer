@@ -98,6 +98,79 @@
       XCTAssertFalse(report.keys.contains { $0.contains("error") || $0.contains("message") })
     }
 
+    func testAFailureNamesItsReasonAndTheHelpersLastStep() async throws {
+      func engineFailure(
+        _ reason: EngineFailureReason, diskUnchanged: Bool = true
+      ) -> EngineXPCSubmissionError {
+        .engineFailed(
+          EngineFailureNotice(
+            reason: reason, exitStatus: 1, diskUnchanged: diskUnchanged,
+            summary: "Sam’s disk stopped"))
+      }
+      let cases: [(any Error, [String], phase: String, reason: String)] = [
+        (
+          engineFailure(.earlierInstallationPresent), ["source_owner", "payload_preflight"],
+          "getting_ready", "earlier_installation_present"
+        ),
+        (engineFailure(.unclassified), ["source_owner"], "getting_ready", "source_owner"),
+        (
+          engineFailure(.unclassified), ["source_owner", "stub_files_preflight"],
+          "checking_mac", "stub_files_preflight"
+        ),
+        // A smaller step inside a check doesn't hide the check.
+        (
+          engineFailure(.unclassified), ["firmware_preparation", "vendor_mount"],
+          "checking_mac", "firmware_preparation"
+        ),
+        (engineFailure(.unclassified), ["a_newer_step"], "getting_ready", "other"),
+        (
+          engineFailure(.unclassified, diskUnchanged: false), ["finishing_preflight"],
+          "checking_mac", "other"
+        ),
+        (
+          InstallerPreSubmissionFailure(ClosedEngineHandoffError.restoreImageUnavailable), [],
+          "getting_ready", "handoff"
+        ),
+        (PayloadPrefetchError.failed("/Users/sam"), [], "getting_ready", "download"),
+      ]
+      for (error, steps, phase, reason) in cases {
+        let environment = MockInstallerEnvironment()
+        environment.preparationSteps = steps
+        environment.executeResults = [.failure(error)]
+        let session = await ready(environment, sharing: true)
+        try await install(session)
+        let body = try XCTUnwrap(environment.sentStats.first, reason)
+        let report = try fields(body)
+        XCTAssertEqual(report["failed_phase"] as? String, phase, reason)
+        XCTAssertEqual(report["failed_reason"] as? String, reason)
+        XCTAssertFalse(String(decoding: body, as: UTF8.self).lowercased().contains("sam"))
+      }
+    }
+
+    func testEveryCheckTheScreenKnowsIsAReason() {
+      for reason in InstallStatsFailureReason.allCases {
+        XCTAssertNotNil(
+          reason.rawValue.range(of: "\\A[a-z_]{1,40}\\z", options: .regularExpression))
+      }
+      for step in [
+        "credential_validation", "helper_import", "recovery_template", "restore_helper_check",
+        "source_owner", "owner_device", "owner_snapshot", "owner_resolve", "owner_recheck",
+        "payload_preflight", "firmware_preparation", "peripheral_inputs", "apfs_preflight",
+        "stub_files_preflight", "os_partitions_preflight", "payload_images_preflight",
+        "esp_files_preflight", "finishing_preflight",
+      ] {
+        XCTAssertNotNil(PlainLanguage.installPreparationStep(forHelperStep: step), step)
+        XCTAssertNotNil(InstallStatsFailureReason(rawValue: step), step)
+      }
+    }
+
+    func testAFailureSavedByAnOlderAppStillLoads() throws {
+      let saved = Data(#"{"phase":"copying","endedAt":0}"#.utf8)
+      let failure = try JSONDecoder().decode(SavedInstallStats.Failure.self, from: saved)
+      XCTAssertEqual(failure.phase, .copying)
+      XCTAssertNil(failure.reason)
+    }
+
     func testARejectedPasswordOrALostHelperReportsNothing() async throws {
       for error in [
         EngineXPCSubmissionError.machineOwnerCredentialsRejected, .connectionFailed,
@@ -108,6 +181,24 @@
         let session = await ready(environment, sharing: true)
         try await install(session)
         XCTAssertTrue(environment.sentStats.isEmpty, "\(error)")
+      }
+    }
+
+    func testADownloadThePersonStoppedReportsAndAsksNothing() async throws {
+      let errors: [any Error] = [
+        PayloadPrefetchError.cancelled, URLError(.cancelled),
+        InstallerPreSubmissionFailure(PayloadPrefetchError.cancelled),
+      ]
+      for error in errors {
+        for sharing in [true, false] {
+          let environment = MockInstallerEnvironment()
+          environment.executeResults = [.failure(error)]
+          let session = await ready(environment, sharing: sharing)
+          try await install(session)
+          XCTAssertTrue(environment.sentStats.isEmpty, "\(error)")
+          XCTAssertNil(session.installStatsQuestion, "\(error)")
+          XCTAssertNil(environment.statsRecord, "\(error)")
+        }
       }
     }
 
@@ -143,6 +234,38 @@
 
       _ = await reopened(environment)
       XCTAssertEqual(environment.sentStats.count, 1)
+    }
+
+    func testAnInstallationARestartCutShortIsAFailure() async throws {
+      for (startOver, sharing) in [(true, true), (true, false), (false, true)] {
+        let environment = MockInstallerEnvironment()
+        environment.executeResults = [.failure(EngineXPCSubmissionError.connectionFailed)]
+        try await install(await ready(environment, sharing: sharing))
+        environment.resumeError = InstallerJobError.interrupted
+        environment.startOverAvailable = startOver
+
+        let session = await reopened(environment)
+        guard case .failed = session.phase else { return XCTFail("\(session.phase)") }
+        guard startOver else {
+          // Something may still be running: the result isn't known yet.
+          XCTAssertTrue(environment.sentStats.isEmpty)
+          XCTAssertNotNil(environment.statsRecord)
+          continue
+        }
+        if !sharing {
+          XCTAssertEqual(session.installStatsQuestion?.resultIsKnown, true)
+          XCTAssertTrue(environment.sentStats.isEmpty)
+          session.answerInstallStatsQuestion(shares: true)
+          await session.installStatsDelivery?.value
+        }
+        let report = try fields(XCTUnwrap(environment.sentStats.first))
+        XCTAssertEqual(report["outcome"] as? String, "failed")
+        XCTAssertEqual(report["failed_reason"] as? String, "interrupted")
+        let done = await session.startOver()
+        XCTAssertTrue(done)
+        await session.installStatsDelivery?.value
+        XCTAssertEqual(environment.sentStats.count, 1)
+      }
     }
 
     func testOnePasswordAfterARestartReportsTheFinishedInstallation() async throws {
@@ -447,7 +570,7 @@
       let sent = try fields(
         InstallStatsReport(
           facts: facts, mode: .alongside, encrypted: true, linuxBytes: 137_438_953_472,
-          failedPhase: .copying,
+          failedPhase: .copying, failedReason: .sourceOwner,
           clock: InstallStatsClock(startedAt: start), endedAt: start
         ).body())
       XCTAssertEqual(Set(preview.keys), Set(sent.keys))

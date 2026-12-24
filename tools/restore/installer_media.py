@@ -321,18 +321,6 @@ def disk_identity(node):
             "wwn": (info.get("WWN") or "").strip(), "model": (info.get("MODEL") or "").strip()}
 
 
-def same_disk(desc, what="the disk"):
-    """Refuse unless desc['node'] is still the disk that was shown and
-    confirmed (same kernel identity)."""
-    try:
-        now = disk_identity(desc["node"])
-    except (OSError, Refusal) as e:
-        raise Refusal(f"{desc['node']} went away before {what}: {e}") from None
-    if now != desc["ident"]:
-        raise Refusal(f"{desc['node']} is not the disk that was confirmed any more (before "
-                      f"{what}); stopped. Run it again.")
-
-
 BLKGETDISKSEQ = 0x80081280  # _IOR(0x12, 128, __u64)
 
 

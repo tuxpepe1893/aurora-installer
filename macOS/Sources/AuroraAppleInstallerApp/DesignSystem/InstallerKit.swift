@@ -271,36 +271,6 @@ struct InstallerToast: View {
   }
 }
 
-extension View {
-  /// Shows `message` as a toast for a moment each time it is set.
-  func installerToast(_ message: Binding<String?>) -> some View {
-    modifier(ToastPresenter(message: message))
-  }
-}
-
-private struct ToastPresenter: ViewModifier {
-  @Binding var message: String?
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-  func body(content: Content) -> some View {
-    content.overlay(alignment: .bottom) {
-      if let message {
-        InstallerToast(text: message)
-          .padding(.bottom, 84)
-          .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 8)))
-          .task(id: message) {
-            AccessibilityNotification.Announcement(message).post()
-            try? await Task.sleep(for: .seconds(1.6))
-            guard !Task.isCancelled else { return }
-            self.message = nil
-          }
-      }
-    }
-    .animation(
-      reduceMotion ? nil : .easeOut(duration: InstallerMotion.standard), value: message)
-  }
-}
-
 /// Soft ambient brand glow at the top of the window that fades seamlessly into
 /// pure white/black with no visible edge. Breathes gently once on screen
 /// transitions (still at rest, with Reduce Motion, or in settled renders).

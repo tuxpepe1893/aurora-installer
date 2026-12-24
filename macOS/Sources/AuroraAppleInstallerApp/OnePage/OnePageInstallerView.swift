@@ -248,9 +248,7 @@ struct OnePageInstallerView: View {
   }
 
   private var preservedReinstallAction: (() -> Void)? {
-    guard case .existingInstallRefused(let host) = session.phase,
-      host.existingInstalls.count == 1
-    else { return nil }
+    guard session.canShowExistingInstallOptions else { return nil }
     return { session.showExistingInstallOptions() }
   }
 
@@ -526,7 +524,6 @@ struct OnePageInstallerView: View {
         selectedOption: Binding(
           get: { partitionOption(in: layout)?.id }, set: { selectedPartitionOption = $0 }),
         enabled: session.canChoosePartitionAction,
-        onShrink: { target in Task { await session.install(into: target) } },
         onErase: { erasingRow = $0 },
         onReset: { resettingRow = $0 },
         onUpdateBootLoader: { row in Task { await session.updateBootLoader(row.id) } },
@@ -838,11 +835,17 @@ struct OnePageInstallerView: View {
         Button(PlainLanguage.checkAgain) { Task { await recheck() } }
           .auroraSecondaryButton()
       }
-      if session.canStartOver {
+      if session.canRemoveUnfinishedInstallation, failure.retryRecoveryAvailable {
+        removeUnfinishedButton.auroraSecondaryButton()
+      } else if session.canStartOver, !session.canRemoveUnfinishedInstallation {
         Button(PlainLanguage.startOver) { showsStartOverConfirmation = true }
           .auroraSecondaryButton()
       }
-      if session.helperResumeAvailable {
+      if session.canRemoveUnfinishedInstallation, !failure.retryRecoveryAvailable {
+        removeUnfinishedButton
+          .auroraPrimaryButton()
+          .keyboardShortcut(.defaultAction)
+      } else if session.helperResumeAvailable {
         Button(PlainLanguage.startHelperToResumeAction) {
           session.presentResumeHelperCredentials()
         }
@@ -1001,8 +1004,11 @@ struct OnePageInstallerView: View {
       }
       if session.hasExecutionStarted && !retryAvailable && !session.helperResumeAvailable {
         CautionCallout(
-          text:
-            "You can’t restart this installation yet. Keep this Mac plugged in, and check Completed steps."
+          text: session.canRemoveUnfinishedInstallation
+            ? PlainLanguage.unfinishedCanBeRemoved
+            : session.canStartOver
+              ? PlainLanguage.unfinishedCanStartOver
+              : "You can’t restart this installation yet. Keep this Mac plugged in, and check Completed steps."
         )
         .multilineTextAlignment(.leading)
         InstallerDetailsButton(
@@ -1027,6 +1033,17 @@ struct OnePageInstallerView: View {
     }
     return ExistingInstallationContent(
       partial: !host.existingInstalls.isEmpty && host.existingInstalls.allSatisfy(\.partial))
+  }
+
+  /// Starts over and opens the Erase review for what this attempt left.
+  private var removeUnfinishedButton: some View {
+    Button(PlainLanguage.removeUnfinished) {
+      Task {
+        if let target = await session.removeUnfinishedInstallation() {
+          onEraseInstallation(target)
+        }
+      }
+    }
   }
 
   /// The review's primary button for this plan.

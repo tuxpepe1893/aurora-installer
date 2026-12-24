@@ -387,15 +387,6 @@ class DeviceBinding(unittest.TestCase):
             with self.assertRaisesRegex(im.Refusal, "not the disk that was confirmed"):
                 im.held_is_confirmed(3, d, "erasing")
 
-    def test_same_disk_refuses_a_swap(self):
-        from unittest import mock
-        d = self.desc()
-        with mock.patch.object(im, "disk_identity", return_value=dict(self.IDENT, diskseq="42")):
-            with self.assertRaisesRegex(im.Refusal, "not the disk that was confirmed"):
-                im.same_disk(d, "erasing")
-        with mock.patch.object(im, "disk_identity", return_value=dict(self.IDENT)):
-            im.same_disk(d, "erasing")
-
 
 if __name__ == "__main__":
     unittest.main()

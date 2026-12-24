@@ -828,6 +828,66 @@ final class ProResInitFirmwareTests: XCTestCase {
     }
   }
 
+  func testT6050StandaloneEngine() throws {
+    // T6050 apr1 has core rows of its own, and its wrapper has a second table
+    // that only turns on parity checks. The engine's default wrappers pick
+    // the two tables; each die has its own selectors.
+    let tables = [
+      Table(family: "prores", number: 53, rows: Self.rows(80, seed: 17)),
+      Table(family: "prores", number: 88, rows: Self.rows(80, seed: 29)),
+      Table(family: "af_proresaxi2af", number: 77, rows: Self.rows(47, seed: 23)),
+      Table(family: "af_proresaxi2af", number: 78, rows: Self.rows(2, seed: 61)),
+    ]
+    func selectors(secondaryCore: Int) -> [Selector] {
+      [
+        Selector(family: "prores", number: 79, soc: 0x6050, table: 0),
+        Selector(family: "prores", number: 93, soc: 0x6050, table: 1),
+        Selector(family: "prores", number: 104, soc: 0x6050, table: secondaryCore),
+        Selector(family: "af_proresaxi2af", number: 87, soc: 0x6050, table: 2),
+        Selector(family: "af_proresaxi2af", number: 95, soc: 0x6050, table: 2),
+        Selector(family: "af_proresaxi2af", number: 88, soc: 0x6050, table: 3),
+      ]
+    }
+    let primary = "_tunableh_primary_gfx_die_soc_subsystem1_sprotop_prores"
+    let secondary = "_tunableh_secondary_gfx_die_soc_subsystem1_sprotop_prores"
+    let codec = (
+      name: "_tunableh_primary_cpu_die_soc_subsystem7_s_codec_prores0_default_apply_to",
+      selector: 0
+    )
+    let core = [
+      (name: primary + "_default_apply_to", selector: 1),
+      (name: secondary + "_default_apply_to", selector: 2),
+    ]
+    let wrapper = [
+      (name: primary + "_axi2af_af_proresaxi2af_default_apply_to", selector: 3),
+      (name: secondary + "_axi2af_af_proresaxi2af_default_apply_to", selector: 4),
+      (name: primary + "_axi2af_af_proresaxi2af_parity_check_enable_apply_to", selector: 5),
+    ]
+    let raw = Self.image(tables, selectors(secondaryCore: 1), callers: [codec] + core + wrapper)
+    let expected = Self.apri(0x6050, [[], tables[1].rows, tables[2].rows])
+    XCTAssertEqual(expected.count, 1564)
+    XCTAssertEqual(
+      try ProResInitFirmware.extract(from: raw, chipID: 0x6050, standalone: true), expected)
+    XCTAssertEqual(
+      try ProResInitFirmware.extract(from: Self.collection(raw), chipID: 0x6050, standalone: true),
+      expected)
+    XCTAssertNil(try ProResInitFirmware.extract(from: raw, chipID: 0x6041, standalone: true))
+    // The SCODEC engine's core rows are never taken for this engine.
+    XCTAssertThrowsError(
+      try ProResInitFirmware.extract(
+        from: Self.image(tables, selectors(secondaryCore: 1), callers: [codec] + wrapper),
+        chipID: 0x6050, standalone: true))
+    // Dies that pick different core tables are refused.
+    XCTAssertThrowsError(
+      try ProResInitFirmware.extract(
+        from: Self.image(tables, selectors(secondaryCore: 0), callers: [codec] + core + wrapper),
+        chipID: 0x6050, standalone: true)
+    ) { error in
+      XCTAssertEqual(
+        error as? ProResInitFirmware.Failure, .candidates(block: "ProRes core", found: 2))
+    }
+  }
+
   func testT6031StandaloneEngine() throws {
     // T6031/T6032 apr1: the standalone engine's own die wrappers choose the
     // core and wrapper tables; the SCODEC engine's wrappers and the selectors
@@ -1133,6 +1193,9 @@ final class ProResInitFirmwareTests: XCTestCase {
     XCTAssertEqual(
       ProResInitFirmware.name(forChipID: 0x6041, standalone: true),
       "apple/prores-t6041-standalone-init.bin")
+    XCTAssertEqual(
+      ProResInitFirmware.name(forChipID: 0x6050, standalone: true),
+      "apple/prores-t6050-standalone-init.bin")
     XCTAssertNil(ProResInitFirmware.name(forChipID: 0x6040, standalone: true))
     XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x6041), "apple/prores-t6041-init.bin")
     XCTAssertEqual(ProResInitFirmware.name(forChipID: 0x6050), "apple/prores-t6050-init.bin")

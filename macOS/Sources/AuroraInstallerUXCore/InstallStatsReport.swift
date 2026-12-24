@@ -116,6 +116,8 @@ public enum InstallStatsMode: String, Codable, Sendable {
 struct SavedInstallStats: Codable, Equatable, Sendable {
   struct Failure: Codable, Equatable, Sendable {
     let phase: InstallStatsPhase
+    /// Nil in a record an older version of the app saved.
+    var reason: InstallStatsFailureReason?
     let endedAt: Date
   }
 
@@ -156,6 +158,7 @@ public struct InstallStatsReport: Encodable, Equatable, Sendable {
   let reportID: String
   let outcome: String
   let failedPhase: String?
+  let failedReason: String?
   let mode: String
   /// Nil for a boot loader update, which leaves the disk as it is.
   let encrypted: Bool?
@@ -176,6 +179,7 @@ public struct InstallStatsReport: Encodable, Equatable, Sendable {
     case chip, seconds
     case reportID = "report_id"
     case failedPhase = "failed_phase"
+    case failedReason = "failed_reason"
     case macOS = "macos"
     case diskGB = "disk_gb"
     case phaseSeconds = "phase_seconds"
@@ -184,12 +188,13 @@ public struct InstallStatsReport: Encodable, Equatable, Sendable {
   /// `failedPhase` nil means the installer finished.
   init(
     facts: InstallStatsFacts, mode: InstallStatsMode, encrypted: Bool, linuxBytes: UInt64,
-    failedPhase: InstallStatsPhase?,
+    failedPhase: InstallStatsPhase?, failedReason: InstallStatsFailureReason? = nil,
     clock: InstallStatsClock, endedAt: Date, id: UUID = UUID()
   ) {
     reportID = id.uuidString.lowercased()
     outcome = failedPhase == nil ? "completed" : "failed"
     self.failedPhase = failedPhase?.rawValue
+    self.failedReason = failedPhase == nil ? nil : failedReason?.rawValue
     self.mode = mode.rawValue
     self.encrypted = mode == .bootUpdate ? nil : encrypted
     installer = facts.installer
@@ -231,7 +236,7 @@ public struct InstallStatsReport: Encodable, Equatable, Sendable {
     let start = Date(timeIntervalSinceReferenceDate: 0)
     let sample = InstallStatsReport(
       facts: facts, mode: mode, encrypted: encrypted, linuxBytes: linuxBytes,
-      failedPhase: .gettingReady,
+      failedPhase: .gettingReady, failedReason: .other,
       clock: InstallStatsClock(startedAt: start), endedAt: start)
     guard let body = try? sample.body(),
       var fields = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
@@ -239,6 +244,7 @@ public struct InstallStatsReport: Encodable, Equatable, Sendable {
     fields["report_id"] = "random, new for each installation"
     fields["outcome"] = "completed or failed"
     fields["failed_phase"] = "only if it fails: the step that stopped"
+    fields["failed_reason"] = "only if it fails: one word from a fixed list"
     fields["seconds"] = "total time, rounded to 10 seconds"
     fields["phase_seconds"] = "time for each step, rounded to 10 seconds"
     guard

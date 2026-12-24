@@ -70,6 +70,19 @@ class EspMountOptionsTest(unittest.TestCase):
         self.assertEqual((str(path), mounted), (self.mountpoint, self.mountpoint))
         self.assertLessEqual(PRIVATE, mount_options(self.mount_call(calls)))
 
+    def test_find_esp_prefers_the_aurora_property(self):
+        # asahi,efi-system-partition is the LEGACY-ASAHI(2027-02-28) fallback.
+        dt, run, calls = unmounted_esp(self.tmp)
+        uuid = "11111111-2222-4333-8444-555555555555"
+        (self.tmp / "dev" / "nvme0n1p5").write_bytes(b"")
+        os.symlink("../../nvme0n1p5", self.tmp / "dev/disk/by-partuuid" / uuid)
+        for value, node in ((uuid, "nvme0n1p5"), ("not-a-uuid", "nvme0n1p4")):
+            with self.subTest(value=value), mock.patch.object(awf, "MOUNTPOINT", self.mountpoint):
+                calls.clear()
+                (dt / "chosen/aurora,efi-system-partition").write_bytes(value.encode() + b"\0")
+                awf.find_esp(run=run, dt=dt, root=str(self.tmp))
+                self.assertEqual(os.path.basename(self.mount_call(calls)[-2]), node)
+
     def test_find_esp_fallback_accepts_aurora_and_legacy_m1n1_dirs(self):
         for rel in ("boot/efi/aurora", "boot/aurora", "boot/efi/m1n1"):
             with self.subTest(rel=rel):

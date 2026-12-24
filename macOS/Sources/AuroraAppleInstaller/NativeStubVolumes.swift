@@ -107,7 +107,9 @@
         outside.containers.removeAll { $0.uuid == initial.uuid }
         var expected = current
         expected.containers.removeAll { $0.uuid == initial.uuid }
-        guard outside == expected else { throw NativeAPFSError.changedLayout }
+        guard
+          NativeUpdateVolumeAdmission.matches(outside, recorded: expected, stubStoreUUID: nil)
+        else { throw NativeAPFSError.changedLayout }
         // diskutil can fail at mounting after successfully creating a volume.
         // Admit only the exact requested graph change; never replay a command.
         let admitted = Self.strippingLateUpdate(observed, comparedTo: before)

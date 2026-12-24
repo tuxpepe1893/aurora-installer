@@ -180,7 +180,9 @@
           let after = try NativeSourceOwnerRefusal.wrapping("disk layout") {
             try environment.snapshot()
           }
-          guard after == before else { throw NativeSourceOwnerRefusal.layoutChanged }
+          guard
+            NativeUpdateVolumeAdmission.matches(after, recorded: before, stubStoreUUID: nil)
+          else { throw NativeSourceOwnerRefusal.layoutChanged }
         }
         guard try runningGroup() == bootstrap.groupUUID else {
           throw NativeSourceOwnerRefusal.layoutChanged

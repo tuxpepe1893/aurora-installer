@@ -24,7 +24,7 @@ Use the app executable for scripts that need the exit status. Quit a running cop
 | Beta as the launch default where its verified catalog admits this Mac | yes | yes |
 | Edge as the launch default where a verified catalog qualifies this Mac (#176) | yes | yes |
 | Distributions marked developer-only (no signed catalog yet) | hidden | shown |
-| macOS stub override (Installation > macOS Stub) | hidden | shown when an override could pick more than one stub on this Mac |
+| macOS stub override (Developer setup) | hidden | shown |
 
 ## Rules
 

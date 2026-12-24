@@ -7,10 +7,11 @@ T8152, where PMGR PSD firmware owns the wrapper), and on T6050, T8142 and
 T8152 the SCODEC control block (CED plus SSW shifted by +0x1000). They live in macOS's
 AppleProResHW kext, so they are rebuilt from the kernel cache of the Mac
 itself into `apple/prores-t<soc>-init.bin` and never shipped.
-On T6031, T6032 and T6041 the ProRes engine outside the SCODEC block has its
-own AXI-to-fabric wrapper and gets a second container,
+On T6031, T6032, T6041 and T6050 the ProRes engine outside the SCODEC block has
+its own AXI-to-fabric wrapper and gets a second container,
 `apple/prores-t<soc>-standalone-init.bin`, with an empty system block, the
-same core rows and that wrapper's rows (STANDALONE_PROFILES).
+core rows and that wrapper's rows (STANDALONE_PROFILES). The core rows are the
+SCODEC engine's, except on T6050, where the engine has its own.
 
 The tables are found through the kext's own symbols, with no address,
 offset, hash or value compiled in:
@@ -22,7 +23,7 @@ offset, hash or value compiled in:
    (ADRP + ADD) on that SoC's branch. Shared families (CED and SSW) are scoped
    through the SCODEC default wrapper symbols that branch to them. On T6050
    two engines take ProRes core rows from different tables; the core is
-   scoped the same way, through the SCODEC ProRes engine's default wrapper.
+   scoped the same way, through each ProRes engine's default wrapper.
 2. A table is a run of 32-bit pointers, relative to the kernel collection,
    to `fig` entries whose symbol names carry the register offset, width,
    mask, value and getter. The collection base is inferred by matching a run
@@ -117,7 +118,7 @@ T6031_BLOCKS = (
          "_s_codec_af_scodecaxi2af_top_af_scodecaxi2af_default_apply_to", RESOLVED),)),
 )
 
-# The engine outside the SCODEC block (T6031/T6032 apr1 and apr3, T6041 apr1):
+# The engine outside the SCODEC block (T6031/T6032 apr1 and apr3, T6041 and T6050 apr1):
 # no SCODEC-system window, the SCODEC engine's core rows and its own
 # AXI-to-fabric wrapper. Its container keeps the three-block layout with an
 # empty system block. On T6031 and T6032 its own die wrappers choose the
@@ -137,10 +138,22 @@ T6041_STANDALONE_BLOCKS = (
     (3, "ProRes wrapper", 0x1000000, (("af_proresaxi2af", 47, 0x1000000, 0, None),)),
 )
 
+# T6050 has two tables for the core and two for this wrapper, whose second one
+# only turns on parity checks. The engine's default wrappers pick the right two.
+T6050_STANDALONE_BLOCKS = (
+    (1, "SCODEC-system", 0x4000, ()),
+    (2, "ProRes core", 0x4000, (
+        ("prores", 80, 0x4000, 0, "_sprotop_prores_default_apply_to"),)),
+    (3, "ProRes wrapper", 0x1000000, (
+        ("af_proresaxi2af", 47, 0x1000000, 0,
+         "_sprotop_prores_axi2af_af_proresaxi2af_default_apply_to"),)),
+)
+
 STANDALONE_PROFILES = {
     0x6031: ("apple/prores-t6031-standalone-init.bin", 0x6031, T6031_STANDALONE_BLOCKS),
     0x6032: ("apple/prores-t6031-standalone-init.bin", 0x6031, T6031_STANDALONE_BLOCKS),
     0x6041: ("apple/prores-t6041-standalone-init.bin", 0x6041, T6041_STANDALONE_BLOCKS),
+    0x6050: ("apple/prores-t6050-standalone-init.bin", 0x6050, T6050_STANDALONE_BLOCKS),
 }
 
 PROFILES = {

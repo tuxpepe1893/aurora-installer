@@ -653,9 +653,11 @@
           file: file, authorization: authorization, bootstrap: sourceBootstrap, existing: false,
           layout: before)
         // Read from diskutil: the container is resized from this layout.
-        guard try DiskLayoutCache.fresh({ try platform.snapshot() }) == before else {
-          throw NativeAPFSError.changedLayout
-        }
+        guard
+          NativeUpdateVolumeAdmission.matches(
+            try DiskLayoutCache.fresh({ try platform.snapshot() }), recorded: before,
+            stubStoreUUID: nil)
+        else { throw NativeAPFSError.changedLayout }
         try file.append(
           type: "event",
           payload: [
@@ -703,7 +705,10 @@
             throw NativeAPFSError.changedLayout
           }
           expected.partitions[index].size = size
-          guard available == expected else { throw NativeAPFSError.changedLayout }
+          guard
+            NativeUpdateVolumeAdmission.matches(
+              available, recorded: expected, stubStoreUUID: nil)
+          else { throw NativeAPFSError.changedLayout }
         }
         // Any macOS container shrink has finished; safe to warm restore ranges
         // into the host cache while the new stub container and volumes are built.
@@ -852,7 +857,9 @@
       var remainder = after
       remainder.partitions.removeAll { $0.uuid == target.uuid }
       remainder.containers.removeAll { $0.storeUUID == target.uuid }
-      guard remainder == before else { throw NativeAPFSError.changedLayout }
+      guard
+        NativeUpdateVolumeAdmission.matches(remainder, recorded: before, stubStoreUUID: nil)
+      else { throw NativeAPFSError.changedLayout }
       return target
     }
 

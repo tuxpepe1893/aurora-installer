@@ -22,7 +22,7 @@ open "/Applications/Aurora Installer.app" --args --stub-version 26.6
 open "/Applications/Aurora Installer.app" --args --stub-version=25G83
 ```
 
-It takes a version or a build. An unknown one, or one the signed release doesn't list for this Mac, is refused on the plan with the known choices; nothing is made up. The chosen entry must still meet its own boot firmware, macOS and Recovery minimums, and its restore image is checked like any other. The plan and the Installer Log then say `macOS stub override: <version> (<build>) instead of the default <version> (<build>); this combination is untested`. Developer mode's Installation > macOS Stub menu sets the same override. See [Developer mode](docs/developer-mode.md).
+It takes a version or a build. An unknown one, or one the signed release doesn't list for this Mac, is refused on the plan with the known choices; nothing is made up. The chosen entry must still meet its own boot firmware, macOS and Recovery minimums, and its restore image is checked like any other. The plan and the Installer Log then say `macOS stub override: <version> (<build>) instead of the default <version> (<build>); this combination is untested`. Developer setup, which Developer mode opens, sets the same override. See [Developer mode](docs/developer-mode.md).
 
 ## Tests
 

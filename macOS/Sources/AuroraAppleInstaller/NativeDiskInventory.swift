@@ -13,6 +13,10 @@
     /// (for example a 0600 root-owned file). The helper scans as root and never
     /// defers this check.
     var bootPartitionsPermissionDenied: Bool? = nil
+    /// True when this stub has no `boot.bin` at all, as an installation that
+    /// stopped before writing it leaves it. Not set when one exists but can't
+    /// be read or understood.
+    var bootObjectMissing: Bool? = nil
   }
 
   struct NativeContainerFacts: Decodable, Sendable {
@@ -36,10 +40,17 @@
     static func transcript(
       device: String, snapshot: RemovalSnapshot,
       containers: [NativeContainerFacts], metadata: NativeInstallationMetadata,
-      stubBytes: UInt64
+      stubBytes: UInt64, imageBytes: UInt64? = nil
     ) throws -> Data {
       let target = try metadata.target()
       let bounds = try metadata.bounds(stubBytes: stubBytes)
+      // The least a new installation needs. `imageBytes` lowers it while the
+      // chosen image isn't known; it never raises it.
+      var floor = bounds.floor
+      if let imageBytes {
+        let image = try NativeInspectionMath.alignUp(imageBytes)
+        floor = try min(floor, NativeInspectionMath.add(stubBytes, image))
+      }
       let rows = try extents(snapshot)
       guard Set(containers.map(\.storeUUID)).count == containers.count else {
         throw NativeInspectionError.invalidLayout
@@ -61,11 +72,11 @@
         try Task.checkCancellation()
         let length = NativeInspectionMath.alignDown(row.length)
         guard let part = row.partition else {
-          if length >= bounds.floor {
+          if length >= floor {
             candidates.append(
               candidate(
                 "free", row.source, row.offset, length,
-                minimum: length >= bounds.recommended ? bounds.recommended : bounds.floor))
+                minimum: length >= bounds.recommended ? bounds.recommended : floor))
           }
           continue
         }
@@ -86,7 +97,7 @@
         candidates.append(
           candidate(
             "resize", part.identifier, part.offset, part.size,
-            minimum: bounds.floor, container: minimum))
+            minimum: floor, container: minimum))
       }
 
       for (index, row) in rows.enumerated() {

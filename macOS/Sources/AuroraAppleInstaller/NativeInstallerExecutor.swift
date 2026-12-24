@@ -49,7 +49,8 @@
     /// Refuses, before the first disk change, a disk that already holds
     /// partitions with this payload's filesystem IDs.
     private let refuseLeftovers: @Sendable (ImportedEngineHandoffPackage) async throws -> Void
-    private let refuseMetadataLeftovers: @Sendable (ImportedEngineHandoffPackage) throws -> Void
+    private let refuseMetadataLeftovers:
+      @Sendable (ImportedEngineHandoffPackage) async throws -> Void
     private let validateSourceOwner:
       @Sendable (ImportedEngineHandoffPackage, MachineOwnerAuthorization) throws ->
         NativeSourceBootstrap
@@ -110,7 +111,10 @@
       validatePayload = { try await NativePayloadPreflight.check($0) }
       validateMetadataOnly = { try NativePayloadPreflight.checkMetadataOnly($0) }
       refuseLeftovers = { try await NativeSharedImageIDs.check($0) }
-      refuseMetadataLeftovers = { try NativeSharedImageIDs.checkMetadataESP($0) }
+      refuseMetadataLeftovers = {
+        try NativeSharedImageIDs.checkMetadataESP($0)
+        try await NativeSharedImageIDs.checkRemote($0)
+      }
       validateSourceOwner = {
         try NativeSourceOwnerAdmission().check(package: $0, authorization: $1)
       }
@@ -150,9 +154,11 @@
       refuseLeftovers: @escaping @Sendable (ImportedEngineHandoffPackage) async throws -> Void = {
         try await NativeSharedImageIDs.check($0)
       },
-      refuseMetadataLeftovers: @escaping @Sendable (ImportedEngineHandoffPackage) throws -> Void = {
-        try NativeSharedImageIDs.checkMetadataESP($0)
-      },
+      refuseMetadataLeftovers:
+        @escaping @Sendable (ImportedEngineHandoffPackage) async throws ->
+        Void = {
+          try NativeSharedImageIDs.checkMetadataESP($0)
+        },
       validateSourceOwner:
         @escaping @Sendable (ImportedEngineHandoffPackage, MachineOwnerAuthorization) throws ->
         NativeSourceBootstrap =
@@ -311,9 +317,11 @@
       let deferredChipUsesExecuteWindow: Bool
       do {
         if package.deferredPayload != nil {
-          deferredChipUsesExecuteWindow = try InstallerPerformance.measure("payload_preflight") {
+          deferredChipUsesExecuteWindow = try await InstallerPerformance.measuring(
+            "payload_preflight"
+          ) {
             let facts = try validateMetadataOnly(package)
-            try refuseMetadataLeftovers(package)
+            try await refuseMetadataLeftovers(package)
             return AuraStage1Format.usesExecuteWindow(chipID: facts.hardware.chipID)
           }
         } else {

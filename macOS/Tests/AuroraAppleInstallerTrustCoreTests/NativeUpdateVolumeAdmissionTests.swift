@@ -114,15 +114,26 @@
           snapshot(stubVolumes: stubVolumes(including: [unrelated])), recorded: recorded,
           stubStoreUUID: stubStoreUUID))
 
-      // Refusal: Update volume added to a different container.
+      // macOS can add its first Update volume to its own container, also
+      // before the startup container exists. Nothing else may be added there.
       let macUpdate = RemovalVolume(
         uuid: "00000000-0000-0000-0000-000000000299", name: "Update",
         roles: ["Update"], identifier: "disk3s6")
       let inMacOS = snapshot(
         macVolumes: recorded.containers[0].volumes + [macUpdate])
+      for stub in [stubStoreUUID, nil] {
+        XCTAssertTrue(
+          NativeUpdateVolumeAdmission.matches(inMacOS, recorded: recorded, stubStoreUUID: stub))
+        for extra in [[macUpdate, secondUpdate], [groupedUpdate], [badUUIDUpdate], [unrelated]] {
+          XCTAssertFalse(
+            NativeUpdateVolumeAdmission.matches(
+              snapshot(macVolumes: recorded.containers[0].volumes + extra), recorded: recorded,
+              stubStoreUUID: stub))
+        }
+      }
+      // Refusal: a container that is neither, such as another installation's.
       XCTAssertFalse(
-        NativeUpdateVolumeAdmission.matches(
-          inMacOS, recorded: recorded, stubStoreUUID: stubStoreUUID))
+        NativeUpdateVolumeAdmission.matches(withUpdate, recorded: recorded, stubStoreUUID: nil))
 
       // Combined with FAT label discovery on the ESP.
       let labeledAndUpdated = snapshot(

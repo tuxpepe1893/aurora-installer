@@ -61,7 +61,7 @@ Keep: legal notices word for word (Fedora's notice is required), safety warnings
 
 ## Menus (both stages)
 
-- Stage 1: Aurora Installer (About Aurora Installer, Quit) · Installation (Developer Mode ⌘D, Channel ▸, macOS Stub ▸ in Developer mode, Reset Aurora…, Update Startup Software…, Erase…) · Window (Installer Log) · Help (Report Issues, Legal and Trademarks).
+- Stage 1: Aurora Installer (About Aurora Installer, Quit) · Installation (Developer Mode ⌘D, Channel ▸, Reset Aurora…, Update Startup Software…, Erase…) · Window (Installer Log) · Help (Report Issues, Legal and Trademarks).
 - Stage 2: Aurora Installer (About Aurora Installer, Quit) · Edit · Utilities (Terminal, Create Recovery Account…, Remove macOS…) · Developer (developer stubs only: Aura Proxy at Startup, Aura Debug at Startup, checked items) · Window (Installer Log) · Help (Report Issues, Legal and Trademarks).
 
 ## Rewrites (from the HIG audit copy table, plus Stage 2)
@@ -70,7 +70,7 @@ Keep: legal notices word for word (Fedora's notice is required), safety warnings
 |---|---|
 | Support for this Mac is experimental and may be untested. Please report bugs or successes on GitHub Issues. | Experimental on this Mac. Report Issues |
 | macOS stub 27.2 is not one this Mac's policy knows. Choose one of: macOS 13.5 (22G74). | This Mac can’t use the macOS 27.2 stub. It can use macOS 13.5. |
-| Choose Qualified Default in Installation → macOS Stub, or start the installer without --stub-version. | Choose Recommended in Installation > macOS Stub. |
+| Choose Qualified Default in Installation → macOS Stub, or start the installer without --stub-version. | Choose Qualified Default in Developer setup, or start the installer without --stub-version. |
 | Release channel (menu) | Channel |
 | The installation service is busy. The disk wasn't changed. Try again when it finishes. If it stays busy… | The installer’s helper is busy with another task. The disk wasn’t changed. |
 | Kept: Stage 1, the startup name and icon, and partition sizes. Replaced: the EFI boot files… | Erases all accounts and files in this installation. Its startup disk entry and size stay. |

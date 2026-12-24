@@ -43,7 +43,6 @@ enum InstallerTheme {
   static let detail = Font.callout
   static let caption = Font.subheadline
   static let control = Font.body
-  static let badge = Font.subheadline.weight(.medium)
   static let technical = Font.system(.subheadline, design: .monospaced)
   static let numeral = Font.body.weight(.medium).monospacedDigit()
 }

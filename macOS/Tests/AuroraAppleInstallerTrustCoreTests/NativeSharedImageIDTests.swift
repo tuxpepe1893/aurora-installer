@@ -263,7 +263,7 @@
         refusal.summary,
         "This disk still holds an earlier install of this release: disk0s4 (EFI ID, 524.3 MB), "
           + "disk0s5 (Boot ID, 2.1 GB), disk0s6 (Root ID, 120.0 GB). "
-          + "Remove it first, then install again.")
+          + "Start that one once, or choose another version.")
       XCTAssertEqual(
         EngineFailureNotice(
           reason: .earlierInstallationPresent, exitStatus: 1, diskUnchanged: true,
@@ -310,7 +310,8 @@
       XCTAssertLessThanOrEqual(summary.count, EngineFailureNotice.maximumSummaryCharacters)
       XCTAssertTrue(summary.hasPrefix("This disk still holds an earlier install"), summary)
       XCTAssertTrue(summary.contains("disk0s20 (Boot ID, 2.1 GB)"), summary)
-      XCTAssertTrue(summary.contains(" more. Remove it first, then install again."), summary)
+      XCTAssertTrue(
+        summary.contains(" more. Start that one once, or choose another version."), summary)
       XCTAssertTrue(summary.unicodeScalars.allSatisfy { $0.value >= 0x20 && $0.value < 0x7F })
     }
 
@@ -361,6 +362,48 @@
         ],
       ]
       return try JSONSerialization.data(withJSONObject: ["os_list": [template]])
+    }
+
+    /// The IDs are known before the download: read by range, across the parts
+    /// of a payload that is still on the server.
+    func testThePayloadsIDsAreReadFromAPayloadStillOnTheServer() async throws {
+      let zip = Self.storedZIP([
+        ("boot.img", Self.ext4(uuid: Self.bootUUID) + Data(count: 4096)),
+        ("root.img", Self.btrfs(fsid: Self.rootFSID, device: Self.rootDevice)),
+      ])
+      let cut = 70_001
+      let pieces = ["a": Data(zip.prefix(cut)), "b": Data(zip.dropFirst(cut))]
+      let digest = SHA256Digest(hashing: zip).rawValue
+      let artifact = try PinnedInstallerArtifact(
+        role: "os-payload", sourceURL: XCTUnwrap(URL(string: "https://example.invalid/a")),
+        fileName: "payload.zip", expectedDigest: digest, expectedSizeBytes: UInt64(zip.count),
+        parts: ["a", "b"].map { name in
+          let data = try XCTUnwrap(pieces[name])
+          return try PinnedArtifactPart(
+            sourceURL: XCTUnwrap(URL(string: "https://example.invalid/\(name)")),
+            fileName: "payload.zip.\(name)",
+            expectedDigest: SHA256Digest(hashing: data).rawValue,
+            expectedSizeBytes: UInt64(data.count))
+        })
+      let reader = try NativeRemotePayloadReader(artifact) { url, range, total in
+        let data = try XCTUnwrap(pieces[url.lastPathComponent])
+        XCTAssertEqual(total, data.count)
+        return Data(data[range])
+      }
+      XCTAssertEqual(reader.sizeBytes, zip.count)
+      let across = try await reader.read(offset: cut - 10, count: 20)
+      XCTAssertEqual(across, Data(zip[(cut - 10)..<(cut + 10)]))
+      let payload = try await NativeSharedImageIDs.payload(
+        metadata: Self.metadata(volumeID: "0xF4E4C475"), archive: IPSWArchive.open(reader))
+      XCTAssertEqual(payload, Self.payload)
+      // A server that answers with something else is an error, not an ID.
+      let short = try NativeRemotePayloadReader(artifact) { _, _, _ in Data([1]) }
+      do {
+        _ = try await short.read(offset: 0, count: 20)
+        XCTFail("A short answer was accepted")
+      } catch {
+        XCTAssertEqual(error as? NativeRemotePayloadReader.Failure, .unexpectedResponse)
+      }
     }
 
     func testThePayloadsIDsComeFromItsMetadataAndImages() async throws {

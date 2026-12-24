@@ -2547,8 +2547,10 @@
     private(set) var startOverCount = 0
 
     var retryAfterFailure = false
+    var unfinishedSpace: Range<UInt64>?
     func pendingInstallationOptions() async -> InstallerPendingOptions {
-      InstallerPendingOptions(retry: retryAfterFailure, startOver: startOverAvailable)
+      InstallerPendingOptions(
+        retry: retryAfterFailure, startOver: startOverAvailable, unfinishedSpace: unfinishedSpace)
     }
     func startOverPendingInstallation() async throws {
       startOverCount += 1

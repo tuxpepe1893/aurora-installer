@@ -240,7 +240,11 @@ jobs:
           for profile in profiles.iterdir():
               catalog=json.loads((profile/'catalog.json').read_text())
               enabled=[m for m in catalog['models'] if m['status']=='enabled']
-              assert enabled, profile.name
+              # A broken image can be off for every Mac until it is repaired. It
+              # still has to list them, so the floor below stays the served one.
+              if not enabled:
+                  assert catalog['models'], profile.name
+                  print(profile.name,'is off for every Mac')
               schemas.add(catalog['schemaVersion'])
               models_by_profile[profile.name]={m['deviceIdentifier'] for m in enabled}
               assert all(m['installationProfile']==profile.name for m in enabled)
@@ -287,7 +291,10 @@ jobs:
           # holds back. A profile with the fix may offer such a Mac again.
           held=json.loads((keys/'held-models.json').read_text())
           assert set(held)<=published, set(held)-published
+          assert any(models_by_profile.values()), 'every image is off'
           for profile,models in models_by_profile.items():
+              if not models:
+                  continue
               fixed={model for model,hold in held.items() if profile in hold['fixed_profiles']}
               offered=published-set(held)
               assert offered<=models<=offered|fixed,(profile,sorted(models^offered))

@@ -95,7 +95,7 @@
     /// that don't fit are counted instead of named.
     var summary: String {
       let lead = "This disk still holds an earlier install of this release: "
-      let tail = ". Remove it first, then install again."
+      let tail = ". Start that one once, or choose another version."
       let named = matches.map {
         "\($0.identifier) (\($0.role.rawValue) ID, \(RemovalText.size($0.bytes)))"
       }
@@ -180,6 +180,59 @@
       try refuse(
         Payload(esp: serial, boot: nil, root: nil),
         partitions: snapshot.partitions, skipping: approved.offsetBytes..<end,
+        identity: identity)
+    }
+
+    /// The full check before the first disk change, while the payload is still
+    /// on the server: reads only its directory and the first bytes of Boot and
+    /// Root. Those bytes aren't verified yet, so they can only refuse. When
+    /// they can't be read, the installation goes on and `check(_:)` decides
+    /// once the download is verified.
+    static func checkRemote(
+      _ package: ImportedEngineHandoffPackage, owner: uid_t = 0,
+      disks: NativeAPFSPlatform = .live, timeout: Duration = .seconds(30),
+      fetch: @escaping NativeRemotePayloadReader.Fetch = NativeRemotePayloadReader.live,
+      identity: (RemovalPartition) -> NativeFilesystemIdentity? = NativeSharedImageIDs.liveIdentity
+    ) async throws {
+      guard package.installationIntent == .fresh, let artifact = package.deferredPayload else {
+        return
+      }
+      let approved = try EngineHandoffPackageImporter().executionPlan(package, owner: owner)
+      let tree = try NativeHandoffFileTree(package.packageURL, protected: true, owner: owner)
+      let metadata = try tree.read(package.metadataURL.lastPathComponent, maximum: 65_536)
+      guard SHA256Digest(hashing: metadata).rawValue == approved.metadataDigest else {
+        throw NativeOSPartitionError.invalidMetadata
+      }
+      let payload: Payload
+      do {
+        payload = try await withThrowingTaskGroup(of: Payload.self) { group in
+          group.addTask {
+            let archive = try await IPSWArchive.open(
+              NativeWindowedRangeReader(try NativeRemotePayloadReader(artifact, fetch: fetch)))
+            return try await Self.payload(metadata: metadata, archive: archive)
+          }
+          group.addTask {
+            try await Task.sleep(for: timeout)
+            throw URLError(.timedOut)
+          }
+          defer { group.cancelAll() }
+          return try await group.next()!
+        }
+      } catch {
+        try Task.checkCancellation()
+        InstallerLog.record(
+          .progress,
+          "Couldn’t compare this release’s IDs before the download (\(error)); they are compared after it"
+        )
+        return
+      }
+      let snapshot = try disks.snapshot()
+      guard snapshot.disk == approved.storeIdentifier else {
+        throw NativeOSPartitionError.changedLayout
+      }
+      let end = try NativeInspectionMath.add(approved.offsetBytes, approved.lengthBytes)
+      try refuse(
+        payload, partitions: snapshot.partitions, skipping: approved.offsetBytes..<end,
         identity: identity)
     }
 

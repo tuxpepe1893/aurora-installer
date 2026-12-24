@@ -248,6 +248,31 @@
     private static let movedESP = "00000000-0000-0000-0000-000000000700"
     private static let movedStub = "00000000-0000-0000-0000-000000000740"
 
+    func testAStartupVolumeWithoutLinuxIsALeftoverUnlessLinuxMayBeIts() throws {
+      func leftovers(_ disk: NativeCollectedDisk) throws -> [Bool] {
+        try NativeDiskLayout(disk).regions.filter { $0.kind == .linux }.map(\.isLeftover)
+      }
+      // A startup volume alone in front of a complete system.
+      var disk = try movedStartupVolume(boots: [Self.movedESP], alsoStartedBy: true)
+      // It names the system's EFI partition, so it isn't left over.
+      XCTAssertFalse(try leftovers(disk).contains(true))
+      let store = "00000000-0000-0000-0000-000000000900"
+      disk = NativeCollectedDisk(
+        snapshot: disk.snapshot,
+        containers: disk.containers.map { facts in
+          guard facts.storeUUID == store else { return facts }
+          return NativeContainerFacts(
+            storeUUID: store, capacity: facts.capacity, free: facts.free, preferredMinimum: 0,
+            systems: facts.systems.map {
+              NativeSystemVolumeFacts(
+                group: $0.group, label: "Old test", stub: true, version: $0.version)
+            })
+        })
+      XCTAssertEqual(try leftovers(disk), [true, false])
+      // Linux on the disk that no startup volume claims may be its own.
+      XCTAssertEqual(try leftovers(movedStartupVolume(boots: nil)), [false, false])
+    }
+
     func testAStartupVolumeBehindTheLinuxItStartsIsOneSystem() throws {
       let layout = try NativeDiskLayout(movedStartupVolume(boots: [Self.movedESP]))
       XCTAssertEqual(

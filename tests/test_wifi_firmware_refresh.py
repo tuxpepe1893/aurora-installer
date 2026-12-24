@@ -1058,12 +1058,9 @@ class MainTest(Case):
         self.assertEqual(st["result"], "verified")
         self.assertEqual(st["esp_wifi"], awf.esp_wifi_digest(self.esp))
         # Later boots do not read the macOS tree again.
-        stage = awf.stage_wifi
-        awf.stage_wifi = lambda *a, **k: self.fail("the macOS tree was read again")
-        try:
+        with mock.patch.object(awf, "stage_tree",
+                               side_effect=AssertionError("the macOS tree was read again")):
             self.assertEqual(self.run_main("boot"), 0)
-        finally:
-            awf.stage_wifi = stage
         self.assertEqual(awf.read_state()["result"], "verified")
 
     def checked(self):
@@ -1274,7 +1271,7 @@ class MainTest(Case):
         self.assertEqual(self.run_main("update"), 0)
         manifest = awf.radio_in(awf.parse_manifest(
             (self.esp / "vendorfw" / "manifest.txt").read_text("ascii")))
-        self.assertEqual(awf.wifi_in(manifest), {
+        self.assertEqual({k: v for k, v in manifest.items() if k.startswith(awf.PKG_PREFIX)}, {
             k: v.sha for k, v in awf.converted(self.staged_new()).items()})
         self.assertEqual(awf.esp_wifi_digest(self.esp), awf.sha256("".join(
             f"{k} {v}\n" for k, v in sorted(manifest.items())).encode()))
@@ -1349,11 +1346,6 @@ class SelectionTest(Case):
         self.assertEqual(awf.os_fw_version(dt), "27.2")
         (dt / "chosen" / "asahi,os-fw-version").unlink()
         self.assertEqual(awf.os_fw_version(dt), "27.2")
-        self.assertIsNone(awf.dt_string(awf.DT_ESP, dt))
-        (dt / "chosen" / "asahi,efi-system-partition").write_bytes(b"AAAA-BB\0")
-        self.assertEqual(awf.dt_string(awf.DT_ESP, dt), "AAAA-BB")
-        (dt / "chosen" / "aurora,efi-system-partition").write_bytes(b"CCCC-DD\0")
-        self.assertEqual(awf.dt_string(awf.DT_ESP, dt), "CCCC-DD")
         # Malformed or degenerate aurora,os-fw-version falls back to valid asahi,os-fw-version.
         (dt / "chosen" / "asahi,os-fw-version").write_bytes(b"13.5\0")
         for bad in (b"", b"\0", b"  \0", b"\0ignored", b"not-a-ver\0"):

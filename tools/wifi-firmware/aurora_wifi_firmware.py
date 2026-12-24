@@ -40,7 +40,7 @@ change whose secure boot UKIs were not rebuilt (the message says what to
 run), 2 not now, 3 internal error.
 """
 import argparse, contextlib, ctypes, errno, fcntl, gzip, hashlib, io, json, logging, os, pathlib, \
-    plistlib, re, shutil, socket, stat, struct, subprocess, sys, tarfile, tempfile, time, uuid as uuidlib, zlib
+    re, shutil, socket, stat, struct, subprocess, sys, tarfile, tempfile, time, uuid as uuidlib, zlib
 
 HERE = pathlib.Path(__file__).resolve().parent
 for cand in (HERE, HERE.parents[1]):
@@ -148,14 +148,6 @@ def _dt_string_raw(rel, dt=DT):
         return None
 
 
-def dt_string(rel, dt=DT):
-    v = _dt_string_raw(rel, dt)
-    if v is None and rel.startswith("chosen/aurora,"):
-        # LEGACY-ASAHI(2027-02-28): aura before the rename writes only the asahi, name.
-        return _dt_string_raw("chosen/asahi," + rel[len("chosen/aurora,"):], dt)
-    return v
-
-
 def wifi_board(dt=DT):
     """The Broadcom board aura passes Linux (brcm,board-type "apple,<board>"),
     or None on a Mac without a Broadcom Wi-Fi radio."""
@@ -219,6 +211,7 @@ def mac_chip(dt=DT):
 def os_fw_version(dt=DT):
     """The macOS version of this Mac's stub (OS) firmware, as the boot chain
     reports it (/chosen/aurora,os-fw-version, e.g. 26.6.2)."""
+    # LEGACY-ASAHI(2027-02-28): aura before the rename writes only the asahi, name.
     for rel in ("chosen/aurora,os-fw-version", "chosen/asahi,os-fw-version"):
         v = _dt_string_raw(rel, dt)
         if v and re.fullmatch(r"\d+(\.\d+){1,2}", v):
@@ -312,11 +305,6 @@ def stage_tree(vol, path, dest, want=None):
     return tree
 
 
-def stage_wifi(vol, dest):
-    """The volume's Wi-Fi firmware tree (stage_tree of /usr/share/firmware/wifi)."""
-    return stage_tree(vol, WIFI, dest)
-
-
 def converted(raw_dir):
     """{vendorfw name: FWFile} of a raw Wi-Fi tree, as asahi_firmware.update
     packages it."""
@@ -356,10 +344,6 @@ def parse_manifest(text):
             raise Refused(f"vendorfw manifest: {name} links to unknown {target}")
         out[name] = out[target]
     return out
-
-
-def wifi_in(manifest):
-    return {k: v for k, v in manifest.items() if k.startswith(PKG_PREFIX)}
 
 
 def radio_in(manifest):
@@ -741,6 +725,7 @@ def find_esp(run=subprocess.run, dt=DT, root="/"):
             uuidlib.UUID(uuid_val)
         except ValueError:
             uuid_val = None
+    # LEGACY-ASAHI(2027-02-28): aura before the rename writes only the asahi, name.
     uuid = uuid_val or _dt_string_raw("chosen/asahi,efi-system-partition", dt) or ""
     builder = (r / "boot/efi/.builder").exists() or (r / "boot/.builder").exists()
     if uuid and not builder:

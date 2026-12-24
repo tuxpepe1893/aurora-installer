@@ -11,10 +11,11 @@ import Foundation
 /// rebuilds them from the restore kernel cache it already reads for this Mac,
 /// stores them in the vendor firmware package as
 /// `apple/prores-t<soc>-init.bin` and never ships them.
-/// On T6031, T6032 and T6041 the ProRes engine outside the SCODEC block has
-/// its own AXI-to-fabric wrapper and gets a second container,
-/// `apple/prores-t<soc>-standalone-init.bin`: an empty system block, the same
-/// core rows and that wrapper's rows (`standaloneProfile(forChipID:)`).
+/// On T6031, T6032, T6041 and T6050 the ProRes engine outside the SCODEC block
+/// has its own AXI-to-fabric wrapper and gets a second container,
+/// `apple/prores-t<soc>-standalone-init.bin`: an empty system block, the core
+/// rows and that wrapper's rows (`standaloneProfile(forChipID:)`). The core
+/// rows are the SCODEC engine's, except on T6050, where the engine has its own.
 ///
 /// The tables are found through the kext's own symbols, with no address,
 /// offset, hash or value compiled in:
@@ -26,8 +27,8 @@ import Foundation
 ///    its family (ADRP + ADD) on that SoC's branch. Shared families (CED and
 ///    SSW) are scoped through the SCODEC default wrapper symbols that branch
 ///    to them. On T6050 two engines take ProRes core rows from different
-///    tables; the core is scoped the same way, through the SCODEC ProRes
-///    engine's default wrapper.
+///    tables; the core is scoped the same way, through each ProRes engine's
+///    default wrapper.
 ///
 ///    On T6031 and T6032 (M3 Max and M3 Ultra) the chip choice is not in the
 ///    selectors but in the SCODEC engine's per-die default wrappers: each
@@ -210,8 +211,8 @@ public enum ProResInitFirmware {
       ]),
   ]
 
-  /// The engine outside the SCODEC block (T6031/T6032 apr1 and apr3, T6041
-  /// apr1): no SCODEC-system window, the SCODEC engine's core rows and its own
+  /// The engine outside the SCODEC block (T6031/T6032 apr1 and apr3, T6041 and
+  /// T6050 apr1): no SCODEC-system window, the core rows and its own
   /// AXI-to-fabric wrapper, in the three-block layout with an empty system
   /// block. On T6031 and T6032 its own die wrappers choose the tables.
   static let t6031StandaloneBlocks = [
@@ -243,6 +244,27 @@ public enum ProResInitFirmware {
       parts: [Part(family: "af_proresaxi2af", count: 47, offsetLimit: 0x100_0000)]),
   ]
 
+  /// T6050 has two tables for the core and two for this wrapper, whose second
+  /// one only turns on parity checks. The engine's default wrappers pick the
+  /// right two.
+  static let t6050StandaloneBlocks = [
+    Block(identifier: 1, label: "SCODEC-system", offsetLimit: 0x4000, parts: []),
+    Block(
+      identifier: 2, label: "ProRes core", offsetLimit: 0x4000,
+      parts: [
+        Part(
+          family: "prores", count: 80, offsetLimit: 0x4000,
+          callerSuffix: "_sprotop_prores_default_apply_to")
+      ]),
+    Block(
+      identifier: 3, label: "ProRes wrapper", offsetLimit: 0x100_0000,
+      parts: [
+        Part(
+          family: "af_proresaxi2af", count: 47, offsetLimit: 0x100_0000,
+          callerSuffix: "_sprotop_prores_axi2af_af_proresaxi2af_default_apply_to")
+      ]),
+  ]
+
   /// The container for the chip's engine outside the SCODEC block, if it has one.
   static func standaloneProfile(forChipID chipID: UInt64) -> Profile? {
     switch chipID {
@@ -254,6 +276,10 @@ public enum ProResInitFirmware {
       return Profile(
         name: "apple/prores-t6041-standalone-init.bin", soc: 0x6041,
         blocks: t6041StandaloneBlocks)
+    case 0x6050:
+      return Profile(
+        name: "apple/prores-t6050-standalone-init.bin", soc: 0x6050,
+        blocks: t6050StandaloneBlocks)
     default:
       return nil
     }

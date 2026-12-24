@@ -175,6 +175,8 @@
     /// Only the person's confirmed Start over acts on it.
     public private(set) var startOverAvailable = false
     public private(set) var startOverMessage: String?
+    /// Where the unfinished installation may have left partitions.
+    private var unfinishedSpace: Range<UInt64>?
     /// True when a saved installation exists, the session helper is not
     /// running (for example after a reboot), and this build can start it.
     public private(set) var helperResumeAvailable = false
@@ -338,6 +340,33 @@
         && credentialSheet.context == nil
     }
 
+    /// The unfinished installation may have left partitions that the installer
+    /// can find again. Offered beside Try again too: Start over alone would
+    /// leave them on the disk without a word.
+    public var canRemoveUnfinishedInstallation: Bool {
+      canStartOver && unfinishedSpace != nil
+    }
+
+    /// Starts over, reads the disk again and returns what the unfinished
+    /// installation left there, for the Erase review. The helper scans the
+    /// disk itself and deletes nothing before the person approves its list.
+    /// Nil when there is nothing to remove, or it can't be told apart: the
+    /// Partitions screen then lists what is on the disk.
+    public func removeUnfinishedInstallation() async -> DiskLayoutDisplay.EraseTarget? {
+      guard canRemoveUnfinishedInstallation, let space = unfinishedSpace, await startOver()
+      else { return nil }
+      await inspect()
+      // Another installation may still wait for its last step in Recovery. Its
+      // page would hide the partitions this one left.
+      if case .existingInstallRefused(let host) = phase, let partitions = partitionsPhase(for: host)
+      {
+        recoveryAccount = nil
+        phase = partitions
+      }
+      guard case .partitions(_, let layout) = phase else { return nil }
+      return layout.unfinishedInstallation(in: space)
+    }
+
     /// Sets the failed installation aside after the person confirmed Start
     /// over. The helper refuses a job that is still running or could not be
     /// confirmed stopped, and keeps the journal and evidence. Returns true
@@ -358,7 +387,7 @@
       cancelStatsQuestion()
       restoreStats()
       if sharedStats?.shares == true, let failure = sharedStats?.failure {
-        shareStats(failedPhase: failure.phase, endedAt: failure.endedAt)
+        shareStats(failure, endedAt: failure.endedAt)
       } else {
         forgetStats()
       }
@@ -371,9 +400,11 @@
     /// its last verified step offers Try again, as it would after reopening.
     private func refreshPendingOptions(after error: (any Error)? = nil) async {
       startOverAvailable = false
+      unfinishedSpace = nil
       guard case .failed = phase, hasExecutionStarted else { return }
       let options = await environment.pendingInstallationOptions()
       startOverAvailable = options.startOver
+      unfinishedSpace = options.unfinishedSpace
       if options.retry, !recoveryRetryAvailable, let error {
         restoredRecoveryRetry = true
         recoveryRetryAvailable = true
@@ -491,6 +522,7 @@
       restoreStats()
       phase = .installing(journal.display(startedAt: installStartedAt))
       let received = SessionJournalBuffer()
+      let lastHelperStep = SessionHelperStep()
       do {
         let restoration = try await environment.resumeInstallation(
           journal: { [weak self] chunk in
@@ -501,6 +533,7 @@
             }
           },
           preparation: { [weak self] step in
+            lastHelperStep.set(step)
             Task { @MainActor in
               guard let self, self.operationID == currentOperation else { return }
               self.journal.prepare(helperStep: step)
@@ -524,8 +557,9 @@
           await finish(completion)
         case .failedBeforeDiskChanges(let failure):
           hasExecutionStarted = false
+          let reason = failureReason(failure, lastHelperStep)
           phase = .failed(PlainLanguage.failure(for: failure))
-          reportFailure(failedStats(at: Date()))
+          reportFailure(failedStats(at: Date(), reason: reason))
         case .requiresRecoveryAuthorization:
           restoredRecoveryRetry = true
           recoveryRetryAvailable = true
@@ -553,10 +587,16 @@
           forgetStats()
         }
         if hasExecutionStarted {
+          let reason = failureReason(error, lastHelperStep)
           phase = .failed(PlainLanguage.failure(for: error))
-          let failure = Self.engineFailed(error) ? failedStats(at: Date()) : nil
+          let failure = failedStats(at: Date(), reason: reason)
           await refreshPendingOptions(after: error)
-          settleStats(failure)
+          // The helper offers a way on from an interrupted job only once it
+          // knows that nothing is still running, so it can't finish any more.
+          let stopped =
+            error as? InstallerJobError == .interrupted
+            && (startOverAvailable || recoveryRetryAvailable)
+          if Self.engineFailed(error) || stopped { settleStats(failure) }
         } else {
           phase = .unsupported(PlainLanguage.failure(for: error))
         }
@@ -706,9 +746,15 @@
       await preparePlan(host: host)
     }
 
+    /// An installation that waits for its restart must not be the only thing
+    /// the app shows, however many installations are on the disk.
+    public var canShowExistingInstallOptions: Bool {
+      guard case .existingInstallRefused(let host) = phase else { return false }
+      return !host.existingInstalls.isEmpty
+    }
+
     public func showExistingInstallOptions() {
-      guard case .existingInstallRefused(let host) = phase,
-        !host.existingInstalls.isEmpty
+      guard canShowExistingInstallOptions, case .existingInstallRefused(let host) = phase
       else { return }
       recoveryAccount = nil
       if let partitions = partitionsPhase(for: host) { phase = partitions }
@@ -1187,8 +1233,12 @@
       return statsClock?.current
     }
 
-    private func failedStats(at date: Date) -> SavedInstallStats.Failure? {
-      failedStatsPhase.map { SavedInstallStats.Failure(phase: $0, endedAt: date) }
+    private func failedStats(
+      at date: Date, reason: InstallStatsFailureReason
+    ) -> SavedInstallStats.Failure? {
+      failedStatsPhase.map {
+        SavedInstallStats.Failure(phase: $0, reason: reason, endedAt: date)
+      }
     }
 
     /// A failure is the result only when the installation can't continue from
@@ -1208,24 +1258,26 @@
     private func reportFailure(_ failure: SavedInstallStats.Failure?) {
       guard let failure, let stats = sharedStats else { return }
       if stats.shares == true {
-        shareStats(failedPhase: failure.phase, endedAt: failure.endedAt)
+        shareStats(failure, endedAt: failure.endedAt)
       } else {
-        askAfterFailure(statsReport(failedPhase: failure.phase, endedAt: failure.endedAt))
+        askAfterFailure(statsReport(failure, endedAt: failure.endedAt))
       }
     }
 
+    /// `failure` nil means the installer finished.
     private func statsReport(
-      failedPhase: InstallStatsPhase?, endedAt: Date
+      _ failure: SavedInstallStats.Failure?, endedAt: Date
     ) -> InstallStatsReport? {
       guard let stats = sharedStats, let clock = statsClock else { return nil }
       return InstallStatsReport(
         facts: stats.facts, mode: stats.mode, encrypted: stats.encrypted,
-        linuxBytes: stats.linuxBytes, failedPhase: failedPhase, clock: clock, endedAt: endedAt,
+        linuxBytes: stats.linuxBytes, failedPhase: failure?.phase, failedReason: failure?.reason,
+        clock: clock, endedAt: endedAt,
         id: stats.reportID)
     }
 
-    private func shareStats(failedPhase: InstallStatsPhase?, endedAt: Date) {
-      guard let report = statsReport(failedPhase: failedPhase, endedAt: endedAt) else { return }
+    private func shareStats(_ failure: SavedInstallStats.Failure?, endedAt: Date) {
+      guard let report = statsReport(failure, endedAt: endedAt) else { return }
       forgetStats()
       send(report)
     }
@@ -1246,15 +1298,15 @@
       let finish = await finish(for: completion)
       if case .failed = finish.phase {
         show(finish)
-        reportFailure(failedStats(at: endedAt))
+        reportFailure(failedStats(at: endedAt, reason: .other))
       } else if sharedStats?.shares == nil,
-        let report = statsReport(failedPhase: nil, endedAt: endedAt)
+        let report = statsReport(nil, endedAt: endedAt)
       {
         heldFinish = finish
         ask(report)
       } else {
         show(finish)
-        shareStats(failedPhase: nil, endedAt: endedAt)
+        shareStats(nil, endedAt: endedAt)
       }
     }
 
@@ -1339,6 +1391,12 @@
       case .connectionFailed, .helperUnresponsive, .emptyResponse: true
       default: error is CancellationError
       }
+    }
+
+    private static func stoppedDownload(_ error: any Error) -> Bool {
+      let cause = (error as? InstallerPreSubmissionFailure)?.underlying ?? error
+      if (cause as? URLError)?.code == .cancelled { return true }
+      return cause as? PayloadPrefetchError == .cancelled
     }
 
     // MARK: Execution
@@ -1433,6 +1491,7 @@
       operationID = UUID()
       let currentOperation = operationID
       let receivedJournal = SessionJournalBuffer()
+      let lastHelperStep = SessionHelperStep()
       let plan = approvedPlan
       if let plan {
         installedAuroraBytes = plan.auroraBytes
@@ -1504,6 +1563,7 @@
             }
           },
           preparation: { [weak self] step in
+            lastHelperStep.set(step)
             Task { @MainActor in
               guard let self, self.operationID == currentOperation else { return }
               self.journal.prepare(helperStep: step)
@@ -1521,13 +1581,19 @@
       } catch {
         drainJournal(receivedJournal)
         operationID = UUID()
+        let reason = failureReason(error, lastHelperStep)
         handleExecutionFailure(error, context: context, plan: plan, helper: helper)
         var failure: SavedInstallStats.Failure?
         if context.kind == .retryRecoveryAuthorization {
           // Anything else leaves the saved job as it was, to try again.
-          if Self.engineFailed(error) { failure = failedStats(at: Date()) }
+          if Self.engineFailed(error) { failure = failedStats(at: Date(), reason: reason) }
         } else if case .failed = phase {
-          if !Self.leavesResultUnknown(error) { failure = failedStats(at: Date()) }
+          if Self.stoppedDownload(error) {
+            // The person stopped it before anything ran: not a result.
+            forgetStats()
+          } else if !Self.leavesResultUnknown(error) {
+            failure = failedStats(at: Date(), reason: reason)
+          }
         } else {
           // The password sheet is open again: nothing ran.
           forgetStats()
@@ -1561,6 +1627,19 @@
       latestStatusDetailSequence = sequence
       journal.updateStatusDetail(detail)
       showPreparation()
+    }
+
+    /// Why the run stopped. Also moves the Install screen on to the helper's
+    /// last step, whose own update may still be waiting for the main actor.
+    private func failureReason(
+      _ error: any Error, _ lastStep: SessionHelperStep
+    ) -> InstallStatsFailureReason {
+      let step = lastStep.value
+      if let step {
+        journal.prepare(helperStep: step)
+        showPreparation()
+      }
+      return InstallStatsFailureReason(error: error, helperStep: step)
     }
 
     /// Shows the preparation's current step on the Install screen.
@@ -2084,6 +2163,17 @@
         return chunks
       }
     }
+  }
+  /// The last preparation step the helper reported, kept as it arrives. Smaller
+  /// steps inside one don't replace it.
+  private final class SessionHelperStep: @unchecked Sendable {
+    private let lock = NSLock()
+    private var step: String?
+    func set(_ value: String) {
+      guard PlainLanguage.installPreparationStep(forHelperStep: value) != nil else { return }
+      lock.withLock { step = value }
+    }
+    var value: String? { lock.withLock { step } }
   }
   /// Assigns strictly increasing per-operation sequence numbers synchronously on
   /// callback threads so out-of-order main-actor tasks drop stale status details.

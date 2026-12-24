@@ -76,8 +76,6 @@ struct InstallerPalette: Sendable, Equatable {
       self.backing = backing
     }
 
-    var isSystemAccent: Bool { backing == .system(.accent) }
-
     var color: Color {
       switch backing {
       case .system(let token): token.color

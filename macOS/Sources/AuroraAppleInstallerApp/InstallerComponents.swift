@@ -36,72 +36,6 @@ struct NativeSpinner: NSViewRepresentable {
   private var isSmall: Bool { controlSize == .small || controlSize == .mini }
 }
 
-struct Panel<Content: View>: View {
-  @ViewBuilder var content: Content
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: Space.m) {
-      content
-    }
-    .padding(Space.l + Space.xs)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .background(
-      RoundedRectangle(cornerRadius: InstallerTheme.cardRadius)
-        .fill(InstallerTheme.card)
-    )
-    .overlay(
-      RoundedRectangle(cornerRadius: InstallerTheme.cardRadius)
-        .strokeBorder(InstallerTheme.separator, lineWidth: 1)
-    )
-  }
-}
-
-struct FactGrid: View {
-  let rows: [PlanFactRow]
-  var labelWidth: CGFloat = 118
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: Space.s) {
-      ForEach(rows) { row in
-        HStack(alignment: .firstTextBaseline, spacing: Space.m) {
-          Text(row.label)
-            .font(InstallerTheme.body)
-            .foregroundStyle(InstallerTheme.secondaryText)
-            .frame(width: labelWidth, alignment: .leading)
-          Text(row.value)
-            .font(row.isMonospaced ? InstallerTheme.technical : InstallerTheme.body)
-            .foregroundStyle(InstallerTheme.text)
-            .textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
-          Spacer(minLength: 0)
-        }
-      }
-    }
-  }
-}
-
-struct StatusBadge: View {
-  enum Kind { case ok, blocked }
-
-  let text: String
-  let kind: Kind
-
-  var body: some View {
-    Text(text)
-      .font(InstallerTheme.badge)
-      .foregroundStyle(
-        kind == .ok ? InstallerTheme.secondaryText : InstallerTheme.danger
-      )
-      .padding(.horizontal, Space.s)
-      .padding(.vertical, Space.xxs)
-      .background(
-        Capsule().fill(
-          kind == .ok ? InstallerTheme.track : InstallerTheme.danger.opacity(0.1)
-        )
-      )
-  }
-}
-
 struct DiskBar: View {
   let macOSBytes: UInt64
   let auroraBytes: UInt64
@@ -334,16 +268,6 @@ struct RecoveryStepRow: View {
   }
 }
 
-/// A caution headline: orange icon, primary-colour text.
-struct CautionLabelStyle: LabelStyle {
-  func makeBody(configuration: Configuration) -> some View {
-    HStack(alignment: .firstTextBaseline, spacing: Space.s) {
-      configuration.icon.foregroundStyle(InstallerTheme.caution).accessibilityHidden(true)
-      configuration.title.foregroundStyle(InstallerTheme.text)
-    }
-  }
-}
-
 /// A warning the user must read: an icon, primary-colour text and a tinted
 /// background. Orange text alone fails contrast in the light appearance.
 struct CautionCallout: View {
@@ -369,24 +293,6 @@ struct CautionCallout: View {
     )
     .accessibilityElement(children: .combine)
     .accessibilityLabel(Text("Warning: \(text)"))
-  }
-}
-
-/// Raw error text, kept verbatim so nothing is lost behind plain language.
-struct TechnicalDetailText: View {
-  let text: String
-
-  var body: some View {
-    Text(text)
-      .font(InstallerTheme.technical)
-      .foregroundStyle(InstallerTheme.secondaryText)
-      .textSelection(.enabled)
-      .fixedSize(horizontal: false, vertical: true)
-      .padding(Space.s + Space.xxs)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .background(
-        RoundedRectangle(cornerRadius: InstallerTheme.controlRadius).fill(InstallerTheme.window)
-      )
   }
 }
 

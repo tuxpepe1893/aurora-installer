@@ -20,7 +20,7 @@
     mutating func add(
       _ kind: NativeDiskLayout.Kind, _ name: String, _ bytes: UInt64, free: UInt64? = nil,
       recognized: Bool = false, partial: Bool = false, members: Int = 1, refusal: String? = nil,
-      hasStartupVolume: Bool = true, startsWithEFI: Bool = false
+      hasStartupVolume: Bool = true, startsWithEFI: Bool = false, leftover: Bool = false
     ) -> String {
       let identifier = kind == .free ? nil : "disk0s\(number)"
       let uuids = identifier.map { first in
@@ -36,7 +36,8 @@
           isRunningMacOS: kind == .macOS && number == 3,
           memberUUIDs: uuids ?? [],
           eraseRefusal: refusal
-            ?? (kind == .macOS && number == 3 ? "The macOS you’re running is never erased." : nil)))
+            ?? (kind == .macOS && number == 3 ? "The macOS you’re running is never erased." : nil),
+          isLeftover: leftover))
       offset += bytes
       return identifier ?? "free@\(offset - bytes)"
     }
@@ -86,6 +87,16 @@
   final class DiskLayoutDisplayTests: XCTestCase {
     private let gb = LayoutFixture.gb
 
+    func testASecondCopyIsntCalledSetUpOutsideThisApp() throws {
+      var disk = LayoutFixture()
+      disk.add(.macOS, "Macintosh HD", 260 * gb, free: 110 * gb)
+      disk.add(.linux, "Aurora Fedora Remix 2", 19 * gb)
+      disk.add(.linux, "Fedora Linux 2", 19 * gb)
+      let rows = disk.display().rows
+      XCTAssertEqual(rows[1].detail, "19 GB")
+      XCTAssertEqual(rows[2].detail, "19 GB · set up outside this app")
+    }
+
     func testEveryInstallationIsListedInDiskOrderWithItsActions() {
       let layout = LayoutFixture.mixed().display()
       XCTAssertEqual(
@@ -114,6 +125,25 @@
         [.appleSystem, .macOS, .aurora, .free, .aurora, .otherLinux, .appleSystem])
       XCTAssertEqual(layout.segments[1].usedBytes, 150 * gb)
       XCTAssertTrue(layout.isComplex)
+    }
+
+    /// J413: an old test's startup volume was read as a second installation.
+    func testALeftoverStartupVolumeIsListedLastAndNotAsASystem() throws {
+      var disk = LayoutFixture()
+      disk.add(.macOS, "Macintosh HD", 160 * gb, free: 30 * gb)
+      let leftover = disk.add(.linux, "Aurora Linux", 7 * gb, leftover: true)
+      let system = disk.add(.linux, "Aurora Fedora Remix", 73 * gb, recognized: true)
+      let layout = disk.display()
+      XCTAssertEqual(layout.entries.last?.id, leftover)
+      XCTAssertEqual(layout.entries.dropLast().last?.id, system)
+      XCTAssertEqual(layout.entries.count, 3)
+      let row = try XCTUnwrap(layout.row(leftover))
+      XCTAssertEqual(row.name, "Leftover startup volume")
+      XCTAssertEqual(row.detail, "7 GB · “Aurora Linux” · no system attached")
+      XCTAssertEqual(row.erase, .available)
+      // Erase names the volume as Startup Disk does.
+      XCTAssertEqual(row.eraseTarget?.name, "Aurora Linux")
+      XCTAssertEqual(layout.segments.first { $0.id == leftover }?.kind, .other)
     }
 
     /// J616s: an EFI partition named "EFI - EDGE" and two Linux partitions

@@ -29,7 +29,6 @@ struct PartitionsPanel: View {
   let layout: DiskLayoutDisplay
   @Binding var selectedOption: String?
   var enabled = true
-  var onShrink: (InstallerPlanTarget) -> Void = { _ in }
   var onErase: (DiskLayoutDisplay.Row) -> Void = { _ in }
   var onReset: (DiskLayoutDisplay.Row) -> Void = { _ in }
   var onUpdateBootLoader: (DiskLayoutDisplay.Row) -> Void = { _ in }
@@ -50,7 +49,7 @@ struct PartitionsPanel: View {
           switch entry {
           case .row(let row):
             PartitionRowView(
-              row: row, enabled: enabled, onShrink: onShrink, onErase: onErase, onReset: onReset,
+              row: row, enabled: enabled, onErase: onErase, onReset: onReset,
               onUpdateBootLoader: onUpdateBootLoader, onOpenStartupDisk: onOpenStartupDisk
             )
             .zIndex(row.id == menuPreviewRow ? 1 : 0)
@@ -105,7 +104,11 @@ struct PartitionsPanel: View {
 
   /// One explanation under the list for every Erase that isn't available.
   private var eraseNote: String? {
-    layout.rows.compactMap { $0.erase?.reason }.first
+    let reasons = layout.rows.compactMap { $0.erase?.reason }
+    // Name a row that can be erased now before one that is held back itself.
+    let open = layout.rows.filter { $0.erase?.isAvailable == true }
+      .map { "Erase “\($0.leftoverVolumeName ?? $0.name)”" }
+    return reasons.first { reason in open.contains { reason.contains($0) } } ?? reasons.first
   }
 }
 
@@ -146,7 +149,6 @@ struct PartitionRowView: View {
   @Environment(\.partitionMenuPreviewRow) private var menuPreviewRow
   let row: DiskLayoutDisplay.Row
   var enabled = true
-  var onShrink: (InstallerPlanTarget) -> Void = { _ in }
   var onErase: (DiskLayoutDisplay.Row) -> Void = { _ in }
   var onReset: (DiskLayoutDisplay.Row) -> Void = { _ in }
   var onUpdateBootLoader: (DiskLayoutDisplay.Row) -> Void = { _ in }
@@ -157,6 +159,8 @@ struct PartitionRowView: View {
       InstallationIcon(icon: row.icon, size: 28)
       VStack(alignment: .leading, spacing: Space.xxs) {
         Text(row.name).font(InstallerTheme.label).lineLimit(1)
+          .foregroundStyle(
+            row.leftoverVolumeName == nil ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
         Text(row.detail).font(InstallerTheme.caption).foregroundStyle(InstallerTheme.secondaryText)
           .monospacedDigit()
       }
@@ -179,11 +183,6 @@ struct PartitionRowView: View {
     switch row.kind {
     case .macOS:
       if row.erase != nil { eraseButton }
-      if let target = row.shrink {
-        Button("Shrink…") { onShrink(target) }
-          .partitionRowButton()
-          .disabled(!enabled)
-      }
     case .aurora:
       eraseButton
       Menu {
@@ -396,8 +395,8 @@ private struct PartitionCardModifier: ViewModifier {
   }
 }
 
-/// Shared visual container for compact row actions (`Shrink…`, `Erase…`, and
-/// the `⋯` menu) so every button in a partition row has the exact same height,
+/// Shared visual container for compact row actions (`Erase…` and the
+/// `⋯` menu) so every button in a partition row has the exact same height,
 /// corner radius, fill, and border.
 private struct PartitionRowButtonContainer: ViewModifier {
   var horizontalPadding: CGFloat = 12

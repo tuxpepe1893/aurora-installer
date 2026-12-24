@@ -17,9 +17,8 @@ struct RecoveryHandoffView: View {
   /// A declined shutdown is an instruction, not a failure: a caption.
   @State private var shutdownNote: String?
   /// The "Shut down this Mac now?" dialog, low in the window, under the art
-  /// and the steps. It is up when the page opens; Cancel puts it away and
-  /// Shut Down… in the footer brings it back.
-  @State private var showingShutdownConfirmation = true
+  /// and the steps. Shut Down… in the footer opens it and Hide puts it away.
+  @State var showingShutdownConfirmation = false
   @State private var showingShutdownPreview = false
   @State private var showingFailure = false
   @State private var showingDetails = false
@@ -127,7 +126,7 @@ struct RecoveryHandoffView: View {
         .reportingFrame("handoff-note", to: onLayoutFrame)
     } actions: {
       if let onReinstall {
-        Button("Reset or Erase…", action: onReinstall)
+        Button(PlainLanguage.otherSystems, action: onReinstall)
           .auroraSecondaryButton()
           .disabled(busy)
       }
@@ -271,14 +270,14 @@ struct RecoveryHandoffView: View {
           .fixedSize(horizontal: false, vertical: true)
         HStack(spacing: Space.s) {
           Spacer(minLength: 0)
-          Button(PlainLanguage.cancel) {
+          Button(PlainLanguage.hide) {
             showingShutdownConfirmation = false
             shutDownButtonFocused = true
           }
           .auroraSecondaryButton(size: .regular)
           .keyboardShortcut(.cancelAction)
-          // Not bound to Return: the dialog is open when the page appears,
-          // so a stray key press must never shut the Mac down.
+          // Not bound to Return: Return opens the dialog, so a second press
+          // must never shut the Mac down.
           Button(PlainLanguage.prepareAndShutDownConfirmationAction) { confirmShutdown() }
             .auroraPrimaryButton(size: .regular)
             .disabled(busy)

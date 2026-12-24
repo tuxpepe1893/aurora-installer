@@ -629,7 +629,12 @@
   public struct InstallerPendingOptions: Equatable, Sendable {
     public let retry: Bool
     public let startOver: Bool
-    public init(retry: Bool = false, startOver: Bool = false) {
+    /// Where an unfinished fresh installation may have left partitions.
+    public let unfinishedSpace: Range<UInt64>?
+    public init(
+      retry: Bool = false, startOver: Bool = false, unfinishedSpace: Range<UInt64>? = nil
+    ) {
+      self.unfinishedSpace = unfinishedSpace
       self.retry = retry
       self.startOver = startOver
     }

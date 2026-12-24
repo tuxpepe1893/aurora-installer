@@ -21,6 +21,7 @@ Nothing is published or uploaded, and the app trust root is not touched.
 """
 import argparse
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
@@ -32,16 +33,10 @@ sys.path.insert(0, str(HERE.parents[1] / 'scripts'))
 import conformance  # noqa: E402
 import supported_models  # noqa: E402
 
-FIRMWARE = ['13.5', '14.8.3', '26.6', '26.6.2']
-
-
-def qualified_machines():
-    supported, _ = supported_models.load()
-    # Until #54, boards whose iBoot refuses the common Stage 1 were left out.
-    # With it, every supported board is qualified (the installer warns on the
-    # stage1_caution boards instead), which is what the assembler then writes.
-    unqualified = getattr(supported_models, 'stage1_unqualified', dict)()
-    return {i.removeprefix('apple,') + 'ap': list(FIRMWARE) for i in supported if i not in unqualified}
+spec = importlib.util.spec_from_file_location(
+    'distribution_payload', HERE.parents[1] / 'scripts/assemble-distribution-payload.py')
+distribution_payload = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(distribution_payload)
 
 
 def main():
@@ -60,7 +55,7 @@ def main():
     der = subprocess.run(['openssl', 'pkey', '-in', str(key), '-pubout', '-outform', 'DER'],
                          capture_output=True, check=True).stdout
     (out / 'trust-root.ed25519.pub').write_bytes(der[-32:])
-    qualified = qualified_machines()
+    qualified = distribution_payload.qualified_machines(supported_models.load()[0])
     for distro in conformance.DISTROS:
         for desktop in conformance.DESKTOPS:
             profile = '%s-%s' % (distro, desktop)

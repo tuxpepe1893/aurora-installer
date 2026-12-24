@@ -1,4 +1,5 @@
 """Sealed board and chip minimums never exceed each Mac's first Apple release."""
+import importlib.util
 import json
 from pathlib import Path
 import re
@@ -10,6 +11,10 @@ LAUNCH_BUILDS = ROOT / 'scripts/board-launch-builds.json'
 QUALIFICATION = ROOT / 'scripts/firmware-qualification.json'
 RESTORE_FIRMWARE = ROOT / 'scripts/restore-image-firmware.json'
 SUPPORTED = ROOT / 'scripts/supported-models.json'
+spec = importlib.util.spec_from_file_location(
+    'distribution_payload', ROOT / 'scripts/assemble-distribution-payload.py')
+payload = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(payload)
 
 BUILD = re.compile(r'^[0-9]{2}[A-Z][0-9]{1,5}[a-z]?$')
 CHIP = re.compile(r'^0x[0-9a-f]{4}$')
@@ -121,6 +126,14 @@ class BoardLaunchMinimumTests(unittest.TestCase):
                 if board in self.boards:
                     self.assertEqual(
                         self.boards[board]['chip_id'], ident['chip_id'].lower(), board)
+
+    def test_the_payload_qualifies_every_stub_the_policy_names_for_a_board(self):
+        # The installer refuses a stub version that the payload's own list leaves out.
+        qualified = payload.qualified_machines(json.loads(SUPPORTED.read_text())['supported'])
+        self.assertEqual(set(qualified), {board + 'ap' for board in self.boards})
+        for entry in self.policy['firmware']:
+            for board in entry.get('models') or ():
+                self.assertIn(entry['version'], qualified[board + 'ap'], board)
 
     def test_j616s_allows_26_6_2_override_while_keeping_27_2_default(self):
         j616s = self.policy['devices']['j616s']

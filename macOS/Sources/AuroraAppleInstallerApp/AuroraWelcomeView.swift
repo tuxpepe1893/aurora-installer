@@ -490,10 +490,6 @@ struct AuroraWelcomeView: View {
     let markdown = distribution.noticeMarkdown
     return (try? AttributedString(markdown: markdown)) ?? AttributedString(markdown)
   }
-
-  private func sectionTitle(_ text: String) -> some View {
-    Text(text).font(InstallerTheme.sectionLabel).foregroundStyle(.secondary)
-  }
 }
 
 /// One choice in a group of mutually exclusive cards: a button with the
