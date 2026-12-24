@@ -3654,7 +3654,8 @@ class J715FedoraFinishAndAutoFinalizer(unittest.TestCase):
 
     def make_sandbox(self, d, *, with_removed=True, with_claimed_phase=None,
                      preflight_rc=0, with_swap=True, swap_bytes=24 * 1024 * 1024 * 1024,
-                     claim_states=None, claim_result="success", grow_state="inactive"):
+                     claim_states=None, claim_result="success", grow_state="inactive",
+                     fail_enable=False):
         root = os.path.join(d, "root")
         esp = os.path.join(d, "esp")
         usb = os.path.join(d, "usb")
@@ -3775,10 +3776,17 @@ exit 0
             json.dump(list(claim_states or ["inactive"]), f)
 
         write_stub("systemctl", f"""#!{sys.executable}
-import json, sys
+import json, os, sys
 args = sys.argv[1:]
+exp_flag = {os.path.join(etc_dir, "whole-disk-experimental")!r}
 with open({actions_log!r}, "a") as a:
-    a.write("systemctl " + " ".join(args) + "\\n")
+    suffix = ""
+    if args and args[0] == "disable":
+        suffix = f" [exp_exists={{int(os.path.exists(exp_flag))}}]"
+    a.write("systemctl " + " ".join(args) + suffix + "\\n")
+if args and args[0] == "enable" and {bool(fail_enable)!r}:
+    print("mock partial enable failure", file=sys.stderr)
+    sys.exit(1)
 if args and args[0] == "show":
     unit = args[-1]
     prop = args[2] if len(args) >= 3 else ""
@@ -3901,6 +3909,37 @@ sys.exit(0)
             self.assertFalse(os.path.exists(os.path.join(sb["systemd_dir"],
                                                          "aurora-j715-whole-disk-auto.service")))
             self.assertFalse(os.path.exists(os.path.join(sb["state_dir"], "state.env")))
+            self.assertFalse(os.path.exists(os.path.join(sb["state_dir"], "fstab.pre-reclaim")))
+
+    def test_partial_systemctl_enable_failure_rolls_back_in_order(self):
+        with tempfile.TemporaryDirectory() as d:
+            sb = self.make_sandbox(d, with_removed=True, preflight_rc=0, fail_enable=True)
+            with open(sb["fstab"]) as f:
+                orig_fstab = f.read()
+            res = subprocess.run(["bash", sb["script"], "--yes", "--no-reboot"],
+                                 env=sb["env"], capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("Rollback complete", res.stdout + res.stderr)
+            with open(sb["actions_log"]) as f:
+                acts = f.read()
+            # Reclaim units MUST be disabled while whole-disk-experimental still exists!
+            self.assertIn("systemctl disable aurora-whole-disk-move.service [exp_exists=1]", acts)
+            self.assertIn("systemctl disable aurora-whole-disk-claim.service [exp_exists=1]", acts)
+            self.assertIn("systemctl disable aurora-j715-whole-disk-auto.service [exp_exists=1]", acts)
+            # Afterwards, experimental flag, auto unit, script, state.env, and fstab.pre-reclaim are gone.
+            self.assertFalse(os.path.exists(os.path.join(sb["etc_dir"], "whole-disk-experimental")))
+            self.assertFalse(os.path.exists(os.path.join(sb["systemd_dir"],
+                                                         "aurora-j715-whole-disk-auto.service")))
+            self.assertFalse(os.path.exists(os.path.join(sb["sbin_dir"],
+                                                         "aurora-j715-whole-disk-auto.sh")))
+            self.assertFalse(os.path.exists(os.path.join(sb["state_dir"], "state.env")))
+            self.assertFalse(os.path.exists(os.path.join(sb["state_dir"], "fstab.pre-reclaim")))
+            # Swapfile & fstab cleanly restored and re-enabled.
+            self.assertTrue(os.path.exists(sb["swapfile"]))
+            with open(sb["fstab"]) as f:
+                self.assertEqual(f.read(), orig_fstab)
+            with open(sb["swaps"]) as f:
+                self.assertIn(sb["swapfile"], f.read())
 
     def test_full_autonomous_3_boot_lifecycle_and_antiloop(self):
         with tempfile.TemporaryDirectory() as d:
@@ -3931,18 +3970,18 @@ sys.exit(0)
             self.assertEqual(r_b1.returncode, 0, r_b1.stdout + r_b1.stderr)
             with open(sb["actions_log"]) as f:
                 acts = f.read()
-            self.assertIn("systemctl reboot", acts)
+            self.assertIn("systemctl --no-block reboot", acts)
             with open(os.path.join(sb["state_dir"], "shrunk-reboot-count")) as f:
                 self.assertEqual(f.read().strip(), "1")
 
             # --- ANTI-LOOP CHECK: running again at phase=root-shrunk MUST refuse reboot ---
-            before_reboots = acts.count("systemctl reboot")
+            before_reboots = acts.count("systemctl --no-block reboot")
             r_loop = subprocess.run(["bash", finalizer], env=sb["env"],
                                     capture_output=True, text=True)
             self.assertEqual(r_loop.returncode, 1)
             self.assertIn("Anti-loop protection", r_loop.stdout + r_loop.stderr)
             with open(sb["actions_log"]) as f:
-                self.assertEqual(f.read().count("systemctl reboot"), before_reboots)
+                self.assertEqual(f.read().count("systemctl --no-block reboot"), before_reboots)
 
             # --- BOOT 3: phase=claimed and removed.json unlinked -> restore swap & self-clean ---
             os.unlink(os.path.join(sb["esp"], "aurora", "whole-disk", "removed.json"))
@@ -3960,6 +3999,7 @@ sys.exit(0)
                 self.assertIn(sb["swapfile"], f.read())
             self.assertTrue(os.path.exists(os.path.join(sb["state_dir"], "completed.json")))
             self.assertFalse(os.path.exists(os.path.join(sb["state_dir"], "state.env")))
+            self.assertFalse(os.path.exists(os.path.join(sb["state_dir"], "fstab.pre-reclaim")))
             self.assertFalse(os.path.exists(finalizer))
             self.assertFalse(os.path.exists(unit_file))
             self.assertFalse(os.path.exists(os.path.join(sb["etc_dir"], "whole-disk-experimental")))
@@ -3984,13 +4024,14 @@ sys.exit(0)
             self.assertEqual(r_fail.returncode, 1)
             with open(sb["actions_log"]) as f:
                 acts = f.read()
+            self.assertNotIn("systemctl --no-block reboot", acts)
             self.assertNotIn("systemctl reboot", acts)
             self.assertIn("journalctl -u aurora-whole-disk-move.service", acts)
 
     def test_already_claimed_and_restore_swap_only_escape_hatch(self):
         with tempfile.TemporaryDirectory() as d:
             sb = self.make_sandbox(d, with_removed=False, with_claimed_phase="claimed")
-            # Simulate swapfile removed & commented in fstab.
+            # Simulate swapfile removed & commented in fstab, plus stale fstab.pre-reclaim.
             os.unlink(sb["swapfile"])
             with open(sb["fstab"], "w") as f:
                 f.write("UUID=1111 / btrfs defaults 0 1\n")
@@ -3999,6 +4040,8 @@ sys.exit(0)
                 f.write("Filename\tType\tSize\tUsed\tPriority\n")
             with open(os.path.join(sb["state_dir"], "state.env"), "w") as f:
                 f.write("SWAP_SIZE_SPEC='24g'\n")
+            with open(os.path.join(sb["state_dir"], "fstab.pre-reclaim"), "w") as f:
+                f.write("stale\n")
 
             # Live execute on already-claimed disk jumps straight to swap restore & cleanup (no reboot).
             r_done = subprocess.run(["bash", sb["script"], "--yes"],
@@ -4006,6 +4049,7 @@ sys.exit(0)
             self.assertEqual(r_done.returncode, 0, r_done.stdout + r_done.stderr)
             self.assertIn("ALREADY complete", r_done.stdout)
             self.assertTrue(os.path.exists(sb["swapfile"]))
+            self.assertFalse(os.path.exists(os.path.join(sb["state_dir"], "fstab.pre-reclaim")))
             with open(sb["fstab"]) as f:
                 self.assertIn(f"{sb['swapfile']} none swap", f.read())
             with open(sb["swaps"]) as f:

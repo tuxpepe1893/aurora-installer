@@ -243,7 +243,7 @@ self_cleanup() {
     mkdir -p "$STATE_DIR"
     printf '{"status":"completed","completedAt":"%s"}\n' "$now_iso" > "${completed_json}.tmp"
     mv -f "${completed_json}.tmp" "$completed_json"
-    rm -f "$STATE_DIR/state.env" "$STATE_DIR/shrunk-reboot-count"
+    rm -f "$STATE_DIR/state.env" "$STATE_DIR/shrunk-reboot-count" "$STATE_DIR/fstab.pre-reclaim"
 
     if [[ ! -f "$esp/aurora/whole-disk/grow-luks.json" && ! -f "$esp/aurora/whole-disk/removed.json" ]]; then
         log "Disabling aurora-whole-disk boot services and removing experimental opt-in flag"
@@ -326,7 +326,7 @@ main() {
             sleep "$REBOOT_DELAY"
         fi
         sync 2>/dev/null || true
-        exec systemctl reboot
+        exec systemctl --no-block reboot
     fi
 
     # Branch B: Boot 3 complete -> restore swapfile, log completion, self-clean.
@@ -775,7 +775,7 @@ if [[ -f "$CLAIMED_JSON" && ! -f "$REMOVED_JSON" ]]; then
         log "Whole-disk reclaim is ALREADY complete (phase=claimed, removed.json absent)."
         restore_swap_explicit
         systemctl disable aurora-whole-disk-move.service aurora-whole-disk-claim.service aurora-j715-whole-disk-auto.service >/dev/null 2>&1 || true
-        rm -f "$ETC_DIR/whole-disk-experimental" "$SYSTEMD_DIR/aurora-j715-whole-disk-auto.service" "$SBIN_DIR/aurora-j715-whole-disk-auto.sh" "$STATE_DIR/state.env"
+        rm -f "$ETC_DIR/whole-disk-experimental" "$SYSTEMD_DIR/aurora-j715-whole-disk-auto.service" "$SBIN_DIR/aurora-j715-whole-disk-auto.sh" "$STATE_DIR/state.env" "$STATE_DIR/shrunk-reboot-count" "$STATE_DIR/fstab.pre-reclaim"
         systemctl daemon-reload >/dev/null 2>&1 || true
         mirror_log_to_usb
         log "Idempotent post-claim cleanup finished. No reboot needed."
@@ -805,12 +805,24 @@ SWAP_SIZE_BYTES=0
 SWAP_SIZE_SPEC="24g"
 CREATED_EXP_FLAG=0
 INSTALLED_AUTO_UNIT=0
+MOVE_WAS_ENABLED=0
+CLAIM_WAS_ENABLED=0
+TRIED_ENABLE_RECLAIM_UNITS=0
 
 # shellcheck disable=SC2329  # invoked via trap
 rollback_on_exit() {
     local rc=$?
     if (( ROLLBACK_ARMED == 1 )); then
         log "WARNING: Step 3 aborted (exit $rc) before completion — rolling back swapfile, fstab, and services..."
+        # Disable any newly enabled reclaim services BEFORE removing whole-disk-experimental.
+        if (( TRIED_ENABLE_RECLAIM_UNITS == 1 )); then
+            if (( MOVE_WAS_ENABLED == 0 )); then
+                systemctl disable aurora-whole-disk-move.service >/dev/null 2>&1 || true
+            fi
+            if (( CLAIM_WAS_ENABLED == 0 )); then
+                systemctl disable aurora-whole-disk-claim.service >/dev/null 2>&1 || true
+            fi
+        fi
         if (( INSTALLED_AUTO_UNIT == 1 )); then
             systemctl disable aurora-j715-whole-disk-auto.service >/dev/null 2>&1 || true
             rm -f "$SYSTEMD_DIR/aurora-j715-whole-disk-auto.service" "$SBIN_DIR/aurora-j715-whole-disk-auto.sh"
@@ -827,7 +839,9 @@ rollback_on_exit() {
             fi
         fi
         if [[ -f "$STATE_DIR/fstab.pre-reclaim" ]]; then
-            cp "$STATE_DIR/fstab.pre-reclaim" "$FSTAB" 2>/dev/null || true
+            if cp "$STATE_DIR/fstab.pre-reclaim" "$FSTAB" 2>/dev/null; then
+                rm -f "$STATE_DIR/fstab.pre-reclaim"
+            fi
             if command -v restorecon >/dev/null 2>&1; then
                 restorecon -v "$FSTAB" >> "$LOG_FILE" 2>&1 || true
             fi
@@ -968,11 +982,18 @@ fi
 
 # 5. Arm whole-disk experimental opt-in & enable all three boot services.
 log "[5/5] Arming /etc/aurora/whole-disk-experimental and enabling reclaim services..."
+if [[ "$(systemctl is-enabled aurora-whole-disk-move.service 2>/dev/null || true)" == "enabled" ]]; then
+    MOVE_WAS_ENABLED=1
+fi
+if [[ "$(systemctl is-enabled aurora-whole-disk-claim.service 2>/dev/null || true)" == "enabled" ]]; then
+    CLAIM_WAS_ENABLED=1
+fi
 if [[ ! -f "$ETC_DIR/whole-disk-experimental" ]]; then
     : > "$ETC_DIR/whole-disk-experimental"
     CREATED_EXP_FLAG=1
 fi
 systemctl daemon-reload
+TRIED_ENABLE_RECLAIM_UNITS=1
 systemctl enable \
     aurora-whole-disk-move.service \
     aurora-whole-disk-claim.service \
