@@ -213,6 +213,11 @@ else
 fi
 
 CONTAINER=""
+EXPECTED_OWNER_UID=""
+ACCOUNT_PHASE=""
+ACCOUNT_USER=""
+ACCOUNT_GROUP=""
+GROUP_MISMATCH=0
 say ""
 say "== Target installation discovery"
 if [ -n "$SYS" ] && [ -d "$SYS" ]; then
@@ -231,10 +236,16 @@ if [ -n "$SYS" ] && [ -d "$SYS" ]; then
     if [ -z "$GROUP" ] && [ "$HAVE_PLUTIL" -eq 1 ] && [ -f "$SYS/Aurora/Recovery/InstallData/install-config.json" ]; then
         GROUP=$(plist_extract_stdin "$SYS/Aurora/Recovery/InstallData/install-config.json" "groupUUID" string || true)
     fi
-    if [ -z "$DATA_TARGET" ] && [ "$HAVE_PLUTIL" -eq 1 ] && [ -f "$SYS/Aurora/Recovery/account-target.json" ]; then
-        DATA_TARGET=$(plist_extract_stdin "$SYS/Aurora/Recovery/account-target.json" "target.dataUUID" string || true)
-        if [ -z "$GROUP" ]; then
-            GROUP=$(plist_extract_stdin "$SYS/Aurora/Recovery/account-target.json" "target.groupUUID" string || true)
+    if [ "$HAVE_PLUTIL" -eq 1 ] && [ -f "$SYS/Aurora/Recovery/account-target.json" ]; then
+        ACCOUNT_GROUP=$(plist_extract_stdin "$SYS/Aurora/Recovery/account-target.json" "target.groupUUID" string || true)
+        EXPECTED_OWNER_UID=$(plist_extract_stdin "$SYS/Aurora/Recovery/account-target.json" "generatedUID" string || true)
+        ACCOUNT_PHASE=$(plist_extract_stdin "$SYS/Aurora/Recovery/account-target.json" "phase" string || true)
+        ACCOUNT_USER=$(plist_extract_stdin "$SYS/Aurora/Recovery/account-target.json" "username" string || true)
+        if [ -z "$DATA_TARGET" ]; then
+            DATA_TARGET=$(plist_extract_stdin "$SYS/Aurora/Recovery/account-target.json" "target.dataUUID" string || true)
+        fi
+        if [ -z "$GROUP" ] && [ -n "$ACCOUNT_GROUP" ]; then
+            GROUP="$ACCOUNT_GROUP"
         fi
     fi
 else
@@ -244,27 +255,53 @@ fi
 if [ -n "$GROUP" ]; then
     GROUP=$(upper_uuid "$GROUP")
 fi
+if [ -n "$ACCOUNT_GROUP" ]; then
+    ACCOUNT_GROUP=$(upper_uuid "$ACCOUNT_GROUP")
+fi
+if [ -n "$EXPECTED_OWNER_UID" ] && is_uuid "$EXPECTED_OWNER_UID"; then
+    EXPECTED_OWNER_UID=$(upper_uuid "$EXPECTED_OWNER_UID")
+fi
+if [ -n "$GROUP" ] && [ -n "$ACCOUNT_GROUP" ] && [ "$GROUP" != "$ACCOUNT_GROUP" ]; then
+    GROUP_MISMATCH=1
+    say "  FAIL: volume group mismatch (system=$GROUP vs account-target.json=$ACCOUNT_GROUP)"
+fi
 if [ -n "$DATA_TARGET" ] && is_uuid "$DATA_TARGET"; then
     DATA_TARGET=$(upper_uuid "$DATA_TARGET")
 fi
 say "  container: ${CONTAINER:-unknown}"
 say "  volume group: ${GROUP:-unknown}"
+say "  configured recovery owner: ${ACCOUNT_USER:-unknown} (uid=${EXPECTED_OWNER_UID:-unbound}, phase=${ACCOUNT_PHASE:-unknown})"
 
 if [ -z "$DATA_TARGET" ] && [ -n "$CONTAINER" ] && [ "$HAVE_DISKUTIL" -eq 1 ] && [ "$HAVE_PLUTIL" -eq 1 ]; then
     if diskutil apfs list -plist "$CONTAINER" > "$TMP_APFS" 2>/dev/null && [ -s "$TMP_APFS" ]; then
         vol_count=$(plist_extract_stdin "$TMP_APFS" "Containers.0.Volumes" array || echo 0)
         case "$vol_count" in
             [0-9]|[0-9][0-9])
+                data_match_count=0
+                matched_data_uuid=""
                 i=0
                 while [ "$i" -lt "$vol_count" ]; do
                     role=$(plist_extract_stdin "$TMP_APFS" "Containers.0.Volumes.$i.Roles.0" string || true)
                     if [ "$role" = "Data" ]; then
-                        DATA_TARGET=$(plist_extract_stdin "$TMP_APFS" "Containers.0.Volumes.$i.APFSVolumeUUID" string || true)
-                        DATA_TARGET=$(upper_uuid "$DATA_TARGET")
-                        break
+                        v_group=$(plist_extract_stdin "$TMP_APFS" "Containers.0.Volumes.$i.APFSVolumeGroupID" string || true)
+                        if [ -n "$v_group" ]; then
+                            v_group=$(upper_uuid "$v_group")
+                        fi
+                        if [ -z "$GROUP" ] || [ -z "$v_group" ] || [ "$v_group" = "$GROUP" ]; then
+                            v_uuid=$(plist_extract_stdin "$TMP_APFS" "Containers.0.Volumes.$i.APFSVolumeUUID" string || true)
+                            if [ -n "$v_uuid" ]; then
+                                matched_data_uuid=$(upper_uuid "$v_uuid")
+                                data_match_count=$((data_match_count + 1))
+                            fi
+                        fi
                     fi
                     i=$((i + 1))
                 done
+                if [ "$data_match_count" -eq 1 ]; then
+                    DATA_TARGET="$matched_data_uuid"
+                elif [ "$data_match_count" -gt 1 ]; then
+                    say "  FAIL: ambiguous Data volumes ($data_match_count matched in $CONTAINER for group ${GROUP:-any}); pass --data"
+                fi
                 ;;
         esac
     fi
@@ -324,12 +361,14 @@ else
         user_count=$(plist_extract_stdin "$TMP_USERS" "Users" array || echo "")
         if [[ "$user_count" =~ ^[0-9]+$ ]] && [ "$user_count" -gt 0 ]; then
             local_owner_count=0
+            matched_owner_count=0
             prk_count=0
             icloud_count=0
             inst_count=0
             i=0
             while [ "$i" -lt "$user_count" ]; do
                 u_id=$(plist_extract_stdin "$TMP_USERS" "Users.$i.APFSCryptoUserUUID" string || echo "unknown")
+                u_id_upper=$(upper_uuid "$u_id")
                 u_type=$(plist_extract_stdin "$TMP_USERS" "Users.$i.APFSCryptoUserType" string || echo "unknown")
                 u_owner=$(plist_extract_stdin "$TMP_USERS" "Users.$i.VolumeOwner" bool || echo "false")
                 say "  user[$i]: uuid=$u_id type=$u_type VolumeOwner=$u_owner"
@@ -337,6 +376,9 @@ else
                     LocalOpenDirectory|"Local Open Directory User")
                         if [ "$u_owner" = "true" ]; then
                             local_owner_count=$((local_owner_count + 1))
+                            if [ -n "$EXPECTED_OWNER_UID" ] && [ "$u_id_upper" = "$EXPECTED_OWNER_UID" ]; then
+                                matched_owner_count=$((matched_owner_count + 1))
+                            fi
                         fi
                         ;;
                     PersonalRecovery|"Personal Recovery Key")
@@ -351,9 +393,22 @@ else
                 esac
                 i=$((i + 1))
             done
-            if [ "$local_owner_count" -ge 1 ]; then
+            if [ "$GROUP_MISMATCH" -eq 1 ]; then
+                say "  FAIL: account-target.json groupUUID ($ACCOUNT_GROUP) does not match system volume group ($GROUP)"
+            elif [ -n "$ACCOUNT_PHASE" ] && [ "$ACCOUNT_PHASE" != "finalized" ]; then
+                say "  FAIL: configured recovery account phase is '$ACCOUNT_PHASE' (must be 'finalized')"
+            elif [ -n "$EXPECTED_OWNER_UID" ]; then
+                if [ "$matched_owner_count" -ge 1 ]; then
+                    STATUS_OWNER="PASS"
+                    say "  PASS: configured recovery account ($EXPECTED_OWNER_UID) is LocalOpenDirectory VolumeOwner"
+                else
+                    say "  FAIL: configured recovery account ($EXPECTED_OWNER_UID) is NOT a LocalOpenDirectory VolumeOwner on $DATA_TARGET (other local owners=$local_owner_count)"
+                fi
+            elif [ -n "$SYS" ] && [ -f "$SYS/Aurora/Recovery/account-target.json" ]; then
+                say "  FAIL: account-target.json at $SYS is missing a valid generatedUID"
+            elif [ "$local_owner_count" -ge 1 ]; then
                 STATUS_OWNER="PASS"
-                say "  PASS: LocalOpenDirectory VolumeOwner present ($local_owner_count)"
+                say "  PASS: LocalOpenDirectory VolumeOwner present ($local_owner_count; unbound --data mode)"
             else
                 say "  FAIL: no LocalOpenDirectory user with VolumeOwner=true on $DATA_TARGET"
             fi

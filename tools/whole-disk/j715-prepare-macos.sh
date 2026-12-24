@@ -50,6 +50,8 @@ USB_DIR="$(cd "$USB_DIR" && pwd)"
 
 SRC_TAR="${USB_DIR}/aurora-installer-src.tar.gz"
 APP_DST="${USB_DIR}/Aurora Installer.app"
+APP_TMP=""
+APP_OLD=""
 
 if [ "$(uname -s)" != "Darwin" ]; then
     echo "ERROR: Please double-click this script from macOS (not Linux/Recovery)." >&2
@@ -134,6 +136,9 @@ WORK="$(mktemp -d "${BASE_TMP}/aurora-1tr-build.XXXXXX")"
 cleanup_on_exit() {
     local rc=$?
     rm -rf "${WORK:-}" 2>/dev/null || true
+    if [ -n "${APP_TMP:-}" ] && [ -e "$APP_TMP" ]; then
+        rm -rf "$APP_TMP" 2>/dev/null || true
+    fi
     if [ "$rc" -ne 0 ]; then
         log_err ""
         log_err "ERROR: Step 1 failed (exit $rc). Full log saved to: $LOG_FILE"
@@ -281,39 +286,66 @@ run_logged xcrun clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -f
     "$MAC/Recovery/Tests/BundleLookupCheck.m" -o "$WORK/bundle-lookup-check"
 run_logged "$WORK/bundle-lookup-check" "$APP"
 
-# 6. Copy finished app to USB drive (omit extended attributes / AppleDouble
-#    files on FAT32 with COPYFILE_DISABLE=1 and macOS BSD `cp -X -R`).
+# 6. Copy finished app to a temporary sibling on USB, verify signature on USB,
+#    and swap atomically so any prior working USB app is kept on failure.
+#    (Omit extended attributes / AppleDouble files on FAT32 with
+#    COPYFILE_DISABLE=1 and macOS BSD `cp -X -R`.)
 log_msg "[5/5] Installing Aurora Installer.app onto USB ($USB_DIR)..."
-rm -rf "$APP_DST"
-COPYFILE_DISABLE=1 cp -X -R "$APP" "$APP_DST"
-find "$APP_DST" -name '._*' -delete 2>/dev/null || true
-chmod 0755 "$APP_DST/Contents/MacOS/OmarchyRecovery" 2>/dev/null || true
-[ -f "$APP_DST/Contents/MacOS/OmarchyRecovery" ] || \
+APP_TMP="${USB_DIR}/Aurora Installer.app.new.$$"
+APP_OLD="${USB_DIR}/Aurora Installer.app.old.$$"
+rm -rf "$APP_TMP" "$APP_OLD"
+COPYFILE_DISABLE=1 cp -X -R "$APP" "$APP_TMP"
+find "$APP_TMP" -name '._*' -delete 2>/dev/null || true
+chmod 0755 "$APP_TMP/Contents/MacOS/OmarchyRecovery" 2>/dev/null || true
+[ -f "$APP_TMP/Contents/MacOS/OmarchyRecovery" ] || \
     die "failed to install Aurora Installer.app binary onto USB!"
-[ -f "$APP_DST/Contents/Info.plist" ] || \
+[ -f "$APP_TMP/Contents/Info.plist" ] || \
     die "failed to install Aurora Installer.app Info.plist onto USB!"
-[ -f "$APP_DST/Contents/_CodeSignature/CodeResources" ] || \
+[ -f "$APP_TMP/Contents/_CodeSignature/CodeResources" ] || \
     die "failed to install Aurora Installer.app code signature onto USB!"
+run_logged codesign --verify --deep --strict "$APP_TMP"
+if [ -e "$APP_DST" ]; then
+    mv "$APP_DST" "$APP_OLD" || \
+        die "failed to back up previous Aurora Installer.app on USB!"
+fi
+if mv "$APP_TMP" "$APP_DST"; then
+    APP_TMP=""
+    rm -rf "$APP_OLD" 2>/dev/null || true
+    APP_OLD=""
+else
+    if [ -n "$APP_OLD" ] && [ -e "$APP_OLD" ] && [ ! -e "$APP_DST" ]; then
+        mv "$APP_OLD" "$APP_DST" 2>/dev/null || true
+    fi
+    die "failed to activate verified Aurora Installer.app on USB!"
+fi
 sync
 
 log_msg ""
 log_msg "================================================================"
 log_msg "  CHECK: Find My Mac / Activation Lock"
 log_msg "================================================================"
-FMM_NVRAM="$(nvram -p 2>/dev/null || true)"
-case "$FMM_NVRAM" in
-    *fmm-mobileme-token-FMM*)
-        log_msg "WARNING: Find My Mac token (fmm-mobileme-token-FMM) is PRESENT in NVRAM!"
-        log_msg "Turn it off in System Settings -> [Your Name] -> iCloud -> Find My Mac"
-        log_msg "before deleting macOS!"
-        ;;
-    *)
-        log_msg "OK: fmm-mobileme-token-FMM not present in NVRAM."
-        ;;
-esac
+FMM_RC=0
+FMM_NVRAM="$(nvram -p 2>/dev/null)" || FMM_RC=$?
+if [ "$FMM_RC" -ne 0 ] || [ -z "$FMM_NVRAM" ]; then
+    log_msg "WARNING: Could not read NVRAM (nvram -p exit $FMM_RC); Find My Mac status is UNKNOWN."
+    log_msg "Confirm Find My Mac is OFF in System Settings -> [Your Name] -> iCloud -> Find My Mac."
+else
+    case "$FMM_NVRAM" in
+        *fmm-mobileme-token-FMM*)
+            log_msg "WARNING: Find My Mac token (fmm-mobileme-token-FMM) is PRESENT in NVRAM!"
+            log_msg "Turn it off in System Settings -> [Your Name] -> iCloud -> Find My Mac"
+            log_msg "before deleting macOS!"
+            ;;
+        *)
+            log_msg "OK: fmm-mobileme-token-FMM not present in NVRAM."
+            ;;
+    esac
+fi
+AL_CHECKED=0
 if system_profiler SPHardwareDataType > "$WORK/hw.txt" 2>/dev/null; then
     AL_STATUS="$(awk -F': ' '/Activation Lock Status:/ { print $2; exit }' "$WORK/hw.txt" || true)"
     if [ -n "$AL_STATUS" ]; then
+        AL_CHECKED=1
         log_msg "Activation Lock Status: $AL_STATUS"
         case "$AL_STATUS" in
             Disabled|disabled) ;;
@@ -323,11 +355,23 @@ if system_profiler SPHardwareDataType > "$WORK/hw.txt" 2>/dev/null; then
         esac
     fi
 fi
+if [ "$AL_CHECKED" -eq 0 ]; then
+    log_msg "WARNING: Could not read Activation Lock Status from system_profiler (status UNKNOWN)."
+    log_msg "Confirm Find My Mac is OFF in System Settings -> [Your Name] -> iCloud -> Find My Mac."
+fi
 
 log_msg ""
 log_msg "================================================================"
 log_msg "  STEP 1 COMPLETE — READY FOR STEP 2 (PAIRED 1TR RECOVERY)"
 log_msg "================================================================"
+log_msg "Before shutting down:"
+log_msg "  - Confirm Find My Mac is OFF (System Settings -> iCloud -> Find My Mac)."
+log_msg "  - Confirm Aurora is the DEFAULT Startup Disk (System Settings -> General"
+log_msg "    -> Startup Disk). Holding Power enters the default OS's paired 1TR,"
+log_msg "    and remove-macos requires Aurora to be the default startup disk."
+log_msg "  - Keep AC power connected and a verified external backup ready."
+log_msg ""
+log_msg "Next steps:"
 log_msg "1. Shut down your Mac completely (keep this USB drive plugged in)."
 log_msg "2. Hold the Power button until 'Loading startup options' appears."
 log_msg "3. Select Options -> Continue -> Aurora stub volume -> Utilities -> Terminal."

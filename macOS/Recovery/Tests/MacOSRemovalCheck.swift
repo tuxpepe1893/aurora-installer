@@ -797,6 +797,31 @@ import Foundation
     complete["phase"] = "complete"
     let done = try MacOSRemoval.resume(journal: complete, installation: installation, now: after)
     precondition(done == .complete)
+    // Completed journal must verify matching ESP handoff receipt (removed.json or claimed.json).
+    let matchingRemoved = MacOSRemoval.linuxRecord(roundTrip, bootMode: .dualBoot)
+    try MacOSRemoval.verifyCompletedHandoffReceipt(
+      journal: complete, removedRecord: matchingRemoved, claimedRecord: nil)
+    try MacOSRemoval.verifyCompletedHandoffReceipt(
+      journal: complete, removedRecord: nil,
+      claimedRecord: ["phase": "claimed", "removedPartitionUUID": macStore, "espUUID": esp])
+    try MacOSRemoval.verifyCompletedHandoffReceipt(
+      journal: complete, removedRecord: nil,
+      claimedRecord: ["phase": "root-shrunk", "removedPartitionUUID": macStore])
+    refused("no matching aurora/whole-disk/removed.json or claimed.json receipt") {
+      try MacOSRemoval.verifyCompletedHandoffReceipt(
+        journal: complete, removedRecord: nil, claimedRecord: nil)
+    }
+    var wrongRemoved = matchingRemoved
+    wrongRemoved["removedPartitionUUID"] = boot
+    refused("no matching aurora/whole-disk/removed.json or claimed.json receipt") {
+      try MacOSRemoval.verifyCompletedHandoffReceipt(
+        journal: complete, removedRecord: wrongRemoved, claimedRecord: nil)
+    }
+    refused("no matching aurora/whole-disk/removed.json or claimed.json receipt") {
+      try MacOSRemoval.verifyCompletedHandoffReceipt(
+        journal: complete, removedRecord: nil,
+        claimedRecord: ["phase": "moving-boot", "removedPartitionUUID": macStore])
+    }
     try checkRetainedRecovery(before, after, plan, roundTrip)
     for outcome in [notStarted, finish, done] {
       var writes = [String]()

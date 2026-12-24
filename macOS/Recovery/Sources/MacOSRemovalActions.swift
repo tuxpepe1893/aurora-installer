@@ -2,6 +2,13 @@ import Darwin
 import Foundation
 import RecoveryAuthorization
 
+/// Error thrown after `diskutil apfs deleteContainer` has begun, so callers
+/// (including the GUI) never tell the operator that macOS survived untouched.
+struct MacOSRemovalIncompleteFailure: LocalizedError {
+  let message: String
+  var errorDescription: String? { message }
+}
+
 /// `aura remove-macos [--dry-run]`: deletes the Mac's macOS so Aurora can use
 /// the whole internal disk. Runs only in this installation's paired Recovery,
 /// and only once this installation has its own working owner: with macOS gone,
@@ -362,21 +369,30 @@ extension RecoveryActions {
           message:
             "diskutil couldn’t delete macOS (\(error.localizedDescription)). Nothing was changed.")
       }
-      throw RecoveryFailure(
+      throw MacOSRemovalIncompleteFailure(
         message:
-          "diskutil stopped part way (\(error.localizedDescription)). Don’t restart: run `aura remove-macos` again to check the disk, and save Window → Installer Log."
+          "diskutil stopped part way (\(error.localizedDescription)). Don’t restart: run `sh /Volumes/AURORA1TR/go` (or `aura remove-macos`) again to check the disk, and save Window → Installer Log (or inspect /Volumes/AURORA1TR/logs/)."
       )
     }
-    let after = try readWholeDisk()
-    try MacOSRemoval.verifyRemoved(plan, after: after)
-    // Apply the same startup-volume and gap checks on the first run and resume.
-    try check(
-      try MacOSRemoval.resume(journal: journal, installation: installation, now: after) == .finish,
-      "The removal could not be verified. Don’t restart. Save Window → Installer Log.")
-    try publishWholeDiskClaim(journal, bootMode: installation.bootMode)
+    do {
+      let after = try readWholeDisk()
+      try MacOSRemoval.verifyRemoved(plan, after: after)
+      // Apply the same startup-volume and gap checks on the first run and resume.
+      try check(
+        try MacOSRemoval.resume(journal: journal, installation: installation, now: after) == .finish,
+        "The removal could not be verified. Don’t restart. Save Window → Installer Log (or inspect /Volumes/AURORA1TR/logs/).")
+      try publishWholeDiskClaim(journal, bootMode: installation.bootMode)
+    } catch let incomplete as MacOSRemovalIncompleteFailure {
+      throw incomplete
+    } catch {
+      throw MacOSRemovalIncompleteFailure(
+        message:
+          "macOS deletion already started, but post-deletion verification or EFI handoff failed (\(error.localizedDescription)). Don’t restart: re-run `sh /Volumes/AURORA1TR/go` (or `aura remove-macos`) to check or complete the handoff, and save Window → Installer Log (or inspect /Volumes/AURORA1TR/logs/)."
+      )
+    }
     InstallerLog.shared.append("macOS was removed; every kept partition verified.")
     return
-      "macOS was removed. Restart into Aurora; it adds the freed space to Linux on its next start (or run `sudo aurora-whole-disk claim`)."
+      "macOS was removed. Restart into Fedora Aurora and run Step 3 from your USB (bash /run/media/$USER/AURORA1TR/3-FINISH-IN-FEDORA.sh) to prepare swap/Btrfs and reclaim the freed space (whole-disk services are disabled by default until Step 3 enables them)."
   }
 
   static func removeMacOS(arguments: [String]) throws {
@@ -429,6 +445,13 @@ extension RecoveryActions {
     try saveJournal(done)
   }
 
+  private static func readJSONObject(at url: URL) -> [String: Any]? {
+    guard let data = try? Data(contentsOf: url),
+      let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    else { return nil }
+    return object
+  }
+
   /// A deletion interrupted after its journal was written: finish it only when
   /// the disk shows exactly the planned result (MacOSRemoval.resume).
   private static func resumeWholeDiskRemoval(_ installation: WholeDiskInstallation, dryRun: Bool)
@@ -446,11 +469,19 @@ extension RecoveryActions {
     } catch {
       throw RecoveryFailure(
         message:
-          "The macOS removal record is unreadable (\(error.localizedDescription)). Nothing was changed; save Window → Installer Log and ask for help."
+          "The macOS removal record is unreadable (\(error.localizedDescription)). Nothing was changed; save Window → Installer Log (or inspect /Volumes/AURORA1TR/logs/) and ask for help."
       )
     }
     let outcome = try MacOSRemoval.resume(
       journal: journal, installation: installation, now: try readWholeDisk())
+    if outcome == .complete {
+      let espURL = try esp()
+      let removedObj = readJSONObject(at: espURL.appendingPathComponent(claimRecordPath))
+      let claimedObj = readJSONObject(
+        at: espURL.appendingPathComponent("aurora/whole-disk/claimed.json"))
+      try MacOSRemoval.verifyCompletedHandoffReceipt(
+        journal: journal, removedRecord: removedObj, claimedRecord: claimedObj)
+    }
     return try outcome.apply(
       dryRun: dryRun,
       discardJournal: {

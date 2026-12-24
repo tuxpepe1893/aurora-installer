@@ -40,6 +40,7 @@ TMP_ROOT="${TMP_ROOT%/}"
 [ -n "$TMP_ROOT" ] || TMP_ROOT="/tmp"
 
 MODE="interactive"
+MODE_SET=0
 EXPLICIT_VOL=""
 NO_REBOOT=0
 VOLUMES_ROOT="${AURORA_USB_TEST_VOLUMES:-/Volumes}"
@@ -47,8 +48,12 @@ LOGS_DIR="${USB_DIR}/logs"
 PREFLIGHT_SCRIPT="${USB_DIR}/j715-1tr-preflight.sh"
 APP_SRC="${USB_DIR}/Aurora Installer.app"
 STAGED_APP=""
+STAGED_BY_US=0
 RC_TMPFILE="${TMP_ROOT}/aurora-go-rc.$$"
+PF_TMP_LOG=""
 AURA_BACKUP=""
+AURA_BACKUP_OK=0
+AURA_EXISTED_ORIG=0
 AURA_ORIG_PATH=""
 CLEANED_UP=0
 MOCK_MODE=0
@@ -66,8 +71,24 @@ usage() {
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --preflight) MODE="preflight" ;;
-        --gui) MODE="gui" ;;
+        --preflight)
+            if [ "$MODE_SET" -eq 1 ] && [ "$MODE" != "preflight" ]; then
+                echo "ERROR: --preflight and --gui are mutually exclusive." >&2
+                usage >&2
+                exit 2
+            fi
+            MODE="preflight"
+            MODE_SET=1
+            ;;
+        --gui)
+            if [ "$MODE_SET" -eq 1 ] && [ "$MODE" != "gui" ]; then
+                echo "ERROR: --preflight and --gui are mutually exclusive." >&2
+                usage >&2
+                exit 2
+            fi
+            MODE="gui"
+            MODE_SET=1
+            ;;
         --no-reboot) NO_REBOOT=1 ;;
         --volume)
             [ $# -ge 2 ] || { usage >&2; exit 2; }
@@ -106,21 +127,32 @@ cleanup() {
     [ "$CLEANED_UP" -eq 0 ] || return 0
     CLEANED_UP=1
     rm -f "$RC_TMPFILE" 2>/dev/null || true
+    if [ -n "$PF_TMP_LOG" ]; then
+        rm -f "$PF_TMP_LOG" 2>/dev/null || true
+    fi
     # If GUI launch invoked RecoveryActions.installCommand(), it overwrote
     # <stub>/aura to point at Aurora-WholeDisk-Eval.app. Restore the original
-    # aura wrapper before deleting the temporary staged app.
-    if [ -n "$AURA_ORIG_PATH" ] && [ -n "$AURA_BACKUP" ] && [ -f "$AURA_BACKUP" ]; then
-        if [ -f "$AURA_ORIG_PATH" ] && file_contains "$AURA_ORIG_PATH" "Aurora-WholeDisk-Eval.app"; then
-            cp "$AURA_BACKUP" "$AURA_ORIG_PATH" 2>/dev/null || true
-            chmod 0755 "$AURA_ORIG_PATH" 2>/dev/null || true
+    # aura wrapper before deleting the temporary staged app; NEVER delete an
+    # originally-present <stub>/aura if backup/restore failed.
+    if [ "$AURA_EXISTED_ORIG" -eq 1 ]; then
+        if [ "$AURA_BACKUP_OK" -eq 1 ] && [ -n "$AURA_BACKUP" ] && [ -f "$AURA_BACKUP" ]; then
+            if [ -n "$AURA_ORIG_PATH" ] && [ -f "$AURA_ORIG_PATH" ] && file_contains "$AURA_ORIG_PATH" "Aurora-WholeDisk-Eval.app"; then
+                if cp "$AURA_BACKUP" "$AURA_ORIG_PATH" 2>/dev/null; then
+                    chmod 0755 "$AURA_ORIG_PATH" 2>/dev/null || true
+                    rm -f "$AURA_BACKUP" 2>/dev/null || true
+                else
+                    echo "ERROR: failed to restore original $AURA_ORIG_PATH; backup preserved at $AURA_BACKUP" >&2
+                fi
+            else
+                rm -f "$AURA_BACKUP" 2>/dev/null || true
+            fi
         fi
-        rm -f "$AURA_BACKUP" 2>/dev/null || true
     elif [ -n "$AURA_ORIG_PATH" ] && [ -f "$AURA_ORIG_PATH" ]; then
         if file_contains "$AURA_ORIG_PATH" "Aurora-WholeDisk-Eval.app"; then
             rm -f "$AURA_ORIG_PATH" 2>/dev/null || true
         fi
     fi
-    if [ -n "$STAGED_APP" ] && [ -e "$STAGED_APP" ]; then
+    if [ "$STAGED_BY_US" -eq 1 ] && [ -n "$STAGED_APP" ] && [ -e "$STAGED_APP" ]; then
         echo
         echo "Cleaning up temporary staged app: $STAGED_APP"
         rm -rf "$STAGED_APP" 2>/dev/null || true
@@ -145,25 +177,34 @@ run_logged() {
     _rl_log="$1"
     shift
     _rl_rc=0
-    if [ -d "$LOGS_DIR" ] && command -v tee >/dev/null 2>&1; then
+    if [ -d "$LOGS_DIR" ] && [ -w "$LOGS_DIR" ] && command -v tee >/dev/null 2>&1; then
         rm -f "$RC_TMPFILE" 2>/dev/null || true
+        _rl_tee_rc=0
         (
             _rl_inner_rc=0
             "$@" 2>&1 || _rl_inner_rc=$?
             printf '%s\n' "$_rl_inner_rc" > "$RC_TMPFILE"
-        ) | tee "$_rl_log"
+        ) | tee "$_rl_log" || _rl_tee_rc=$?
+        if [ "$_rl_tee_rc" -ne 0 ]; then
+            echo "WARNING: failed to write log $_rl_log (tee exit $_rl_tee_rc); output shown above only." >&2
+        fi
         if [ -r "$RC_TMPFILE" ]; then
             IFS= read -r _rl_rc < "$RC_TMPFILE" || _rl_rc=1
             rm -f "$RC_TMPFILE" 2>/dev/null || true
         else
             _rl_rc=1
         fi
-    elif [ -d "$LOGS_DIR" ]; then
+    elif [ -d "$LOGS_DIR" ] && [ -w "$LOGS_DIR" ]; then
         "$@" >"$_rl_log" 2>&1 || _rl_rc=$?
-        while IFS= read -r _rl_line || [ -n "$_rl_line" ]; do
-            printf '%s\n' "$_rl_line"
-        done < "$_rl_log" 2>/dev/null || true
+        if [ -r "$_rl_log" ]; then
+            while IFS= read -r _rl_line || [ -n "$_rl_line" ]; do
+                printf '%s\n' "$_rl_line"
+            done < "$_rl_log" 2>/dev/null || true
+        else
+            echo "WARNING: failed to read log $_rl_log after command." >&2
+        fi
     else
+        echo "WARNING: USB logs directory ($LOGS_DIR) is not writable; running without saved log." >&2
         "$@" || _rl_rc=$?
     fi
     return "$_rl_rc"
@@ -203,12 +244,24 @@ is_aurora_stub_vol() {
        [ -e "$_iasv_cand/usr/bin/sw_vers" ]; then
         return 1
     fi
+    # Require external install-data layout (what the staged Recovery app loads).
     if [ -f "$_iasv_cand/Aurora/Recovery/InstallData/install-config.json" ] ||
        [ -f "$_iasv_cand/Aurora/Recovery/account-target.json" ]; then
         return 0
     fi
-    if [ -f "$_iasv_cand/Aurora Installer.app/Contents/Resources/install-config.json" ] ||
-       [ -f "$_iasv_cand/Omarchy Installer.app/Contents/Resources/install-config.json" ]; then
+    return 1
+}
+
+is_legacy_stub_vol() {
+    _ilsv_cand="$1"
+    [ -d "$_ilsv_cand" ] || return 1
+    [ "$_ilsv_cand" != "$USB_DIR" ] || return 1
+    if [ -d "$_ilsv_cand/System/Library/CoreServices/Finder.app" ] ||
+       [ -e "$_ilsv_cand/usr/bin/sw_vers" ]; then
+        return 1
+    fi
+    if [ -f "$_ilsv_cand/Aurora Installer.app/Contents/Resources/install-config.json" ] ||
+       [ -f "$_ilsv_cand/Omarchy Installer.app/Contents/Resources/install-config.json" ]; then
         return 0
     fi
     return 1
@@ -217,17 +270,26 @@ is_aurora_stub_vol() {
 detect_stub_volume() {
     _dsv_cand=""
     _dsv_found=""
+    _dsv_legacy=""
     _dsv_count=0
     if [ -n "$EXPLICIT_VOL" ]; then
         case "$EXPLICIT_VOL" in
             /*) _dsv_cand="$EXPLICIT_VOL" ;;
             *) _dsv_cand="${VOLUMES_ROOT}/${EXPLICIT_VOL}" ;;
         esac
-        if [ -d "$_dsv_cand" ]; then
+        if [ ! -d "$_dsv_cand" ]; then
+            echo "ERROR: specified volume not found: $_dsv_cand" >&2
+            return 1
+        fi
+        if is_aurora_stub_vol "$_dsv_cand"; then
             STUB_VOL="$_dsv_cand"
             return 0
         fi
-        echo "ERROR: specified volume not found: $_dsv_cand" >&2
+        if is_legacy_stub_vol "$_dsv_cand"; then
+            echo "ERROR: $_dsv_cand uses a legacy embedded install-config.json layout that this Recovery app cannot load." >&2
+            return 1
+        fi
+        echo "ERROR: $_dsv_cand is not a valid Aurora stub volume (missing Aurora/Recovery/InstallData/install-config.json or account-target.json, or is macOS/USB)." >&2
         return 1
     fi
     for _dsv_cand in "${VOLUMES_ROOT}"/*; do
@@ -236,6 +298,8 @@ detect_stub_volume() {
             _dsv_found="$_dsv_cand"
             _dsv_count=$((_dsv_count + 1))
             echo "  detected Aurora stub volume: $_dsv_cand"
+        elif is_legacy_stub_vol "$_dsv_cand"; then
+            _dsv_legacy="$_dsv_cand"
         fi
     done
     if [ "$_dsv_count" -eq 1 ]; then
@@ -243,6 +307,9 @@ detect_stub_volume() {
         return 0
     elif [ "$_dsv_count" -eq 0 ]; then
         echo "ERROR: could not auto-detect an Aurora stub volume under $VOLUMES_ROOT." >&2
+        if [ -n "$_dsv_legacy" ]; then
+            echo "       Found legacy embedded-config stub at $_dsv_legacy (unsupported by external-install-data-v1 Recovery app)." >&2
+        fi
         echo "       Pass --volume <NAME> after checking: ls -la $VOLUMES_ROOT" >&2
         return 1
     else
@@ -297,20 +364,52 @@ if [ ! -f "$PREFLIGHT_SCRIPT" ]; then
     echo "ERROR: missing preflight script: $PREFLIGHT_SCRIPT" >&2
     exit 1
 fi
-if [ -d "$LOGS_DIR" ]; then
-    bash "$PREFLIGHT_SCRIPT" --volume "$STUB_VOL" --log "$PREFLIGHT_LOG" || PREFLIGHT_RC=$?
-    if [ -r "$PREFLIGHT_LOG" ]; then
-        print_preflight_summary "$PREFLIGHT_LOG"
-    fi
+if [ -d "$LOGS_DIR" ] && [ -w "$LOGS_DIR" ]; then
+    PF_ACTIVE_LOG="$PREFLIGHT_LOG"
 else
-    bash "$PREFLIGHT_SCRIPT" --volume "$STUB_VOL" || PREFLIGHT_RC=$?
+    PF_TMP_LOG="${TMP_ROOT}/aurora-go-preflight.$$.log"
+    PF_ACTIVE_LOG="$PF_TMP_LOG"
+    echo "WARNING: USB logs directory ($LOGS_DIR) is not writable; using temporary preflight log $PF_ACTIVE_LOG." >&2
+fi
+bash "$PREFLIGHT_SCRIPT" --volume "$STUB_VOL" --log "$PF_ACTIVE_LOG" || PREFLIGHT_RC=$?
+if [ -r "$PF_ACTIVE_LOG" ]; then
+    print_preflight_summary "$PF_ACTIVE_LOG"
 fi
 echo "Preflight exit code: $PREFLIGHT_RC"
 
 if [ "$MODE" = "preflight" ]; then
     echo
-    echo "Preflight-only mode complete. Full log: $PREFLIGHT_LOG"
+    echo "Preflight-only mode complete. Full log: $PF_ACTIVE_LOG"
     exit "$PREFLIGHT_RC"
+fi
+
+# Stop early on hard non-#423 preflight failures (wrong 1TR, missing local
+# VolumeOwner for the configured account, or Find My / Activation Lock ON).
+# Only a missing FileVault recovery key (#423) may proceed to the interactive
+# waiver flow.
+if [ "$PREFLIGHT_RC" -ne 0 ]; then
+    _hard_fail=0
+    if [ ! -r "$PF_ACTIVE_LOG" ]; then
+        _hard_fail=1
+    else
+        if file_contains "$PF_ACTIVE_LOG" "Paired 1TR (bputil -d -v):             FAIL" ||
+           file_contains "$PF_ACTIVE_LOG" "Local APFS VolumeOwner:                FAIL" ||
+           file_contains "$PF_ACTIVE_LOG" "Find My / Activation Lock off:         FAIL"; then
+            _hard_fail=1
+        fi
+        if ! file_contains "$PF_ACTIVE_LOG" "FileVault PRK / iCloudRecovery:        FAIL"; then
+            _hard_fail=1
+        fi
+    fi
+    if [ "$_hard_fail" -eq 1 ]; then
+        echo >&2
+        echo "ERROR: Preflight failed a mandatory safety gate (Paired 1TR, Local APFS VolumeOwner, or Find My / Activation Lock)." >&2
+        echo "       Aborting safely before staging or deleting macOS. Review: $PF_ACTIVE_LOG" >&2
+        exit "$PREFLIGHT_RC"
+    fi
+    echo
+    echo "NOTE: All mandatory preflight gates (Paired 1TR, Local VolumeOwner, Find My/Activation Lock) PASSED."
+    echo "      Only FileVault PRK/iCloudRecovery is absent (#423); proceeding to dry-run + explicit waiver prompt."
 fi
 
 # 4. Stage experimental Aurora Installer.app onto the Aurora stub volume
@@ -330,11 +429,18 @@ if [ "$MOCK_MODE" -eq 0 ] && command -v mount >/dev/null 2>&1; then
 fi
 
 STAGED_APP="${STUB_VOL}/Aurora-WholeDisk-Eval.app"
-rm -rf "$STAGED_APP" 2>/dev/null || true
+if [ -e "$STAGED_APP" ]; then
+    if ! rm -rf "$STAGED_APP" || [ -e "$STAGED_APP" ]; then
+        echo "ERROR: existing temporary app could not be removed before staging: $STAGED_APP" >&2
+        exit 1
+    fi
+fi
+STAGED_BY_US=1
 if ! cp -R "$APP_SRC" "$STAGED_APP"; then
     echo "ERROR: failed to stage $APP_SRC -> $STAGED_APP" >&2
     rm -rf "$STAGED_APP" 2>/dev/null || true
     STAGED_APP=""
+    STAGED_BY_US=0
     exit 1
 fi
 STAGED_BIN="$STAGED_APP/Contents/MacOS/OmarchyRecovery"
@@ -346,12 +452,17 @@ fi
 echo "Staged app:      $STAGED_APP"
 
 if [ "$MODE" = "gui" ]; then
-    # Back up existing <stub>/aura wrapper because GUI startup runs
-    # RecoveryActions.installCommand() pointing at the staged bundle.
+    # Back up existing <stub>/aura wrapper BEFORE launching GUI (fail closed if
+    # backup fails so we never risk losing the original <stub>/aura).
     AURA_ORIG_PATH="${STUB_VOL}/aura"
     if [ -f "$AURA_ORIG_PATH" ]; then
+        AURA_EXISTED_ORIG=1
         AURA_BACKUP="${TMP_ROOT}/aurora-go-orig-aura.$$"
-        cp "$AURA_ORIG_PATH" "$AURA_BACKUP" 2>/dev/null || AURA_BACKUP=""
+        if ! cp "$AURA_ORIG_PATH" "$AURA_BACKUP" || [ ! -f "$AURA_BACKUP" ]; then
+            echo "ERROR: failed to back up original $AURA_ORIG_PATH to $AURA_BACKUP; refusing to launch GUI." >&2
+            exit 1
+        fi
+        AURA_BACKUP_OK=1
     fi
     echo
     echo "[4/4] Launching staged experimental app GUI..."

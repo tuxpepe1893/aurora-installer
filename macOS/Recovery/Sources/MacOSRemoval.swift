@@ -636,7 +636,7 @@ enum MacOSRemoval {
     }
     let free = freedExtent(plan)
     lines.append(
-      "FREED: \(gb(free.size)) at byte offset \(free.offset). Aurora adds it to Linux on its next start (aurora-whole-disk claim)."
+      "FREED: \(gb(free.size)) at byte offset \(free.offset). Restart into Fedora Aurora and run Step 3 (bash /run/media/$USER/AURORA1TR/3-FINISH-IN-FEDORA.sh) to reclaim it."
     )
     return lines.joined(separator: "\n")
   }
@@ -797,9 +797,44 @@ enum MacOSRemoval {
           return "Dry run: macOS is gone. The removal record and EFI partition were left unchanged."
         }
         try publishClaim()
-        return "The interrupted removal of macOS is complete. Restart into Aurora."
+        return "The interrupted removal of macOS is complete. Restart into Fedora Aurora and run Step 3 (bash /run/media/$USER/AURORA1TR/3-FINISH-IN-FEDORA.sh)."
       }
     }
+  }
+
+  /// Validates that an ESP handoff receipt (`removed.json` or `claimed.json`)
+  /// still matches a completed removal journal before announcing Step 3 readiness.
+  static func verifyCompletedHandoffReceipt(
+    journal: [String: Any], removedRecord: [String: Any]?, claimedRecord: [String: Any]?
+  ) throws {
+    guard let expectedRemoved = (journal["removedPartitionUUID"] as? String)?.uppercased(),
+      let expectedESP = (journal["espUUID"] as? String)?.uppercased()
+    else {
+      throw MacOSRemovalRefusal(
+        message:
+          "The completed macOS removal journal is missing partition identity fields. Inspect the EFI partition and disk layout before rebooting."
+      )
+    }
+    if let removedRecord,
+      diskInteger(removedRecord["schema"]) == 1,
+      removedRecord["phase"] as? String == "removed",
+      (removedRecord["removedPartitionUUID"] as? String)?.uppercased() == expectedRemoved,
+      (removedRecord["espUUID"] as? String)?.uppercased() == expectedESP
+    {
+      return
+    }
+    if let claimedRecord,
+      let phase = claimedRecord["phase"] as? String,
+      ["claimed", "root-shrunk", "root-moved"].contains(phase),
+      (claimedRecord["removedPartitionUUID"] as? String)?.uppercased() == expectedRemoved,
+      (claimedRecord["espUUID"] as? String)?.uppercased() ?? expectedESP == expectedESP
+    {
+      return
+    }
+    throw MacOSRemovalRefusal(
+      message:
+        "macOS was already removed according to the local journal, but no matching aurora/whole-disk/removed.json or claimed.json receipt was found on the EFI partition. Do not assume Fedora is ready for Step 3; inspect the EFI partition and disk layout before rebooting."
+    )
   }
 
   /// What an existing journal means for this installation and this disk.

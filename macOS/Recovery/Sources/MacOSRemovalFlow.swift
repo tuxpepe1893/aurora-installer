@@ -111,10 +111,18 @@ final class MacOSRemovalFlow {
         switch outcome {
         case .success(let message):
           self.inform("macOS was removed", message)
+        case .failure(let error as MacOSRemovalIncompleteFailure):
+          InstallerLog.shared.append(
+            "Remove macOS incomplete: " + error.localizedDescription, level: .error)
+          self.inform("macOS removal incomplete — do not restart", error.localizedDescription)
         case .failure(let error):
+          let title =
+            FileManager.default.fileExists(atPath: RecoveryActions.wholeDiskJournal.path)
+            ? "macOS removal incomplete — do not restart"
+            : "macOS wasn’t removed"
           InstallerLog.shared.append(
             "Remove macOS failed: " + error.localizedDescription, level: .error)
-          self.inform("macOS wasn’t removed", error.localizedDescription)
+          self.inform(title, error.localizedDescription)
         }
       }
     }
