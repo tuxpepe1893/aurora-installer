@@ -49,6 +49,26 @@ USB_DIR="$(cd "$USB_DIR" && pwd)"
 
 SRC_TAR="${USB_DIR}/aurora-installer-src.tar.gz"
 APP_DST="${USB_DIR}/Aurora Installer.app"
+
+if [ "$(uname -s)" != "Darwin" ]; then
+    echo "ERROR: Please double-click this script from macOS (not Linux/Recovery)." >&2
+    exit 1
+fi
+
+ARCH="$(uname -m)"
+if [ "$ARCH" != "arm64" ]; then
+    echo "ERROR: Expected Apple Silicon (arm64), got '$ARCH'." >&2
+    if [ "$(sysctl -in hw.optional.arm64 2>/dev/null || echo 0)" = "1" ]; then
+        echo "       Re-run natively without Rosetta: arch -arm64 bash \"$0\"" >&2
+    fi
+    exit 1
+fi
+
+if [ ! -f "$SRC_TAR" ]; then
+    echo "ERROR: Missing source archive: $SRC_TAR" >&2
+    exit 1
+fi
+
 LOGS_DIR="${USB_DIR}/logs"
 mkdir -p "$LOGS_DIR" 2>/dev/null || true
 TS="$(date +%Y%m%d-%H%M%S 2>/dev/null || echo unknown)"
@@ -75,25 +95,6 @@ log_msg "================================================================"
 log_msg "USB directory: $USB_DIR"
 log_msg "Log file:      $LOG_FILE"
 log_msg ""
-
-if [ "$(uname -s)" != "Darwin" ]; then
-    echo "ERROR: Please double-click this script from macOS (not Linux/Recovery)." >&2
-    exit 1
-fi
-
-ARCH="$(uname -m)"
-if [ "$ARCH" != "arm64" ]; then
-    echo "ERROR: Expected Apple Silicon (arm64), got '$ARCH'." >&2
-    if [ "$(sysctl -in hw.optional.arm64 2>/dev/null || echo 0)" = "1" ]; then
-        echo "       Re-run natively without Rosetta: arch -arm64 bash \"$0\"" >&2
-    fi
-    exit 1
-fi
-
-if [ ! -f "$SRC_TAR" ]; then
-    echo "ERROR: Missing source archive: $SRC_TAR" >&2
-    exit 1
-fi
 
 # 1. Ensure Xcode Command Line Tools and Swift are installed and usable.
 if ! xcode-select -p >/dev/null 2>&1 || ! xcrun swift --version >/dev/null 2>&1; then

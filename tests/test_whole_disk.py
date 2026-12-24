@@ -3633,16 +3633,20 @@ class J715PrepareMacOSScript(unittest.TestCase):
 
     def test_syntax_help_and_no_shutdown_flag(self):
         subprocess.run(["bash", "-n", self.SCRIPT], check=True)
-        res = subprocess.run(["bash", self.SCRIPT, "--help"], capture_output=True, text=True)
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("--no-shutdown", res.stdout)
-        # On Linux, script cleanly refuses with non-Darwin error before touching anything.
-        res2 = subprocess.run(["bash", self.SCRIPT, "--no-shutdown"], capture_output=True, text=True)
-        self.assertEqual(res2.returncode, 1)
-        self.assertIn("macOS", res2.stderr)
-        # Unknown flag returns exit 2.
-        res3 = subprocess.run(["bash", self.SCRIPT, "--bogus"], capture_output=True, text=True)
-        self.assertEqual(res3.returncode, 2)
+        with tempfile.TemporaryDirectory() as d:
+            copy = os.path.join(d, "1-PREPARE-IN-MACOS.command")
+            shutil.copy2(self.SCRIPT, copy)
+            res = subprocess.run(["bash", copy, "--help"], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("--no-shutdown", res.stdout)
+            # On Linux, script cleanly refuses with non-Darwin error before creating logs/.
+            res2 = subprocess.run(["bash", copy, "--no-shutdown"], capture_output=True, text=True)
+            self.assertEqual(res2.returncode, 1)
+            self.assertIn("macOS", res2.stderr)
+            self.assertFalse(os.path.exists(os.path.join(d, "logs")))
+            # Unknown flag returns exit 2.
+            res3 = subprocess.run(["bash", copy, "--bogus"], capture_output=True, text=True)
+            self.assertEqual(res3.returncode, 2)
 
 
 class J715FedoraFinishAndAutoFinalizer(unittest.TestCase):
