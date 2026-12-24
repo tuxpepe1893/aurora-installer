@@ -3630,6 +3630,9 @@ exit 1
 
 class J715PrepareMacOSScript(unittest.TestCase):
     SCRIPT = os.path.join(HERE, "..", "tools", "whole-disk", "j715-prepare-macos.sh")
+    WORKFLOW = os.path.join(HERE, "..", ".github", "workflows",
+                            "build-experimental-whole-disk-recovery.yml")
+    RECOVERY_DIR = os.path.join(HERE, "..", "macOS", "Recovery")
 
     def test_syntax_help_and_no_shutdown_flag(self):
         subprocess.run(["bash", "-n", self.SCRIPT], check=True)
@@ -3647,6 +3650,269 @@ class J715PrepareMacOSScript(unittest.TestCase):
             # Unknown flag returns exit 2.
             res3 = subprocess.run(["bash", copy, "--bogus"], capture_output=True, text=True)
             self.assertEqual(res3.returncode, 2)
+
+    def test_recovery_installer_log_levels_and_build_config(self):
+        # Parse InstallerLogLevel cases directly from InstallerLog.swift so any
+        # invalid enum member (like .warning) is caught before reaching macOS.
+        log_swift = os.path.join(self.RECOVERY_DIR, "Sources", "InstallerLog.swift")
+        with open(log_swift, encoding="utf-8") as f:
+            log_src = f.read()
+        m = re.search(r"enum\s+InstallerLogLevel\b[^{]*\{(.*?)\n\}", log_src, re.S)
+        self.assertIsNotNone(m, "InstallerLogLevel enum not found")
+        valid_levels = set(re.findall(r"^\s*case\s+([A-Za-z_][A-Za-z0-9_]*)\b", m.group(1), re.M))
+        self.assertEqual(valid_levels, {"error", "progress", "debug"})
+
+        sources_dir = os.path.join(self.RECOVERY_DIR, "Sources")
+        for root, _, files in os.walk(sources_dir):
+            for fn in sorted(files):
+                if not fn.endswith(".swift"):
+                    continue
+                path = os.path.join(root, fn)
+                with open(path, encoding="utf-8") as f:
+                    src = f.read()
+                for match in re.finditer(r"\blevel\s*:\s*\.([A-Za-z_][A-Za-z0-9_]*)\b", src):
+                    case_name = match.group(1)
+                    self.assertIn(
+                        case_name, valid_levels,
+                        f"{os.path.relpath(path, sources_dir)} uses invalid InstallerLogLevel .{case_name}",
+                    )
+
+        # Both the USB builder script and the GitHub workflow must use --show-bin-path
+        # (macOS 26/27 swiftbuild outputs to .build/out/Products/Release, not .build/release)
+        # and strip xattrs before codesign.
+        for path in (self.SCRIPT, self.WORKFLOW):
+            with open(path, encoding="utf-8") as f:
+                txt = f.read()
+            self.assertIn("--show-bin-path", txt, path)
+            self.assertIn(".build/out/Products/Release/AuroraRecovery", txt, path)
+            self.assertIn("xattr -cr", txt, path)
+
+        # Embedded Info.plist must parse as valid Apple XML plist.
+        with open(self.SCRIPT, encoding="utf-8") as f:
+            script_txt = f.read()
+        pm = re.search(r"cat > \"\$APP/Contents/Info\.plist\" <<'PLIST'\n(.*?)\nPLIST", script_txt, re.S)
+        self.assertIsNotNone(pm, "embedded Info.plist not found")
+        plist = plistlib.loads(pm.group(1).encode("utf-8"))
+        self.assertEqual(plist["CFBundleExecutable"], "OmarchyRecovery")
+        self.assertEqual(plist["CFBundleIconFile"], "AuroraInstaller.icns")
+        self.assertEqual(plist["OmarchyRecoveryBuildMode"], "recovery")
+
+    def _run_mock_macos_prepare(self, d, *, build_layout="swiftbuild", show_bin_path=True,
+                                extra_otool_lib=None):
+        import tarfile
+
+        usb = os.path.join(d, "AURORA1TR")
+        fakebin = os.path.join(d, "fakebin")
+        src_root = os.path.join(d, "src_stage", "aurora-installer")
+        os.makedirs(usb)
+        os.makedirs(fakebin)
+
+        # Populate minimal source tree matching j715-prepare-macos.sh expectations.
+        for rel, content in [
+            ("macOS/Recovery/Resources/AuroraLogo.png", b"PNG"),
+            ("macOS/Recovery/Resources/en.lproj/InfoPlist.strings", b'"CFBundleDisplayName" = "Aurora Installer";\n'),
+            ("macOS/Resources/DistributionLogos/omarchy.png", b"PNG"),
+            ("macOS/Resources/DistributionLogos/fedora.png", b"PNG"),
+            ("macOS/Packaging/AuroraInstaller.icns", b"ICNS"),
+            ("macOS/Recovery/Sources/MacOSRemoval.swift", b"import Foundation\n"),
+            ("macOS/Recovery/Sources/InstallBootMode.swift", b"enum BootMode {}\n"),
+            ("macOS/Recovery/Sources/MacOSRemovalFeature.swift", b"enum MacOSRemovalFeature {}\n"),
+            ("macOS/Recovery/Tests/MacOSRemovalCheck.swift", b"import Foundation\n"),
+            ("macOS/Recovery/Tests/BundleLookupCheck.m", b"int main(void){return 0;}\n"),
+            ("macOS/Recovery/test-all.sh", b"#!/bin/bash\nmkdir -p \"$1\"\necho 'PASS mock test-all'\n"),
+        ]:
+            full = os.path.join(src_root, rel)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "wb") as f:
+                f.write(content)
+        os.chmod(os.path.join(src_root, "macOS/Recovery/test-all.sh"), 0o755)
+
+        tar_path = os.path.join(usb, "aurora-installer-src.tar.gz")
+        with tarfile.open(tar_path, "w:gz") as tf:
+            tf.add(src_root, arcname="aurora-installer")
+
+        script_copy = os.path.join(usb, "1-PREPARE-IN-MACOS.command")
+        shutil.copy2(self.SCRIPT, script_copy)
+        os.chmod(script_copy, 0o755)
+
+        trace_log = os.path.join(d, "trace.log")
+
+        def write_stub(name, body):
+            p = os.path.join(fakebin, name)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(body)
+            os.chmod(p, 0o755)
+
+        write_stub("uname", """#!/bin/sh
+case "$1" in
+  -s) echo Darwin ;;
+  -m) echo arm64 ;;
+  *) echo Darwin ;;
+esac
+""")
+        write_stub("sw_vers", """#!/bin/sh
+case "$1" in
+  -productVersion) echo 27.3.1 ;;
+  -buildVersion) echo 26C57 ;;
+  *) echo macOS ;;
+esac
+""")
+        write_stub("xcode-select", "#!/bin/sh\necho /Library/Developer/CommandLineTools\n")
+        write_stub("xattr", f"#!/bin/sh\necho \"xattr $*\" >> {trace_log!r}\nexit 0\n")
+        write_stub("codesign", f"""#!/bin/sh
+echo "codesign $*" >> {trace_log!r}
+for last in "$@"; do :; done
+case "$*" in
+  *--force*)
+    mkdir -p "$last/Contents/_CodeSignature"
+    echo '<plist/>' > "$last/Contents/_CodeSignature/CodeResources"
+    ;;
+  *--verify*)
+    [ -f "$last/Contents/_CodeSignature/CodeResources" ] || exit 1
+    ;;
+esac
+exit 0
+""")
+        real_cp = shutil.which("cp")
+        write_stub("cp", f"""#!{sys.executable}
+import os, subprocess, sys
+args = sys.argv[1:]
+with open({trace_log!r}, "a") as t:
+    t.write("cp COPYFILE_DISABLE=" + os.environ.get("COPYFILE_DISABLE", "") + " " + " ".join(args) + "\\n")
+filtered = [a for a in args if a != "-X"]
+sys.exit(subprocess.call([{real_cp!r}] + filtered))
+""")
+        write_stub("nvram", "#!/bin/sh\necho 'boot-args\t'\n")
+        write_stub("system_profiler", "#!/bin/sh\necho '      Activation Lock Status: Disabled'\n")
+
+        otool_lines = [
+            "/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1351.0.0)",
+            "/usr/lib/swift/libswiftCore.dylib (compatibility version 1.0.0, current version 6.3.0)",
+            "/usr/lib/swift/libswiftDarwin.dylib (compatibility version 1.0.0, current version 6.3.0)",
+            "/usr/lib/swift/libswift_Concurrency.dylib (compatibility version 1.0.0, current version 6.3.0)",
+            "/usr/lib/swift/libswiftObservation.dylib (compatibility version 1.0.0, current version 6.3.0, weak)",
+        ]
+        if extra_otool_lib:
+            otool_lines.append(
+                f"/usr/lib/swift/{extra_otool_lib} (compatibility version 1.0.0, current version 6.3.0)"
+            )
+        otool_text = "\n".join(otool_lines)
+
+        rel_bin_dir = (
+            ".build/out/Products/Release"
+            if build_layout == "swiftbuild"
+            else ".build/release"
+        )
+        write_stub("xcrun", f"""#!{sys.executable}
+import os, sys
+args = sys.argv[1:]
+with open({trace_log!r}, "a") as t:
+    t.write("xcrun " + " ".join(args) + "\\n")
+if not args:
+    sys.exit(1)
+tool = args[0]
+rest = args[1:]
+if tool == "swift":
+    if rest == ["--version"]:
+        print("swift-driver version: 1.127.14.1 Apple Swift version 6.3 (swiftlang-6.3.0)")
+        print("Target: arm64-apple-macosx27.3")
+        sys.exit(0)
+    if rest and rest[0] == "build":
+        pkg = rest[rest.index("--package-path") + 1]
+        out_dir = os.path.join(pkg, {rel_bin_dir!r})
+        if "--show-bin-path" in rest:
+            if {bool(show_bin_path)!r}:
+                print(out_dir)
+                sys.exit(0)
+            sys.exit(1)
+        os.makedirs(out_dir, exist_ok=True)
+        bin_path = os.path.join(out_dir, "AuroraRecovery")
+        with open(bin_path, "w") as f:
+            f.write("#!/bin/sh\\n")
+            f.write("# accept-recovery-lockout-risk accept-missing-recovery-key remove-macos\\n")
+            f.write('if [ "$1" = "--build-mode" ]; then echo recovery; exit 0; fi\\n')
+            f.write("exit 0\\n")
+        os.chmod(bin_path, 0o755)
+        sys.exit(0)
+elif tool == "swiftc":
+    out = rest[rest.index("-o") + 1]
+    with open(out, "w") as f:
+        f.write("#!/bin/sh\\necho 'PASS mock swiftc check'\\n")
+    os.chmod(out, 0o755)
+    sys.exit(0)
+elif tool == "otool":
+    print({otool_text!r})
+    sys.exit(0)
+elif tool == "strings":
+    with open(rest[-1], "r", encoding="utf-8", errors="ignore") as f:
+        sys.stdout.write(f.read())
+    sys.exit(0)
+elif tool == "clang":
+    out = rest[rest.index("-o") + 1]
+    with open(out, "w") as f:
+        f.write("#!/bin/sh\\necho 'PASS mock bundle-lookup-check'\\n")
+    os.chmod(out, 0o755)
+    sys.exit(0)
+sys.exit(1)
+""")
+
+        env = {
+            **os.environ,
+            "PATH": fakebin + ":" + os.environ.get("PATH", ""),
+            "TMPDIR": d,
+        }
+        res = subprocess.run(
+            ["bash", script_copy, "--no-shutdown"],
+            env=env, capture_output=True, text=True,
+        )
+        logs = sorted(os.listdir(os.path.join(usb, "logs")))
+        log_text = ""
+        if logs:
+            with open(os.path.join(usb, "logs", logs[-1]), encoding="utf-8") as f:
+                log_text = f.read()
+        with open(trace_log, encoding="utf-8") as f:
+            trace = f.read()
+        return res, usb, log_text, trace
+
+    def test_macos27_swiftbuild_end_to_end_and_usb_install(self):
+        with tempfile.TemporaryDirectory() as d:
+            res, usb, log_text, trace = self._run_mock_macos_prepare(
+                d, build_layout="swiftbuild", show_bin_path=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            app_dst = os.path.join(usb, "Aurora Installer.app")
+            self.assertTrue(os.path.isfile(os.path.join(app_dst, "Contents", "MacOS", "OmarchyRecovery")))
+            self.assertTrue(os.path.isfile(os.path.join(app_dst, "Contents", "Info.plist")))
+            self.assertTrue(os.path.isfile(os.path.join(app_dst, "Contents", "_CodeSignature", "CodeResources")))
+            # xattr -cr must precede codesign --force, and cp -X -R must run with COPYFILE_DISABLE=1.
+            self.assertIn("xattr -cr", trace)
+            self.assertLess(trace.index("xattr -cr"), trace.index("codesign --force"))
+            self.assertIn("cp COPYFILE_DISABLE=1 -X -R", trace)
+            # Log must record macOS 27.3.1 toolchain, swiftbuild binary path, and otool -L.
+            self.assertIn("macOS version: 27.3.1 (26C57) arm64", log_text)
+            self.assertIn("Swift version: swift-driver version:", log_text)
+            self.assertIn(".build/out/Products/Release/AuroraRecovery", log_text)
+            self.assertIn("--- otool -L OmarchyRecovery ---", log_text)
+
+    def test_macos_builder_fallback_path_and_failure_diagnostics(self):
+        # Fallback to .build/release/AuroraRecovery when --show-bin-path fails.
+        with tempfile.TemporaryDirectory() as d:
+            res, usb, log_text, _ = self._run_mock_macos_prepare(
+                d, build_layout="native", show_bin_path=False)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn(".build/release/AuroraRecovery", log_text)
+            self.assertTrue(os.path.isfile(
+                os.path.join(usb, "Aurora Installer.app", "Contents", "MacOS", "OmarchyRecovery")))
+
+        # Forbidden non-weak Swift dylib must fail and persist full diagnostics into USB log.
+        with tempfile.TemporaryDirectory() as d:
+            res, usb, log_text, _ = self._run_mock_macos_prepare(
+                d, build_layout="swiftbuild", show_bin_path=True,
+                extra_otool_lib="libswiftAppKit.dylib")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("libswiftAppKit.dylib", res.stderr)
+            self.assertIn("libswiftAppKit.dylib", log_text)
+            self.assertIn("ERROR: Step 1 failed", log_text)
+            self.assertFalse(os.path.exists(os.path.join(usb, "Aurora Installer.app")))
 
 
 class J715FedoraFinishAndAutoFinalizer(unittest.TestCase):

@@ -398,7 +398,7 @@ extension RecoveryActions {
     if review.waivedMissingRecoveryKey {
       InstallerLog.shared.append(
         "Remove macOS: waiving missing PersonalRecovery/iCloudRecovery key check under explicit opt-in (--accept-missing-recovery-key).",
-        level: .warning)
+        level: .progress)
     }
     if MacOSRemoval.isEnabled || options.acceptRecoveryLockoutRisk {
       print(MacOSRemoval.experimentalWarning + "\n")

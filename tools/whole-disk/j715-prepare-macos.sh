@@ -10,6 +10,7 @@
 
 set -euo pipefail
 export LC_ALL=C
+export COPYFILE_DISABLE=1
 
 NO_SHUTDOWN=0
 
@@ -81,6 +82,18 @@ log_msg() {
     fi
 }
 
+log_err() {
+    printf '%s\n' "$*" >&2
+    if [ -d "$LOGS_DIR" ] && [ -w "$LOGS_DIR" ]; then
+        printf '%s\n' "$*" >> "$LOG_FILE" 2>/dev/null || true
+    fi
+}
+
+die() {
+    log_err "ERROR: $*"
+    exit 1
+}
+
 run_logged() {
     if [ -d "$LOGS_DIR" ] && [ -w "$LOGS_DIR" ] && command -v tee >/dev/null 2>&1; then
         "$@" 2>&1 | tee -a "$LOG_FILE"
@@ -94,6 +107,9 @@ log_msg "  Step 1/3: J715 Automated macOS Builder -> AURORA1TR USB"
 log_msg "================================================================"
 log_msg "USB directory: $USB_DIR"
 log_msg "Log file:      $LOG_FILE"
+if command -v sw_vers >/dev/null 2>&1; then
+    log_msg "macOS version: $(sw_vers -productVersion 2>/dev/null || echo unknown) ($(sw_vers -buildVersion 2>/dev/null || echo unknown)) $ARCH"
+fi
 log_msg ""
 
 # 1. Ensure Xcode Command Line Tools and Swift are installed and usable.
@@ -105,13 +121,26 @@ if ! xcode-select -p >/dev/null 2>&1 || ! xcrun swift --version >/dev/null 2>&1;
     log_msg "license prompt if needed), then double-click 1-PREPARE-IN-MACOS.command again."
     exit 1
 fi
+log_msg "Developer dir: $(xcode-select -p 2>/dev/null || echo unknown)"
+log_msg "Swift version: $(xcrun swift --version 2>/dev/null | awk 'NR == 1 { line = $0 } END { print (line != "" ? line : "unknown") }' || echo unknown)"
+log_msg ""
 
 # 2. Extract source to a clean temp workspace.
 BASE_TMP="${TMPDIR:-/tmp}"
 BASE_TMP="${BASE_TMP%/}"
 [ -n "$BASE_TMP" ] || BASE_TMP="/tmp"
 WORK="$(mktemp -d "${BASE_TMP}/aurora-1tr-build.XXXXXX")"
-trap 'rm -rf "$WORK"' EXIT
+# shellcheck disable=SC2329  # invoked via trap
+cleanup_on_exit() {
+    local rc=$?
+    rm -rf "${WORK:-}" 2>/dev/null || true
+    if [ "$rc" -ne 0 ]; then
+        log_err ""
+        log_err "ERROR: Step 1 failed (exit $rc). Full log saved to: $LOG_FILE"
+        sync 2>/dev/null || true
+    fi
+}
+trap cleanup_on_exit EXIT
 
 log_msg "[1/5] Extracting source archive..."
 run_logged tar -xzf "$SRC_TAR" -C "$WORK"
@@ -149,19 +178,48 @@ cp "$MAC/Packaging/AuroraInstaller.icns" "$APP/Contents/Resources/AuroraInstalle
 cp "$MAC/Recovery/Resources/en.lproj/InfoPlist.strings" "$APP/Contents/Resources/en.lproj/InfoPlist.strings"
 
 BIN="$APP/Contents/MacOS/OmarchyRecovery"
-cp "$MAC/Recovery/.build/release/AuroraRecovery" "$BIN"
+# Resolve the built executable via --show-bin-path so both SwiftPM native
+# (.build/release) and macOS 26/27 swiftbuild (.build/out/Products/Release) work.
+BIN_DIR="$(xcrun swift build \
+    --package-path "$MAC/Recovery" \
+    --configuration release \
+    -Xswiftc -DAURORA_EXPERIMENTAL_WHOLE_DISK \
+    --show-bin-path 2>/dev/null | awk 'NF { line = $0 } END { print line }' || true)"
+BUILT_BIN=""
+if [ -n "$BIN_DIR" ] && [ -f "${BIN_DIR}/AuroraRecovery" ]; then
+    BUILT_BIN="${BIN_DIR}/AuroraRecovery"
+else
+    for cand in \
+        "$MAC/Recovery/.build/release/AuroraRecovery" \
+        "$MAC/Recovery/.build/out/Products/Release/AuroraRecovery" \
+        "$MAC/Recovery/.build/arm64-apple-macosx/release/AuroraRecovery"; do
+        if [ -f "$cand" ]; then
+            BUILT_BIN="$cand"
+            break
+        fi
+    done
+fi
+[ -n "$BUILT_BIN" ] && [ -f "$BUILT_BIN" ] || \
+    die "built AuroraRecovery binary not found (checked --show-bin-path '${BIN_DIR:-<empty>}' and .build fallback paths)"
+log_msg "Built binary:  $BUILT_BIN"
+cp "$BUILT_BIN" "$BIN"
 chmod 0755 "$BIN"
 
-[ "$("$BIN" --build-mode)" = "recovery" ] || {
-    echo "ERROR: built binary is not in recovery mode!" >&2
-    exit 1
-}
+[ "$("$BIN" --build-mode)" = "recovery" ] || \
+    die "built binary is not in recovery mode!"
 
 dependencies="$(xcrun otool -L "$BIN")"
+if [ -d "$LOGS_DIR" ] && [ -w "$LOGS_DIR" ]; then
+    {
+        printf '%s\n' "--- otool -L OmarchyRecovery ---"
+        printf '%s\n' "$dependencies"
+        printf '%s\n' "--- end otool -L ---"
+    } >> "$LOG_FILE" 2>/dev/null || true
+fi
 case "$dependencies" in
     *"/SwiftUI.framework/"*|*"/Combine.framework/"*|*"/CryptoKit.framework/"*|*"/CryptoTokenKit.framework/"*)
-        echo "ERROR: Recovery binary links a framework unavailable in older Recovery OS." >&2
-        exit 1
+        log_err "$dependencies"
+        die "Recovery binary links a framework unavailable in older Recovery OS."
         ;;
 esac
 while IFS= read -r lib; do
@@ -169,32 +227,27 @@ while IFS= read -r lib; do
     case "$lib" in
         libswiftCore.dylib|libswiftDarwin.dylib|libswiftDispatch.dylib|libswiftObjectiveC.dylib|libswift_Concurrency.dylib) ;;
         *)
-            echo "ERROR: Recovery binary requires $lib, which older Recovery OS lacks." >&2
-            exit 1
+            log_err "$dependencies"
+            die "Recovery binary requires $lib, which older Recovery OS lacks."
             ;;
     esac
 done < <(printf '%s\n' "$dependencies" | awk '/\/usr\/lib\/swift\// && !/, weak\)/ { sub(/^.*\/usr\/lib\/swift\//, ""); sub(/[[:space:]].*$/, ""); print }')
 
 if grep -REn '^[[:space:]]*import[[:space:]]+(SwiftUI|Combine|CryptoKit|CryptoTokenKit)' "$MAC/Recovery/Sources"; then
-    echo "ERROR: Recovery sources import a framework unavailable in older Recovery OS." >&2
-    exit 1
+    die "Recovery sources import a framework unavailable in older Recovery OS."
 fi
 
 # Extract strings to a file before grepping so `grep -q` never triggers
 # SIGPIPE (exit 141) on `strings` under `set -o pipefail`.
-strings "$BIN" > "$WORK/bin.strings"
-grep -Fq 'accept-recovery-lockout-risk' "$WORK/bin.strings" || {
-    echo "ERROR: accept-recovery-lockout-risk flag missing from binary!" >&2
-    exit 1
-}
-grep -Fq 'accept-missing-recovery-key' "$WORK/bin.strings" || {
-    echo "ERROR: accept-missing-recovery-key flag missing from binary!" >&2
-    exit 1
-}
-grep -Fq 'remove-macos' "$WORK/bin.strings" || {
-    echo "ERROR: remove-macos command missing from binary!" >&2
-    exit 1
-}
+if ! xcrun strings "$BIN" > "$WORK/bin.strings" 2>/dev/null; then
+    strings "$BIN" > "$WORK/bin.strings"
+fi
+grep -Fq 'accept-recovery-lockout-risk' "$WORK/bin.strings" || \
+    die "accept-recovery-lockout-risk flag missing from binary!"
+grep -Fq 'accept-missing-recovery-key' "$WORK/bin.strings" || \
+    die "accept-missing-recovery-key flag missing from binary!"
+grep -Fq 'remove-macos' "$WORK/bin.strings" || \
+    die "remove-macos command missing from binary!"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -216,6 +269,11 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 PLIST
 
 chmod -R a+rX "$APP"
+# Strip macOS provenance/FinderInfo/quarantine xattrs before codesign so
+# codesign never fails with "resource fork, Finder information, or similar detritus".
+if command -v xattr >/dev/null 2>&1; then
+    xattr -cr "$APP" 2>/dev/null || true
+fi
 run_logged codesign --force --sign - "$APP"
 run_logged codesign --verify --deep --strict "$APP"
 
@@ -224,15 +282,18 @@ run_logged xcrun clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -f
 run_logged "$WORK/bundle-lookup-check" "$APP"
 
 # 6. Copy finished app to USB drive (omit extended attributes / AppleDouble
-#    files on FAT32 with macOS BSD `cp -X -R`).
+#    files on FAT32 with COPYFILE_DISABLE=1 and macOS BSD `cp -X -R`).
 log_msg "[5/5] Installing Aurora Installer.app onto USB ($USB_DIR)..."
 rm -rf "$APP_DST"
-cp -X -R "$APP" "$APP_DST"
-chmod 0755 "$APP_DST/Contents/MacOS/OmarchyRecovery"
-[ -f "$APP_DST/Contents/MacOS/OmarchyRecovery" ] || {
-    echo "ERROR: failed to install Aurora Installer.app onto USB!" >&2
-    exit 1
-}
+COPYFILE_DISABLE=1 cp -X -R "$APP" "$APP_DST"
+find "$APP_DST" -name '._*' -delete 2>/dev/null || true
+chmod 0755 "$APP_DST/Contents/MacOS/OmarchyRecovery" 2>/dev/null || true
+[ -f "$APP_DST/Contents/MacOS/OmarchyRecovery" ] || \
+    die "failed to install Aurora Installer.app binary onto USB!"
+[ -f "$APP_DST/Contents/Info.plist" ] || \
+    die "failed to install Aurora Installer.app Info.plist onto USB!"
+[ -f "$APP_DST/Contents/_CodeSignature/CodeResources" ] || \
+    die "failed to install Aurora Installer.app code signature onto USB!"
 sync
 
 log_msg ""

@@ -62,7 +62,30 @@ jobs:
           cp Recovery/Resources/en.lproj/InfoPlist.strings "$APP/Contents/Resources/en.lproj/InfoPlist.strings"
 
           BIN="$APP/Contents/MacOS/OmarchyRecovery"
-          cp Recovery/.build/release/AuroraRecovery "$BIN"
+          BIN_DIR="$(xcrun swift build \
+            --package-path Recovery \
+            --configuration release \
+            -Xswiftc -DAURORA_EXPERIMENTAL_WHOLE_DISK \
+            --show-bin-path 2>/dev/null | awk 'NF { line = $0 } END { print line }' || true)"
+          BUILT_BIN=""
+          if [[ -n "$BIN_DIR" && -f "${BIN_DIR}/AuroraRecovery" ]]; then
+            BUILT_BIN="${BIN_DIR}/AuroraRecovery"
+          else
+            for cand in \
+              Recovery/.build/release/AuroraRecovery \
+              Recovery/.build/out/Products/Release/AuroraRecovery \
+              Recovery/.build/arm64-apple-macosx/release/AuroraRecovery; do
+              if [[ -f "$cand" ]]; then
+                BUILT_BIN="$cand"
+                break
+              fi
+            done
+          fi
+          [[ -n "$BUILT_BIN" && -f "$BUILT_BIN" ]] || {
+            echo "ERROR: built AuroraRecovery binary not found (checked --show-bin-path '${BIN_DIR:-<empty>}')" >&2
+            exit 1
+          }
+          cp "$BUILT_BIN" "$BIN"
           chmod 0755 "$BIN"
 
           file "$BIN"
@@ -119,6 +142,7 @@ jobs:
           </dict></plist>
           PLIST
           chmod -R a+rX "$APP"
+          xattr -cr "$APP" 2>/dev/null || true
           codesign --force --sign - "$APP"
           codesign --verify --deep --strict "$APP"
 
