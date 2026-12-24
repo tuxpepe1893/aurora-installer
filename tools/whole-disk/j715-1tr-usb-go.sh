@@ -54,16 +54,22 @@ LOCK_HELD=0
 RC_TMPFILE="${TMP_ROOT}/aurora-go-rc.$$"
 PF_TMP_LOG=""
 KEEP_PF_TMP_LOG=0
-DRYRUN_TMP_LOG="${TMP_ROOT}/aurora-go-dryrun.$$.log"
-KEEP_DRYRUN_TMP_LOG=0
+DRYRUN_TMP_0="${TMP_ROOT}/aurora-go-dryrun-initial.$$.log"
+DRYRUN_TMP_1="${TMP_ROOT}/aurora-go-dryrun-waived-1.$$.log"
+DRYRUN_TMP_2="${TMP_ROOT}/aurora-go-dryrun-waived-2.$$.log"
+KEEP_DRYRUN_0=0
+KEEP_DRYRUN_1=0
+KEEP_DRYRUN_2=0
 RUN_LOG_SAVED_PATH=""
+DRYRUN_INIT_SAVED_LOG=""
 DRYRUN_SAVED_LOG=""
 AURA_BACKUP=""
 AURA_BACKUP_OK=0
 AURA_EXISTED_ORIG=0
 AURA_ORIG_PATH=""
 GUI_LAUNCHED=0
-PRK_ONLY_BLOCK=0
+PRK_MISSING_BLOCK=0
+AL_UNVERIFIED_BLOCK=0
 CLEANUP_FAILED=0
 CLEANED_UP=0
 MOCK_MODE=0
@@ -199,8 +205,14 @@ cleanup() {
     if [ -n "$PF_TMP_LOG" ] && [ "$KEEP_PF_TMP_LOG" -eq 0 ]; then
         rm -f "$PF_TMP_LOG" 2>/dev/null || true
     fi
-    if [ -n "$DRYRUN_TMP_LOG" ] && [ "$KEEP_DRYRUN_TMP_LOG" -eq 0 ]; then
-        rm -f "$DRYRUN_TMP_LOG" 2>/dev/null || true
+    if [ -n "$DRYRUN_TMP_0" ] && [ "$KEEP_DRYRUN_0" -eq 0 ]; then
+        rm -f "$DRYRUN_TMP_0" 2>/dev/null || true
+    fi
+    if [ -n "$DRYRUN_TMP_1" ] && [ "$KEEP_DRYRUN_1" -eq 0 ]; then
+        rm -f "$DRYRUN_TMP_1" 2>/dev/null || true
+    fi
+    if [ -n "$DRYRUN_TMP_2" ] && [ "$KEEP_DRYRUN_2" -eq 0 ]; then
+        rm -f "$DRYRUN_TMP_2" 2>/dev/null || true
     fi
     # If GUI launch invoked RecoveryActions.installCommand(), it overwrote
     # <stub>/aura to point at Aurora-WholeDisk-Eval.app. Restore the original
@@ -337,14 +349,27 @@ run_logged() {
     return "$_rl_rc"
 }
 
-# Print a compact summary from the preflight log using shell builtins.
+# Print a compact summary from the preflight log using shell builtins,
+# skipping embedded diagnostic/OS log blocks between `--- begin ` and `--- end ` (P3-01).
 print_preflight_summary() {
     _pps_log="$1"
     _pps_line=""
+    _pps_in_block=0
     [ -r "$_pps_log" ] || { echo "(preflight log not readable: $_pps_log)"; return; }
     echo
     echo "=== Preflight Summary ($_pps_log) ==="
     while IFS= read -r _pps_line || [ -n "$_pps_line" ]; do
+        case "$_pps_line" in
+            "--- begin "*)
+                _pps_in_block=1
+                continue
+                ;;
+            "--- end "*)
+                _pps_in_block=0
+                continue
+                ;;
+        esac
+        [ "$_pps_in_block" -eq 0 ] || continue
         case "$_pps_line" in
             *"PASS"*|*"FAIL"*|*"WARN"*|*"ERROR"*|*"SKIP"*|*"SUMMARY"*|*"VolumeOwner"*|*"PersonalRecovery"*|*"iCloudRecovery"*|*"activation_lock"*|*"fmm-mobileme"*|*"RESULT:"*|*"STATUS:"*)
                 echo "  $_pps_line"
@@ -499,7 +524,9 @@ if [ ! -d "$LOGS_DIR" ]; then
 fi
 TS="$(ts_now)"
 PREFLIGHT_LOG="${LOGS_DIR}/preflight-${TS}-$$.log"
-DRYRUN_LOG="${LOGS_DIR}/dry-run-${TS}-$$.log"
+DRYRUN_LOG_INIT="${LOGS_DIR}/dry-run-initial-${TS}-$$.log"
+DRYRUN_LOG_W1="${LOGS_DIR}/dry-run-waived-1-${TS}-$$.log"
+DRYRUN_LOG_W2="${LOGS_DIR}/dry-run-waived-2-${TS}-$$.log"
 
 # 2. Auto-detect Aurora stub volume.
 echo "[1/4] Detecting internal Aurora stub volume..."
@@ -569,24 +596,48 @@ if [ "$PF_LOG_PARTIAL" -ne 0 ]; then
     exit 1
 fi
 
-# Stop early on hard non-#423 preflight failures (wrong 1TR, missing local
-# VolumeOwner for the configured account, Find My / Activation Lock ON, or a
-# truncated/incomplete preflight log). Only an explicit PRK-only block (exit 10
-# with positive PASS lines for all 3 mandatory gates) may proceed to the CLI
-# waiver flow.
-PRK_ONLY_BLOCK=0
+# Stop early on hard preflight failures (wrong 1TR, missing local VolumeOwner
+# for the configured account, Find My / Activation Lock ON or unreadable NVRAM,
+# or a truncated/incomplete preflight log). Only exit 10 with all hard gates
+# PASS and at least one explicit waivable condition (PRK missing and/or
+# /usr/sbin/system_profiler absent in 1TR with clean NVRAM) may proceed to CLI
+# waiver prompts.
+PRK_MISSING_BLOCK=0
+AL_UNVERIFIED_BLOCK=0
 if [ "$PREFLIGHT_RC" -ne 0 ]; then
+    _waivable_ok=0
     if [ "$PREFLIGHT_RC" -eq 10 ] && [ -r "$PF_ACTIVE_LOG" ] &&
        file_contains "$PF_ACTIVE_LOG" "Paired 1TR (bputil -d -v):             PASS" &&
        file_contains "$PF_ACTIVE_LOG" "Local APFS VolumeOwner:                PASS" &&
-       file_contains "$PF_ACTIVE_LOG" "Find My / Activation Lock off:         PASS" &&
-       file_contains "$PF_ACTIVE_LOG" "FileVault PRK / iCloudRecovery:        FAIL" &&
        ! file_contains "$PF_ACTIVE_LOG" "Paired 1TR (bputil -d -v):             FAIL" &&
        ! file_contains "$PF_ACTIVE_LOG" "Local APFS VolumeOwner:                FAIL" &&
        ! file_contains "$PF_ACTIVE_LOG" "Find My / Activation Lock off:         FAIL"; then
-        PRK_ONLY_BLOCK=1
+        _prk_valid=0
+        if file_contains "$PF_ACTIVE_LOG" "FileVault PRK / iCloudRecovery:        FAIL" &&
+           ! file_contains "$PF_ACTIVE_LOG" "FileVault PRK / iCloudRecovery:        PASS"; then
+            PRK_MISSING_BLOCK=1
+            _prk_valid=1
+        elif file_contains "$PF_ACTIVE_LOG" "FileVault PRK / iCloudRecovery:        PASS" &&
+             ! file_contains "$PF_ACTIVE_LOG" "FileVault PRK / iCloudRecovery:        FAIL"; then
+            PRK_MISSING_BLOCK=0
+            _prk_valid=1
+        fi
+        _fmm_valid=0
+        if file_contains "$PF_ACTIVE_LOG" "Find My / Activation Lock off:         WARN (NVRAM clean; system_profiler absent in 1TR)" &&
+           ! file_contains "$PF_ACTIVE_LOG" "Find My / Activation Lock off:         PASS"; then
+            AL_UNVERIFIED_BLOCK=1
+            _fmm_valid=1
+        elif file_contains "$PF_ACTIVE_LOG" "Find My / Activation Lock off:         PASS" &&
+             ! file_contains "$PF_ACTIVE_LOG" "Find My / Activation Lock off:         WARN"; then
+            AL_UNVERIFIED_BLOCK=0
+            _fmm_valid=1
+        fi
+        if [ "$_prk_valid" -eq 1 ] && [ "$_fmm_valid" -eq 1 ] &&
+           { [ "$PRK_MISSING_BLOCK" -eq 1 ] || [ "$AL_UNVERIFIED_BLOCK" -eq 1 ]; }; then
+            _waivable_ok=1
+        fi
     fi
-    if [ "$PRK_ONLY_BLOCK" -ne 1 ]; then
+    if [ "$_waivable_ok" -ne 1 ]; then
         echo >&2
         echo "ERROR: Preflight failed a mandatory safety gate (or preflight summary was incomplete/truncated; exit $PREFLIGHT_RC)." >&2
         echo "       Aborting safely before staging or deleting macOS. Review: $PF_ACTIVE_LOG" >&2
@@ -594,17 +645,32 @@ if [ "$PREFLIGHT_RC" -ne 0 ]; then
     fi
     if [ "$MODE" = "gui" ]; then
         echo >&2
-        echo "ERROR: All mandatory preflight gates PASSED, but FileVault PRK/iCloudRecovery is absent (#423)." >&2
-        echo "       GUI mode (--gui) cannot waive a missing FileVault recovery key (acceptMissingRecoveryKey=false)." >&2
-        echo "       To review the #423 lockout warning and opt in explicitly via CLI, run:" >&2
+        if [ "$PRK_MISSING_BLOCK" -eq 1 ] && [ "$AL_UNVERIFIED_BLOCK" -eq 1 ]; then
+            echo "ERROR: Mandatory preflight gates PASSED, but FileVault PRK/iCloudRecovery is absent (#423) AND /usr/sbin/system_profiler is absent in 1TR." >&2
+        elif [ "$PRK_MISSING_BLOCK" -eq 1 ]; then
+            echo "ERROR: All mandatory preflight gates PASSED, but FileVault PRK/iCloudRecovery is absent (#423)." >&2
+        else
+            echo "ERROR: Mandatory preflight gates PASSED, but /usr/sbin/system_profiler is absent in 1TR (NVRAM clean)." >&2
+        fi
+        echo "       GUI mode (--gui) cannot waive missing recovery key or unverified Activation Lock checks." >&2
+        echo "       To review warnings and opt in explicitly via CLI, run:" >&2
         echo "         sh /Volumes/AURORA1TR/go" >&2
         echo "         (or: sh /Volumes/AURORA1TR/2-RUN-IN-1TR.sh)" >&2
         echo "       Preflight log: $PF_ACTIVE_LOG" >&2
         exit "$PREFLIGHT_RC"
     fi
     echo
-    echo "NOTE: All mandatory preflight gates (Paired 1TR, Local VolumeOwner, Find My/Activation Lock) PASSED."
-    echo "      Only FileVault PRK/iCloudRecovery is absent (#423); proceeding to dry-run + explicit waiver prompt."
+    if [ "$PRK_MISSING_BLOCK" -eq 1 ] && [ "$AL_UNVERIFIED_BLOCK" -eq 1 ]; then
+        echo "NOTE: Mandatory preflight gates (Paired 1TR, Local VolumeOwner, NVRAM Find My check) PASSED."
+        echo "      Two waivable 1TR conditions apply: FileVault PRK/iCloudRecovery absent (#423)"
+        echo "      AND /usr/sbin/system_profiler absent in 1TR. Proceeding to dry-run + explicit CLI waiver prompts."
+    elif [ "$PRK_MISSING_BLOCK" -eq 1 ]; then
+        echo "NOTE: All mandatory preflight gates (Paired 1TR, Local VolumeOwner, Find My/Activation Lock) PASSED."
+        echo "      Only FileVault PRK/iCloudRecovery is absent (#423); proceeding to dry-run + explicit waiver prompt."
+    else
+        echo "NOTE: Mandatory preflight gates (Paired 1TR, Local VolumeOwner, NVRAM Find My check) PASSED."
+        echo "      /usr/sbin/system_profiler is absent in 1TR; proceeding to dry-run + explicit Activation Lock waiver prompt."
+    fi
 fi
 
 # 4. Stage experimental Aurora Installer.app onto the Aurora stub volume
@@ -654,7 +720,16 @@ if [ -e "$STAGED_APP" ]; then
     fi
 fi
 STAGED_BY_US=1
-if ! cp -R "$APP_SRC" "$STAGED_APP"; then
+_cp_stage_ok=0
+if COPYFILE_DISABLE=1 cp -X -R "$APP_SRC" "$STAGED_APP" 2>/dev/null; then
+    _cp_stage_ok=1
+else
+    rm -rf "$STAGED_APP" 2>/dev/null || true
+    if [ ! -e "$STAGED_APP" ] && COPYFILE_DISABLE=1 cp -R "$APP_SRC" "$STAGED_APP"; then
+        _cp_stage_ok=1
+    fi
+fi
+if [ "$_cp_stage_ok" -ne 1 ]; then
     echo "ERROR: failed to stage $APP_SRC -> $STAGED_APP" >&2
     rm -rf "$STAGED_APP" 2>/dev/null || true
     STAGED_APP=""
@@ -712,28 +787,55 @@ if [ "$MODE" = "gui" ]; then
     exit "$GUI_RC"
 fi
 
-# 5. Run dry-run first (always captures to per-invocation temp log and mirrors
-#    to USB logs/ when writable).
+# 5. Run dry-run first (always captures each attempt to a distinct per-attempt
+#    temp log and mirrors to a distinct USB log file so retries never overwrite
+#    initial dry-run evidence — P3-02). Waiver flags are passed as distinct
+#    POSIX argv tokens via `set --` (P2-05).
 echo
 echo "[4/4] Running remove-macos --dry-run..."
-EXTRA_ARGS=""
+WAIVE_MISSING_PRK=0
+WAIVE_UNVERIFIED_AL=0
 DRYRUN_RC=0
-run_logged "$DRYRUN_TMP_LOG" "$DRYRUN_LOG" \
-    "$STAGED_BIN" --aura-command remove-macos --dry-run --accept-recovery-lockout-risk || DRYRUN_RC=$?
-DRYRUN_SAVED_LOG="$RUN_LOG_SAVED_PATH"
+_dr_attempt=0
+_cur_dr_tmp="$DRYRUN_TMP_0"
+_cur_dr_usb="$DRYRUN_LOG_INIT"
 
-if [ "$DRYRUN_RC" -ne 0 ]; then
-    if [ -r "$DRYRUN_TMP_LOG" ] && {
-       file_contains "$DRYRUN_TMP_LOG" "FileVault recovery record" ||
-       file_contains "$DRYRUN_TMP_LOG" "recovery record" ||
-       file_contains "$DRYRUN_TMP_LOG" "PersonalRecovery" ||
-       file_contains "$DRYRUN_TMP_LOG" "iCloudRecovery" ||
-       file_contains "$DRYRUN_TMP_LOG" "recovery key" ||
-       file_contains "$DRYRUN_TMP_LOG" "accept-missing-recovery-key"; }; then
-        if [ "$PRK_ONLY_BLOCK" -ne 1 ]; then
-            [ -n "$DRYRUN_SAVED_LOG" ] && [ "$DRYRUN_SAVED_LOG" = "$DRYRUN_TMP_LOG" ] && KEEP_DRYRUN_TMP_LOG=1
+mark_keep_dryrun_tmp() {
+    case "$1" in
+        "$DRYRUN_TMP_0") KEEP_DRYRUN_0=1 ;;
+        "$DRYRUN_TMP_1") KEEP_DRYRUN_1=1 ;;
+        "$DRYRUN_TMP_2") KEEP_DRYRUN_2=1 ;;
+    esac
+}
+
+run_dryrun_attempt() {
+    _rda_tmp="$1"
+    _rda_usb="$2"
+    DRYRUN_RC=0
+    set -- "$STAGED_BIN" --aura-command remove-macos --dry-run --accept-recovery-lockout-risk
+    [ "$WAIVE_MISSING_PRK" -eq 1 ] && set -- "$@" --accept-missing-recovery-key
+    [ "$WAIVE_UNVERIFIED_AL" -eq 1 ] && set -- "$@" --accept-unverified-activation-lock
+    run_logged "$_rda_tmp" "$_rda_usb" "$@" || DRYRUN_RC=$?
+    DRYRUN_SAVED_LOG="$RUN_LOG_SAVED_PATH"
+    if [ -n "$DRYRUN_SAVED_LOG" ] && [ "$DRYRUN_SAVED_LOG" = "$_rda_tmp" ]; then
+        mark_keep_dryrun_tmp "$_rda_tmp"
+    fi
+}
+
+run_dryrun_attempt "$_cur_dr_tmp" "$_cur_dr_usb"
+DRYRUN_INIT_SAVED_LOG="$DRYRUN_SAVED_LOG"
+
+while [ "$DRYRUN_RC" -ne 0 ] && [ "$_dr_attempt" -lt 2 ]; do
+    if [ "$WAIVE_MISSING_PRK" -eq 0 ] && [ -r "$_cur_dr_tmp" ] && {
+       file_contains "$_cur_dr_tmp" "FileVault recovery record" ||
+       file_contains "$_cur_dr_tmp" "recovery record" ||
+       file_contains "$_cur_dr_tmp" "PersonalRecovery" ||
+       file_contains "$_cur_dr_tmp" "iCloudRecovery" ||
+       file_contains "$_cur_dr_tmp" "recovery key" ||
+       file_contains "$_cur_dr_tmp" "accept-missing-recovery-key"; }; then
+        if [ "$PRK_MISSING_BLOCK" -ne 1 ]; then
             echo >&2
-            echo "ERROR: Dry-run reported a missing FileVault recovery record, but preflight did NOT return the expected PRK-only status (exit $PREFLIGHT_RC)." >&2
+            echo "ERROR: Dry-run reported a missing FileVault recovery record, but preflight did NOT report a waivable PRK-missing status (exit $PREFLIGHT_RC)." >&2
             echo "       Refusing waiver retry on conflicting diagnostics; inspect preflight ($PF_ACTIVE_LOG) and dry-run (${DRYRUN_SAVED_LOG:-<unavailable>})." >&2
             exit "$DRYRUN_RC"
         fi
@@ -747,34 +849,66 @@ if [ "$DRYRUN_RC" -ne 0 ]; then
         echo "second Mac."
         echo
         if ask_yes_no "Retry dry-run WITH --accept-missing-recovery-key?"; then
-            EXTRA_ARGS="--accept-missing-recovery-key"
-            DRYRUN_RC=0
-            run_logged "$DRYRUN_TMP_LOG" "$DRYRUN_LOG" \
-                "$STAGED_BIN" --aura-command remove-macos --dry-run \
-                --accept-recovery-lockout-risk --accept-missing-recovery-key || DRYRUN_RC=$?
-            DRYRUN_SAVED_LOG="$RUN_LOG_SAVED_PATH"
+            WAIVE_MISSING_PRK=1
         else
-            [ -n "$DRYRUN_SAVED_LOG" ] && [ "$DRYRUN_SAVED_LOG" = "$DRYRUN_TMP_LOG" ] && KEEP_DRYRUN_TMP_LOG=1
             echo "Aborted safely. This dry run made no changes. Log: ${DRYRUN_SAVED_LOG:-<unavailable>}"
             exit "$DRYRUN_RC"
         fi
+    elif [ "$WAIVE_UNVERIFIED_AL" -eq 0 ] && [ -r "$_cur_dr_tmp" ] && {
+         file_contains "$_cur_dr_tmp" "accept-unverified-activation-lock" ||
+         file_contains "$_cur_dr_tmp" "system_profiler is absent"; }; then
+        if [ "$AL_UNVERIFIED_BLOCK" -ne 1 ]; then
+            echo >&2
+            echo "ERROR: Dry-run reported absent /usr/sbin/system_profiler, but preflight did NOT confirm clean NVRAM + absent system_profiler (exit $PREFLIGHT_RC)." >&2
+            echo "       Refusing waiver retry on conflicting diagnostics; inspect preflight ($PF_ACTIVE_LOG) and dry-run (${DRYRUN_SAVED_LOG:-<unavailable>})." >&2
+            exit "$DRYRUN_RC"
+        fi
+        echo
+        echo "================================================================"
+        echo "  WARNING (Activation Lock Not Hardware-Verified in 1TR)"
+        echo "================================================================"
+        echo "/usr/sbin/system_profiler is absent in this 1TR Recovery image."
+        echo "NVRAM confirmed fmm-mobileme-token-FMM is absent, but Apple"
+        echo "silicon Activation Lock cannot always be detected from NVRAM alone."
+        echo "Only proceed if you already confirmed Find My Mac / Activation"
+        echo "Lock is OFF in macOS (System Settings -> iCloud -> Find My Mac)"
+        echo "or at icloud.com/find."
+        echo
+        if ask_yes_no "Confirm Activation Lock is OFF and retry dry-run WITH --accept-unverified-activation-lock?"; then
+            WAIVE_UNVERIFIED_AL=1
+        else
+            echo "Aborted safely. This dry run made no changes. Log: ${DRYRUN_SAVED_LOG:-<unavailable>}"
+            exit "$DRYRUN_RC"
+        fi
+    else
+        break
     fi
-fi
+
+    _dr_attempt=$((_dr_attempt + 1))
+    if [ "$_dr_attempt" -eq 1 ]; then
+        _cur_dr_tmp="$DRYRUN_TMP_1"
+        _cur_dr_usb="$DRYRUN_LOG_W1"
+    else
+        _cur_dr_tmp="$DRYRUN_TMP_2"
+        _cur_dr_usb="$DRYRUN_LOG_W2"
+    fi
+    run_dryrun_attempt "$_cur_dr_tmp" "$_cur_dr_usb"
+done
 
 if [ "$DRYRUN_RC" -ne 0 ]; then
-    [ -n "$DRYRUN_SAVED_LOG" ] && [ "$DRYRUN_SAVED_LOG" = "$DRYRUN_TMP_LOG" ] && KEEP_DRYRUN_TMP_LOG=1
     echo >&2
     echo "ERROR: dry-run failed (exit $DRYRUN_RC). This dry run made no changes; follow any recovery instructions above." >&2
     echo "       Review: ${DRYRUN_SAVED_LOG:-<unavailable>}" >&2
     exit "$DRYRUN_RC"
 fi
 
-[ -n "$DRYRUN_SAVED_LOG" ] && [ "$DRYRUN_SAVED_LOG" = "$DRYRUN_TMP_LOG" ] && KEEP_DRYRUN_TMP_LOG=1
-
 echo
 echo "Dry-run PASSED cleanly. Review the plan above before continuing."
 echo "Preflight log: $PF_ACTIVE_LOG"
 echo "Dry-run log:   ${DRYRUN_SAVED_LOG:-<unavailable>}"
+if [ -n "$DRYRUN_INIT_SAVED_LOG" ] && [ "$DRYRUN_INIT_SAVED_LOG" != "$DRYRUN_SAVED_LOG" ]; then
+    echo "Initial dry-run log: $DRYRUN_INIT_SAVED_LOG"
+fi
 echo "Note: live remove-macos runs directly on this terminal (not captured to USB logs/) for interactive password entry."
 echo
 if ! ask_yes_no "Proceed to remove macOS now?"; then
@@ -785,11 +919,10 @@ fi
 echo
 echo "Launching remove-macos (Swift will prompt for confirmation phrase + owner password)..."
 EXEC_RC=0
-if [ -n "$EXTRA_ARGS" ]; then
-    "$STAGED_BIN" --aura-command remove-macos --accept-recovery-lockout-risk "$EXTRA_ARGS" || EXEC_RC=$?
-else
-    "$STAGED_BIN" --aura-command remove-macos --accept-recovery-lockout-risk || EXEC_RC=$?
-fi
+set -- "$STAGED_BIN" --aura-command remove-macos --accept-recovery-lockout-risk
+[ "$WAIVE_MISSING_PRK" -eq 1 ] && set -- "$@" --accept-missing-recovery-key
+[ "$WAIVE_UNVERIFIED_AL" -eq 1 ] && set -- "$@" --accept-unverified-activation-lock
+"$@" || EXEC_RC=$?
 echo "remove-macos exited with status: $EXEC_RC"
 if [ "$EXEC_RC" -ne 0 ]; then
     exit "$EXEC_RC"

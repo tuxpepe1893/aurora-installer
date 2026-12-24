@@ -5,7 +5,7 @@
 # Automates the entire Fedora half after Step 2 (1TR `remove-macos`) deletes
 # macOS and writes `aurora/whole-disk/removed.json` to the ESP:
 #   1. Fail-closed pre-checks (refuses with zero mutations if macOS is still present)
-#   2. Safe swapfile teardown + temporary removal + Btrfs balance for ~27 GB margin
+#   2. Safe swapfile teardown + temporary removal + best-effort Btrfs balance for shrink headroom
 #   3. Exact read-only `aurora_whole_disk.py` (`v2_stage` + `crypt_problem`) & `plan`
 #      preflight verification (with automatic swapfile/fstab rollback on any failure!)
 #   4. Installs self-cleaning multi-boot handoff service (`aurora-j715-whole-disk-auto.service`)
@@ -287,6 +287,21 @@ if clm_exists:
     if (exp_esp and c_esp != exp_esp) or (exp_rem and c_part != exp_rem):
         print("INVALID_CLAIMED")
         sys.exit(0)
+    if c_phase == "claimed":
+        c_claimed_uuid = canon_uuid(clm_obj.get("claimedPartitionUUID"))
+        c_node = clm_obj.get("claimedNode")
+        c_size = clm_obj.get("claimedSize")
+        c_layout = clm_obj.get("layout")
+        if (not c_claimed_uuid
+                or c_claimed_uuid in (c_esp, c_part)
+                or not isinstance(c_node, str) or not c_node.startswith("/")
+                or len(c_node) <= 1 or "\x00" in c_node or "\n" in c_node or "\r" in c_node
+                or not pos_int(c_size)):
+            print("INVALID_CLAIMED")
+            sys.exit(0)
+        if c_layout is not None and c_layout not in {"one-root", "two-devices", "initramfs"}:
+            print("INVALID_CLAIMED")
+            sys.exit(0)
 
 if not rem_exists and not clm_exists:
     print("PRE_REMOVAL")
@@ -629,7 +644,17 @@ restore_swapfile() {
         log "ERROR: $swapfile is a symlink; refusing to modify or delete it."
         return 1
     fi
-    if ! grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
+    if [[ ! -r "$SWAPS_FILE" ]]; then
+        log "ERROR: Cannot read $SWAPS_FILE while restoring $swapfile."
+        return 1
+    fi
+    local init_swap_rc=0
+    grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null || init_swap_rc=$?
+    if (( init_swap_rc > 1 )); then
+        log "ERROR: Failed to inspect $SWAPS_FILE while restoring $swapfile (grep rc=$init_swap_rc)."
+        return 1
+    fi
+    if (( init_swap_rc == 1 )); then
         local created_by_us=0
         if [[ -e "$swapfile" ]]; then
             if ! verify_swapfile_valid "$swapfile" "$expected_bytes"; then
@@ -795,6 +820,33 @@ self_cleanup() {
     return 0
 }
 
+verify_boot2_protective_dropins() {
+    local f missing=0
+    for f in "$GROWFS_ROOT_DROPIN" "$GROWFS_AT_DROPIN" "$SYSCTL_DROPIN" "$WATCHDOG_DROPIN"; do
+        if [[ ! -f "$f" || -L "$f" || ! -s "$f" ]]; then
+            log "ERROR: Protective Boot 2 drop-in missing or invalid: $f"
+            missing=1
+        fi
+    done
+    if (( missing != 0 )); then
+        return 1
+    fi
+    if ! grep -Fq "ConditionPathExists=!${STATE_DIR}/state.env" "$GROWFS_ROOT_DROPIN" 2>/dev/null || \
+       ! grep -Fq "ConditionPathExists=!${STATE_DIR}/state.env" "$GROWFS_AT_DROPIN" 2>/dev/null || \
+       ! grep -Eq '^[[:space:]]*kernel\.hung_task_panic[[:space:]]*=[[:space:]]*0[[:space:]]*$' "$SYSCTL_DROPIN" 2>/dev/null || \
+       ! grep -Eq '^[[:space:]]*RuntimeWatchdogSec[[:space:]]*=[[:space:]]*0[[:space:]]*$' "$WATCHDOG_DROPIN" 2>/dev/null; then
+        log "ERROR: Protective Boot 2 drop-in content check failed."
+        return 1
+    fi
+    local cur_hung=""
+    cur_hung="$(read_sysctl_int kernel.hung_task_panic || true)"
+    if [[ "$cur_hung" != "0" ]]; then
+        log "ERROR: Live kernel.hung_task_panic='${cur_hung:-unreadable}' is not 0 before Boot 2 reboot (check $SYSCTL_DROPIN ordering)."
+        return 1
+    fi
+    return 0
+}
+
 main() {
     acquire_lock
 
@@ -842,9 +894,17 @@ main() {
 
     # Branch A: Boot 1 finished moving & shrinking Btrfs -> reboot once into Boot 2 encrypted move.
     if [[ "$esp_state" == "ROOT_SHRUNK" && "$move_active" == "inactive" && "$move_result" == "success" && "$claim_active" == "inactive" && "$claim_result" == "success" && "$grow_active" == "inactive" && "$grow_result" == "success" ]]; then
+        # P2-03: Verify protective Boot 2 drop-ins (growfs defer, hung_task_panic=0,
+        # RuntimeWatchdogSec=0) are intact BEFORE rebooting into Boot 2's FIFREEZE copy.
+        if ! verify_boot2_protective_dropins; then
+            log "ERROR: Protective Boot 2 drop-ins are missing or invalid; refusing automatic reboot into Boot 2."
+            dump_diagnostics
+            mirror_log_to_usb
+            exit 1
+        fi
         local counter_file="$STATE_DIR/shrunk-reboot-count"
         local count=0
-        if [[ -e "$counter_file" ]]; then
+        if [[ -e "$counter_file" || -L "$counter_file" ]]; then
             if [[ ! -f "$counter_file" || -L "$counter_file" ]]; then
                 log "ERROR: Anti-loop counter $counter_file is not a regular file; refusing automatic reboot."
                 dump_diagnostics
@@ -1322,6 +1382,21 @@ if clm_exists:
     if (exp_esp and c_esp != exp_esp) or (exp_rem and c_part != exp_rem):
         print("INVALID_CLAIMED")
         sys.exit(0)
+    if c_phase == "claimed":
+        c_claimed_uuid = canon_uuid(clm_obj.get("claimedPartitionUUID"))
+        c_node = clm_obj.get("claimedNode")
+        c_size = clm_obj.get("claimedSize")
+        c_layout = clm_obj.get("layout")
+        if (not c_claimed_uuid
+                or c_claimed_uuid in (c_esp, c_part)
+                or not isinstance(c_node, str) or not c_node.startswith("/")
+                or len(c_node) <= 1 or "\x00" in c_node or "\n" in c_node or "\r" in c_node
+                or not pos_int(c_size)):
+            print("INVALID_CLAIMED")
+            sys.exit(0)
+        if c_layout is not None and c_layout not in {"one-root", "two-devices", "initramfs"}:
+            print("INVALID_CLAIMED")
+            sys.exit(0)
 
 if not rem_exists and not clm_exists:
     print("PRE_REMOVAL")
@@ -1566,7 +1641,10 @@ root_swap_entries() {
             root_src="$(realpath "$root_src" 2>/dev/null || printf '%s' "$root_src")"
         fi
     fi
-    [[ -r "$SWAPS_FILE" ]] || return 0
+    if [[ ! -r "$SWAPS_FILE" ]]; then
+        echo "ERROR: Cannot read swap inventory ($SWAPS_FILE)." >&2
+        return 1
+    fi
     while IFS= read -r line; do
         [[ "$line" == Filename* || -z "$line" ]] && continue
         path="${line%%[[:space:]]*}"
@@ -1636,9 +1714,12 @@ show_status() {
             echo "fstab swap:      not listed"
         fi
     fi
-    local active_swaps
-    active_swaps="$(root_swap_entries | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
-    echo "Active root swap: ${active_swaps:-none}"
+    local active_swaps=""
+    if active_swaps="$(root_swap_entries 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//')"; then
+        echo "Active root swap: ${active_swaps:-none}"
+    else
+        echo "Active root swap: unknown ($SWAPS_FILE unreadable)"
+    fi
     local auto_state="none"
     if [[ -d "$STATE_DIR" && ( ! -r "$STATE_DIR" || ! -x "$STATE_DIR" ) ]]; then
         auto_state="unreadable without root (run with sudo to inspect $STATE_DIR)"
@@ -1887,7 +1968,17 @@ restore_swap_explicit() {
             return 1
         fi
         # 1. Verify/recreate swapfile and probe activation via swapon FIRST before editing /etc/fstab.
-        if ! grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
+        if [[ ! -r "$SWAPS_FILE" ]]; then
+            log "ERROR: Cannot read $SWAPS_FILE while restoring $SWAPFILE."
+            return 1
+        fi
+        local exp_swap_rc=0
+        grep -Eq "^${swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null || exp_swap_rc=$?
+        if (( exp_swap_rc > 1 )); then
+            log "ERROR: Failed to inspect $SWAPS_FILE while restoring $SWAPFILE (grep rc=$exp_swap_rc)."
+            return 1
+        fi
+        if (( exp_swap_rc == 1 )); then
             if [[ -e "$SWAPFILE" ]] && ! verify_swapfile_valid "$SWAPFILE" "$expected_bytes"; then
                 if (( swap_owned_by_step3 == 1 )); then
                     log "WARNING: Existing inactive swapfile $SWAPFILE is incomplete or invalid; removing and recreating..."
@@ -2206,7 +2297,12 @@ if [[ "$MODE" == "dry-run" ]]; then
     echo "Dry-run: valid removed.json detected at $ESP/aurora/whole-disk/removed.json."
     # Only the managed SWAPFILE may be active on root during dry-run; any OTHER
     # active root swapfile is a genuine blocker that Step 3 would refuse!
-    other_root_swaps="$(root_swap_entries | awk -v managed="$SWAPFILE" '$0 != "" && $0 != managed')"
+    all_root_swaps=""
+    if ! all_root_swaps="$(root_swap_entries)"; then
+        echo "Dry-run FAILED: could not inspect active swaps ($SWAPS_FILE)." >&2
+        exit 1
+    fi
+    other_root_swaps="$(awk -v managed="$SWAPFILE" '$0 != "" && $0 != managed' <<< "$all_root_swaps")"
     if [[ -n "$other_root_swaps" ]]; then
         echo "Dry-run FAILED: unmanaged active swap on root filesystem ($ROOT_MNT): $other_root_swaps" >&2
         exit 2
@@ -2397,6 +2493,10 @@ rollback_on_exit() {
                 log "ERROR: Rollback refused because $SWAPFILE is a symlink!"
                 rb_swap_ready=0
                 rb_errors=1
+            elif [[ ! -r "$SWAPS_FILE" ]]; then
+                log "ERROR: Rollback cannot read $SWAPS_FILE to inspect $SWAPFILE!"
+                rb_swap_ready=0
+                rb_errors=1
             elif ! grep -Eq "^${rb_swap_ere}[[:space:]]" "$SWAPS_FILE" 2>/dev/null; then
                 if [[ -e "$SWAPFILE" ]] && ! verify_swapfile_valid "$SWAPFILE" "$SWAP_SIZE_BYTES"; then
                     if (( SWAP_WAS_REMOVED == 1 )); then
@@ -2534,8 +2634,17 @@ if [[ -e "$FSTAB" ]]; then
         SWAP_HAD_FSTAB=1
     fi
 fi
-if [[ -r "$SWAPS_FILE" ]] && grep -Eq "^${SWAPFILE_ERE}[[:space:]]" "$SWAPS_FILE"; then
+if [[ ! -r "$SWAPS_FILE" ]]; then
+    log "ERROR: Cannot read $SWAPS_FILE to inspect active swap state; aborting before any mutation."
+    exit 1
+fi
+_init_sw_rc=0
+grep -Eq "^${SWAPFILE_ERE}[[:space:]]" "$SWAPS_FILE" 2>/dev/null || _init_sw_rc=$?
+if (( _init_sw_rc == 0 )); then
     SWAP_WAS_ACTIVE=1
+elif (( _init_sw_rc > 1 )); then
+    log "ERROR: Failed to inspect $SWAPS_FILE (grep rc=$_init_sw_rc); aborting before any mutation."
+    exit 1
 fi
 # Validate swapfile identity & ownership BEFORE arming or deleting (R4-04).
 if [[ -L "$SWAPFILE" ]]; then
@@ -2600,17 +2709,32 @@ systemctl daemon-reload
 
 # 2. Persist SWAP_WAS_REMOVED=1 durably BEFORE deleting swapfile & balancing Btrfs.
 if (( SWAP_EXISTED_ORIG == 1 )) && [[ -f "$SWAPFILE" && ! -L "$SWAPFILE" ]]; then
-    log "[2/5] Temporarily removing $SWAPFILE (${SWAP_SIZE_SPEC}) and balancing Btrfs for shrink headroom..."
+    log "[2/5] Temporarily removing $SWAPFILE (${SWAP_SIZE_SPEC}) and running best-effort Btrfs balance for shrink headroom..."
     SWAP_WAS_REMOVED=1
     write_state_env
     rm -f "$SWAPFILE"
-    btrfs balance start -dusage=50 "$ROOT_MNT" >> "$LOG_FILE" 2>&1 || true
+    bal_rc=0
+    btrfs balance start -dusage=50 "$ROOT_MNT" >> "$LOG_FILE" 2>&1 || bal_rc=$?
+    if (( bal_rc == 0 )); then
+        log "Btrfs data balance (-dusage=50) completed."
+    else
+        log "WARNING: Btrfs data balance (-dusage=50) exited $bal_rc (partial/skipped); proceeding to measured allocation check."
+    fi
 else
     log "[2/5] Swapfile $SWAPFILE not present; checking Btrfs usage..."
 fi
+if command -v btrfs >/dev/null 2>&1; then
+    {
+        echo "--- Post-preparation Btrfs usage ($ROOT_MNT) ---"
+        btrfs filesystem df "$ROOT_MNT" 2>&1 || true
+    } >> "$LOG_FILE" 2>&1
+fi
 
 # Verify no swap remains active on the root filesystem.
-REMAINING_ROOT_SWAP="$(root_swap_entries)"
+if ! REMAINING_ROOT_SWAP="$(root_swap_entries)"; then
+    log "ERROR: Cannot read $SWAPS_FILE to verify no active swap remains on $ROOT_MNT."
+    exit 1
+fi
 if [[ -n "$REMAINING_ROOT_SWAP" ]]; then
     log "ERROR: Active swap still resides on root filesystem ($ROOT_MNT): $REMAINING_ROOT_SWAP"
     log "       Turn off all swap on / before running Step 3."
@@ -2692,7 +2816,15 @@ cat > "$SYSCTL_DROPIN" <<'EOF'
 kernel.hung_task_panic = 0
 EOF
 chmod 0644 "$SYSCTL_DROPIN"
-sysctl -w kernel.hung_task_panic=0 >> "$LOG_FILE" 2>&1 || true
+if ! sysctl -w kernel.hung_task_panic=0 >> "$LOG_FILE" 2>&1; then
+    log "ERROR: Failed to apply live sysctl -w kernel.hung_task_panic=0; refusing to arm migration."
+    exit 1
+fi
+cur_hung_panic="$(read_sysctl_int kernel.hung_task_panic || true)"
+if [[ "$cur_hung_panic" != "0" ]]; then
+    log "ERROR: Live kernel.hung_task_panic='${cur_hung_panic:-unreadable}' is not 0 after override; refusing to arm migration."
+    exit 1
+fi
 
 CREATED_WATCHDOG_DROPIN=1
 cat > "$WATCHDOG_DROPIN" <<'EOF'

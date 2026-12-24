@@ -331,6 +331,8 @@ grep -Fq 'accept-recovery-lockout-risk' "$WORK/bin.strings" || \
     die "accept-recovery-lockout-risk flag missing from binary!"
 grep -Fq 'accept-missing-recovery-key' "$WORK/bin.strings" || \
     die "accept-missing-recovery-key flag missing from binary!"
+grep -Fq 'accept-unverified-activation-lock' "$WORK/bin.strings" || \
+    die "accept-unverified-activation-lock flag missing from binary!"
 grep -Fq 'remove-macos' "$WORK/bin.strings" || \
     die "remove-macos command missing from binary!"
 
@@ -449,6 +451,8 @@ log_msg ""
 log_msg "================================================================"
 log_msg "  CHECK: Find My Mac / Activation Lock"
 log_msg "================================================================"
+FMM_CLEAN=0
+AL_DISABLED=0
 FMM_RC=0
 FMM_NVRAM="$(nvram -p 2>/dev/null)" || FMM_RC=$?
 if [ "$FMM_RC" -ne 0 ] || [ -z "$FMM_NVRAM" ]; then
@@ -462,6 +466,7 @@ else
             log_msg "before deleting macOS!"
             ;;
         *)
+            FMM_CLEAN=1
             log_msg "OK: fmm-mobileme-token-FMM not present in NVRAM."
             ;;
     esac
@@ -473,7 +478,9 @@ if system_profiler SPHardwareDataType > "$WORK/hw.txt" 2>/dev/null; then
         AL_CHECKED=1
         log_msg "Activation Lock Status: $AL_STATUS"
         case "$AL_STATUS" in
-            Disabled|disabled) ;;
+            Disabled|disabled)
+                AL_DISABLED=1
+                ;;
             *)
                 log_msg "WARNING: Activation Lock is not Disabled! Turn off Find My Mac first!"
                 ;;
@@ -486,9 +493,20 @@ if [ "$AL_CHECKED" -eq 0 ]; then
 fi
 
 log_msg ""
-log_msg "================================================================"
-log_msg "  STEP 1 COMPLETE — READY FOR STEP 2 (PAIRED 1TR RECOVERY)"
-log_msg "================================================================"
+if [ "$FMM_CLEAN" -eq 1 ] && [ "$AL_DISABLED" -eq 1 ]; then
+    log_msg "================================================================"
+    log_msg "  STEP 1 COMPLETE — READY FOR STEP 2 (PAIRED 1TR RECOVERY)"
+    log_msg "================================================================"
+else
+    log_msg "================================================================"
+    log_msg "  STEP 1 BUILD COMPLETE — ACTION REQUIRED BEFORE STEP 2"
+    log_msg "================================================================"
+    log_msg "WARNING: Aurora Installer.app built and installed to USB, but Find My Mac /"
+    log_msg "         Activation Lock was NOT confirmed Disabled above!"
+    log_msg "         Turn OFF Find My Mac in System Settings -> [Your Name] -> iCloud"
+    log_msg "         -> Find My Mac (or at icloud.com/find) and confirm Activation Lock"
+    log_msg "         Status is Disabled BEFORE running Step 2 in 1TR."
+fi
 log_msg "Before shutting down:"
 log_msg "  - Confirm Find My Mac is OFF (System Settings -> iCloud -> Find My Mac)."
 log_msg "  - Confirm Aurora is the DEFAULT Startup Disk (System Settings -> General"

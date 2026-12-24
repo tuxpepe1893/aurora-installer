@@ -181,10 +181,29 @@ struct MacOSRemovalOptions: Equatable {
   /// FileVault record on the startup Data volume while keeping all other
   /// ownership, metadata, Activation Lock, and confirmation checks enforced.
   var acceptMissingRecoveryKey = false
+  /// Explicit CLI opt-in to proceed when `/usr/sbin/system_profiler` is genuinely
+  /// absent (`ENOENT`) in Recovery OS while NVRAM confirms `fmm-mobileme-token-FMM`
+  /// is absent. Never waives a dirty/unreadable NVRAM or a present/failing/enabled
+  /// `system_profiler`.
+  var acceptUnverifiedActivationLock = false
 }
 
 struct RecoveryReadinessResult: Equatable {
   let waivedMissingRecoveryKey: Bool
+}
+
+/// Observed state of `/usr/sbin/system_profiler SPHardwareDataType -xml`.
+enum HardwareActivationLockProbe {
+  /// `/usr/sbin/system_profiler` is genuinely absent (`ENOENT`) in this Recovery OS.
+  case profilerAbsent
+  /// `/usr/sbin/system_profiler` exists (or couldn't be stat'd), or failed/returned unusable output.
+  case unreadable
+  /// `/usr/sbin/system_profiler` ran and parsed into property list sections.
+  case profile([[String: Any]])
+}
+
+struct ActivationLockCheckResult: Equatable {
+  let waivedUnverifiedActivationLock: Bool
 }
 
 enum MacOSRemoval {
@@ -205,6 +224,13 @@ enum MacOSRemoval {
       Real-hardware tests showed that deleting macOS without a FileVault recovery key can leave paired 1TR (Options → Utilities → Terminal) locked at Recovery Assistant's "Your Mac has no volumes to recover." screen with only Erase Mac available, preventing future bputil/kmutil startup-security changes.
       System Recovery / DFU restore notice: if paired 1TR locks out, use Apple System Recovery (if available) or perform a DFU erase and restore from another Mac (Finder / Apple Configurator) or Linux (idevicerestore -e -R), which erases the Mac including Aurora.
     """
+  static let unverifiedActivationLockWarning =
+    """
+    WARNING — ACTIVATION LOCK NOT HARDWARE-VERIFIED IN RECOVERY:
+      /usr/sbin/system_profiler is absent in this Recovery environment, and --accept-unverified-activation-lock waived the hardware Activation Lock query.
+      NVRAM confirmed fmm-mobileme-token-FMM is absent, but Apple silicon Activation Lock cannot always be detected from NVRAM alone.
+      Confirm Find My Mac / Activation Lock is OFF in macOS (System Settings → Apple Account → iCloud → Find My Mac) or at icloud.com/find before removing macOS, or restoring this Mac later will require that Apple Account.
+    """
 
   static func requireEnabled(_ options: MacOSRemovalOptions = MacOSRemovalOptions()) throws {
     guard isEnabled || options.acceptRecoveryLockoutRisk else {
@@ -216,7 +242,7 @@ enum MacOSRemoval {
     -> (dryRun: Bool, options: MacOSRemovalOptions)
   {
     let usage =
-      "Usage: aura remove-macos [--dry-run] [--accept-recovery-lockout-risk] [--accept-missing-recovery-key]"
+      "Usage: aura remove-macos [--dry-run] [--accept-recovery-lockout-risk] [--accept-missing-recovery-key] [--accept-unverified-activation-lock]"
     var dryRun = false
     var options = MacOSRemovalOptions()
     for argument in arguments {
@@ -234,6 +260,11 @@ enum MacOSRemoval {
           throw MacOSRemovalRefusal(message: usage)
         }
         options.acceptMissingRecoveryKey = true
+      case "--accept-unverified-activation-lock":
+        guard !options.acceptUnverifiedActivationLock else {
+          throw MacOSRemovalRefusal(message: usage)
+        }
+        options.acceptUnverifiedActivationLock = true
       default:
         throw MacOSRemovalRefusal(message: usage)
       }
@@ -671,6 +702,50 @@ enum MacOSRemoval {
       }
     }
     return !explicitlyDisabled
+  }
+
+  /// Enforces Activation Lock / Find My safety for macOS removal.
+  /// - NVRAM `fmm-mobileme-token-FMM` always blocks (never waivable).
+  /// - A present `/usr/sbin/system_profiler` (`.profile` or `.unreadable`)
+  ///   always fails closed unless every hardware item explicitly reports
+  ///   `activation_lock_disabled` (never waivable).
+  /// - Genuine absence of `/usr/sbin/system_profiler` (`.profilerAbsent`)
+  ///   refuses unless `acceptUnverifiedActivationLock` is explicitly true.
+  @discardableResult
+  static func requireActivationLockOff(
+    nvram: [String: Any],
+    hardwareProbe: HardwareActivationLockProbe,
+    acceptUnverifiedActivationLock: Bool = false
+  ) throws -> ActivationLockCheckResult {
+    guard !findMyOn(nvram: nvram) else {
+      throw MacOSRemovalRefusal(
+        message:
+          "Find My is on for this Mac. Turn it off in macOS (System Settings → your name → iCloud → Find My Mac) or remove this Mac at icloud.com/find first: once macOS is gone, restoring this Mac would need that Apple Account. macOS was not removed."
+      )
+    }
+    switch hardwareProbe {
+    case .profile(let hardwareProfile):
+      guard !activationLockBlocked(nvram: nvram, hardwareProfile: hardwareProfile) else {
+        throw MacOSRemovalRefusal(
+          message:
+            "Find My / Activation Lock is enabled or could not be confirmed disabled on this Mac. Turn it off in macOS (System Settings → your name → iCloud → Find My Mac) or remove this Mac at icloud.com/find first: once macOS is gone, restoring this Mac would need that Apple Account. macOS was not removed."
+        )
+      }
+      return ActivationLockCheckResult(waivedUnverifiedActivationLock: false)
+    case .unreadable:
+      throw MacOSRemovalRefusal(
+        message:
+          "This Mac’s Activation Lock status couldn’t be read. Confirm Find My Mac is off in macOS or at icloud.com/find, then try again in this Recovery. macOS was not removed."
+      )
+    case .profilerAbsent:
+      guard acceptUnverifiedActivationLock else {
+        throw MacOSRemovalRefusal(
+          message:
+            "/usr/sbin/system_profiler is absent in this Recovery environment (NVRAM fmm-mobileme-token-FMM is absent), so Activation Lock couldn’t be hardware-verified. Confirm Find My Mac / Activation Lock is off in macOS or at icloud.com/find, then re-run in CLI mode with --accept-unverified-activation-lock. macOS was not removed."
+        )
+      }
+      return ActivationLockCheckResult(waivedUnverifiedActivationLock: true)
+    }
   }
 
   /// The journal written just before `diskutil apfs deleteContainer`.

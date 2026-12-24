@@ -120,6 +120,7 @@ jobs:
           strings "$BIN" > "$OUT/bin.strings"
           grep -Fq 'accept-recovery-lockout-risk' "$OUT/bin.strings"
           grep -Fq 'accept-missing-recovery-key' "$OUT/bin.strings"
+          grep -Fq 'accept-unverified-activation-lock' "$OUT/bin.strings"
           grep -Fq 'remove-macos' "$OUT/bin.strings"
           rm -f "$OUT/bin.strings"
 

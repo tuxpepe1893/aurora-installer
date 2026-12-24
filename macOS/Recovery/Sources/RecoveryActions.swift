@@ -1295,7 +1295,7 @@ extension RecoveryActions {
     default:
       throw RecoveryFailure(
         message:
-          "Usage: aura [recover | recovery-status | finish-recovery-account | debug on/off | proxy on/off | remove-macos [--dry-run] [--accept-recovery-lockout-risk] [--accept-missing-recovery-key]]"
+          "Usage: aura [recover | recovery-status | finish-recovery-account | debug on/off | proxy on/off | remove-macos [--dry-run] [--accept-recovery-lockout-risk] [--accept-missing-recovery-key] [--accept-unverified-activation-lock]]"
       )
     }
   }

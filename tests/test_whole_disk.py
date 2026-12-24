@@ -3144,6 +3144,8 @@ class J715PreflightScript(unittest.TestCase):
 
     def run_preflight(self, *, paired=True, has_owner=True, recovery_type="PersonalRecovery",
                       fmm_token=False, al_status="activation_lock_disabled",
+                      have_system_profiler=True, system_profiler_nonexec_file=False,
+                      have_awk=True, have_bless=False, include_raw_plists=False,
                       have_log=True, install_log_text="install line 1\ninstall line 2\n",
                       account_owner_uid="99999999-1111-4222-8333-444444444444",
                       account_phase="finalized", account_group_override=None,
@@ -3156,7 +3158,10 @@ class J715PreflightScript(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             bindir = os.path.join(d, "bin")
             os.makedirs(bindir)
-            for tool in ("sed", "tee", "date", "awk"):
+            base_tools = ["sed", "tee", "date"]
+            if have_awk:
+                base_tools.append("awk")
+            for tool in base_tools:
                 real = shutil.which(tool)
                 self.assertIsNotNone(real)
                 os.symlink(real, os.path.join(bindir, tool))
@@ -3168,9 +3173,10 @@ class J715PreflightScript(unittest.TestCase):
             foreign_data_uuid = "AAAAAAAA-1111-4222-8333-BBBBBBBBBBBB"
             foreign_group_uuid = "CCCCCCCC-1111-4222-8333-DDDDDDDDDDDD"
             sys_uuid = "A4514508-89A3-43F3-8DF8-0F6950D2FA3E"
+            esp_uuid = "9390BCEF-E228-4EA9-A63B-33C745DC0442"
             with open(os.path.join(vol, "Aurora", "Recovery", "InstallData", "install-config.json"),
                       "w") as f:
-                json.dump({"groupUUID": group_uuid, "systemUUID": sys_uuid}, f)
+                json.dump({"groupUUID": group_uuid, "systemUUID": sys_uuid, "espUUID": esp_uuid}, f)
             if include_account_target:
                 target_obj = {"groupUUID": account_group_override or group_uuid}
                 if include_target_data_uuid:
@@ -3270,6 +3276,33 @@ class J715PreflightScript(unittest.TestCase):
                     f.write(body)
                 os.chmod(path, 0o755)
 
+            info_efi_plist = os.path.join(d, "info_efi.plist")
+            with open(info_efi_plist, "wb") as f:
+                plistlib.dump({
+                    "DeviceIdentifier": "disk0s4",
+                    "DiskUUID": esp_uuid,
+                    "Content": "EFI",
+                }, f)
+
+            phys_list_plist = os.path.join(d, "phys_list.plist")
+            with open(phys_list_plist, "wb") as f:
+                plistlib.dump({
+                    "AllDisksAndPartitions": [{
+                        "DeviceIdentifier": "disk0",
+                        "Content": "GUID_partition_scheme",
+                        "Partitions": [{"DeviceIdentifier": "disk0s4"}],
+                    }]
+                }, f)
+
+            vg_list_plist = os.path.join(d, "vg_list.plist")
+            with open(vg_list_plist, "wb") as f:
+                plistlib.dump({
+                    "Containers": [{
+                        "ContainerReference": "disk4",
+                        "VolumeGroups": [{"APFSVolumeGroupUUID": group_uuid}],
+                    }]
+                }, f)
+
             write_stub("bputil", f"#!/bin/bash\ncat <<'EOF'\n{bputil_out}EOF\n")
             write_stub("diskutil", f"""#!{sys.executable}
 import sys
@@ -3284,12 +3317,20 @@ if args[:2] == ["info", "-plist"] and len(args) >= 3:
         src = {info_data_plist!r}
     elif target.upper() == {foreign_data_uuid!r}.upper():
         src = {info_foreign_plist!r}
+    elif {bool(include_raw_plists)!r} and target.upper() in ({esp_uuid!r}.upper(), "DISK0S4"):
+        src = {info_efi_plist!r}
     else:
         sys.exit(1)
     with open(src, "rb") as f:
         sys.stdout.buffer.write(f.read())
 elif args[:3] == ["apfs", "list", "-plist"]:
     with open({apfs_list_plist!r}, "rb") as f:
+        sys.stdout.buffer.write(f.read())
+elif args[:3] == ["apfs", "listVolumeGroups", "-plist"] and {bool(include_raw_plists)!r}:
+    with open({vg_list_plist!r}, "rb") as f:
+        sys.stdout.buffer.write(f.read())
+elif args == ["list", "-plist", "internal", "physical"] and {bool(include_raw_plists)!r}:
+    with open({phys_list_plist!r}, "rb") as f:
         sys.stdout.buffer.write(f.read())
 elif args[:3] == ["apfs", "listUsers", "-plist"]:
     if args[3].upper() != {data_uuid!r}.upper():
@@ -3304,10 +3345,16 @@ import sys
 with open({nvram_plist!r}, "rb") as f:
     sys.stdout.buffer.write(f.read())
 """)
-            write_stub("system_profiler", f"""#!{sys.executable}
+            if have_system_profiler:
+                write_stub("system_profiler", f"""#!{sys.executable}
 import sys
 with open({hw_plist!r}, "rb") as f:
     sys.stdout.buffer.write(f.read())
+""")
+            if have_bless:
+                write_stub("bless", f"""#!{sys.executable}
+import plistlib, sys
+sys.stdout.buffer.write(plistlib.dumps({{"BootVolume": {vol!r}}}))
 """)
             write_stub("md5", f"""#!{sys.executable}
 import hashlib, sys
@@ -3363,10 +3410,17 @@ else:
                 write_stub("log", "#!/bin/bash\necho '2026-12-23 KeyRecoveryAssistant: sample line'\necho '2026-12-23 storagekitd: sample line'\n")
 
             out_log = os.path.join(d, "preflight.log")
+            run_env = {"PATH": bindir, "TMPDIR": d, "HOME": d}
+            if system_profiler_nonexec_file:
+                nonexec_sp = os.path.join(d, "nonexec_system_profiler")
+                with open(nonexec_sp, "w") as f:
+                    f.write("#!/bin/sh\n")
+                os.chmod(nonexec_sp, 0o644)
+                run_env["AURORA_TEST_SYSTEM_PROFILER_PATH"] = nonexec_sp
             result = subprocess.run(
                 ["/bin/bash", self.SCRIPT, "--volume", vol, "--log", out_log,
                  "--install-log", ilog],
-                env={"PATH": bindir, "TMPDIR": d, "HOME": d},
+                env=run_env,
                 capture_output=True, text=True)
             with open(out_log) as f:
                 log_text = f.read()
@@ -3487,6 +3541,39 @@ else:
         self.assertEqual(rc, 1)
         self.assertIn("Find My / Activation Lock off:         FAIL", out)
 
+        # P0-01 + P3-03: Genuine absence of /usr/sbin/system_profiler in 1TR with clean NVRAM
+        # reports WARN + exit 10 (whether PRK is present or missing), NEVER blames awk,
+        # and still hard-fails (exit 1) if NVRAM is dirty or system_profiler exists non-executable!
+        rc, out, log_text = self.run_preflight(have_system_profiler=False)
+        self.assertEqual(rc, 10, out)
+        self.assertIn("Find My / Activation Lock off:         WARN (NVRAM clean; system_profiler absent in 1TR)", log_text)
+        self.assertNotIn("system_profiler or awk", out)
+
+        rc, out, log_text = self.run_preflight(have_system_profiler=False, recovery_type=None)
+        self.assertEqual(rc, 10, out)
+        self.assertIn("FileVault PRK / iCloudRecovery:        FAIL", log_text)
+        self.assertIn("Find My / Activation Lock off:         WARN (NVRAM clean; system_profiler absent in 1TR)", log_text)
+
+        rc, out, _ = self.run_preflight(have_system_profiler=False, fmm_token=True)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("Find My / Activation Lock off:         FAIL", out)
+
+        rc, out, _ = self.run_preflight(have_system_profiler=False, system_profiler_nonexec_file=True)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("exists but is not executable", out)
+        self.assertIn("Find My / Activation Lock off:         FAIL", out)
+
+        # P2-04: Raw diskutil/APFS/EFI/bless plist fixtures captured inside --- begin / --- end blocks.
+        rc, out, log_text = self.run_preflight(include_raw_plists=True, have_bless=True)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("--- begin diskutil list -plist internal physical ---", log_text)
+        self.assertIn("--- begin diskutil apfs listVolumeGroups -plist ---", log_text)
+        self.assertIn("--- begin diskutil info -plist EFI (", log_text)
+        self.assertIn("--- begin diskutil info -plist stub (", log_text)
+        self.assertIn("--- begin bless --getBoot --plist ---", log_text)
+        self.assertIn("<string>EFI</string>", log_text)
+        self.assertIn("BootVolume", log_text)
+
     def test_preflight_preserves_lowercase_bsd_data_device(self):
         with tempfile.TemporaryDirectory() as d:
             bindir = os.path.join(d, "bin")
@@ -3533,21 +3620,39 @@ class J715UsbGoLauncher(unittest.TestCase):
 
     def setup_mock_env(self, d, *, dry_run_mode="pass", gui_clobber_aura=False,
                        gui_delete_aura=False, include_app=True, preflight_rc=0,
-                       preflight_hard_fail=None, preflight_truncate=False):
+                       preflight_hard_fail=None, preflight_truncate=False,
+                       preflight_prk_missing=None, preflight_al_absent=False,
+                       preflight_noisy_os_log=False):
         usb = os.path.join(d, "Volumes", "AURORA1TR")
         vols = os.path.join(d, "Volumes")
         os.makedirs(os.path.join(usb, "logs"))
         shutil.copy2(self.SCRIPT, os.path.join(usb, "go"))
+        if preflight_prk_missing is None:
+            prk_missing = (preflight_rc != 0 and preflight_hard_fail is None and not preflight_al_absent)
+        else:
+            prk_missing = bool(preflight_prk_missing)
         # Stub preflight so go tests focus on launcher orchestration.
-        pf_lines = [
+        pf_lines = []
+        if preflight_noisy_os_log:
+            pf_lines.extend([
+                "--- begin log show (last 2h: KeyRecoveryAssistant, storagekitd, diskarbitrationd) ---",
+                "2026-12-24 19:56:48 CACHE_DELETE_ERROR: Bad volume /Volumes/AURORA1TR",
+                "2026-12-24 19:56:49 RawCamera ERROR: synthetic embedded noise",
+                "--- end log show (rc=0) ---",
+            ])
+        pf_lines.extend([
             f"  Paired 1TR (bputil -d -v):             {'FAIL' if preflight_hard_fail == '1tr' else 'PASS'}",
             f"  Local APFS VolumeOwner:                {'FAIL' if preflight_hard_fail == 'owner' else 'PASS'}",
-            f"  FileVault PRK / iCloudRecovery:        {'FAIL' if (preflight_rc != 0 and preflight_hard_fail is None) else 'PASS'}",
-        ]
+            f"  FileVault PRK / iCloudRecovery:        {'FAIL' if prk_missing else 'PASS'}",
+        ])
         if not preflight_truncate:
-            pf_lines.append(
-                f"  Find My / Activation Lock off:         {'FAIL' if preflight_hard_fail == 'fmm' else 'PASS'}"
-            )
+            if preflight_hard_fail == "fmm":
+                fmm_line = "  Find My / Activation Lock off:         FAIL"
+            elif preflight_al_absent:
+                fmm_line = "  Find My / Activation Lock off:         WARN (NVRAM clean; system_profiler absent in 1TR)"
+            else:
+                fmm_line = "  Find My / Activation Lock off:         PASS"
+            pf_lines.append(fmm_line)
             pf_lines.append(
                 "  RESULT: READY (mock)" if preflight_rc == 0 else "  RESULT: BLOCKED (mock)"
             )
@@ -3597,6 +3702,7 @@ exit {preflight_rc}
         os.chmod(orig_aura, 0o755)
 
         calls_log = os.path.join(d, "calls.log")
+        argv_log = os.path.join(d, "argv_tokens.log")
         if include_app:
             bin_path = os.path.join(usb, "Aurora Installer.app", "Contents", "MacOS",
                                     "OmarchyRecovery")
@@ -3604,6 +3710,11 @@ exit {preflight_rc}
             with open(bin_path, "w") as f:
                 f.write(f"""#!/bin/sh
 echo "ARGV:$*" >> {calls_log!r}
+_tok_out=""
+for _a in "$@"; do
+  _tok_out="${{_tok_out}}[<${{_a}}>]"
+done
+echo "$_tok_out" >> {argv_log!r}
 if [ "$#" -eq 0 ]; then
   if [ "{1 if gui_delete_aura else 0}" = "1" ]; then
     rm -f {orig_aura!r}
@@ -3614,32 +3725,52 @@ if [ "$#" -eq 0 ]; then
   echo "MOCK GUI LAUNCHED"
   exit 0
 fi
-case "$*" in
-  *"--dry-run"*)
-    if [ "{dry_run_mode}" = "missing_prk" ]; then
-      case "$*" in
-        *"--accept-missing-recovery-key"*)
-          echo "Dry run: waived missing recovery record."
-          exit 0
-          ;;
-        *)
-          echo "This installation's Data volume has no recognized personal or iCloud FileVault recovery record. Removing macOS could leave only Erase Mac in Recovery Assistant and prevent future startup security changes. macOS was not removed." >&2
-          exit 1
-          ;;
-      esac
-    elif [ "{dry_run_mode}" = "fmm_error" ]; then
-      echo "Find My is on for this Mac. macOS was not removed." >&2
-      exit 1
-    else
-      echo "Dry run: nothing was changed."
+_has_prk=0
+_has_al=0
+_is_dry=0
+for _a in "$@"; do
+  case "$_a" in
+    --dry-run) _is_dry=1 ;;
+    --accept-missing-recovery-key) _has_prk=1 ;;
+    --accept-unverified-activation-lock) _has_al=1 ;;
+  esac
+done
+if [ "$_is_dry" -eq 1 ]; then
+  if [ "{dry_run_mode}" = "missing_prk" ]; then
+    if [ "$_has_prk" -eq 1 ]; then
+      echo "Dry run: waived missing recovery record."
       exit 0
     fi
-    ;;
-  *)
-    echo "MOCK EXECUTE: $*"
+    echo "This installation's Data volume has no recognized personal or iCloud FileVault recovery record. Removing macOS could leave only Erase Mac in Recovery Assistant and prevent future startup security changes. macOS was not removed." >&2
+    exit 1
+  elif [ "{dry_run_mode}" = "absent_profiler" ]; then
+    if [ "$_has_al" -eq 1 ]; then
+      echo "Dry run: waived unverified Activation Lock."
+      exit 0
+    fi
+    echo "/usr/sbin/system_profiler is absent in this Recovery environment (NVRAM fmm-mobileme-token-FMM is absent). Re-run with --accept-unverified-activation-lock. macOS was not removed." >&2
+    exit 1
+  elif [ "{dry_run_mode}" = "both_waivers" ]; then
+    if [ "$_has_prk" -ne 1 ]; then
+      echo "This installation's Data volume has no recognized personal or iCloud FileVault recovery record. macOS was not removed." >&2
+      exit 1
+    fi
+    if [ "$_has_al" -ne 1 ]; then
+      echo "/usr/sbin/system_profiler is absent in this Recovery environment (NVRAM fmm-mobileme-token-FMM is absent). Re-run with --accept-unverified-activation-lock. macOS was not removed." >&2
+      exit 1
+    fi
+    echo "Dry run: waived both missing recovery record and unverified Activation Lock."
     exit 0
-    ;;
-esac
+  elif [ "{dry_run_mode}" = "fmm_error" ]; then
+    echo "Find My is on for this Mac. macOS was not removed." >&2
+    exit 1
+  else
+    echo "Dry run: nothing was changed."
+    exit 0
+  fi
+fi
+echo "MOCK EXECUTE: $*"
+exit 0
 """)
             # Deliberately leave non-executable on "FAT32" USB to test chmod after staging.
             os.chmod(bin_path, 0o644)
@@ -4046,6 +4177,86 @@ exec {real_cp!r} "$@"
             backups = [n for n in os.listdir(stub) if n.startswith(".aurora-go-orig-aura.")]
             self.assertEqual(len(backups), 1)
 
+        # 7. P0-01 + P2-05 + P3-01 + P3-02: Both PRK missing AND system_profiler absent in 1TR:
+        #    - Summary skips CACHE_DELETE_ERROR / RawCamera embedded log noise (P3-01)
+        #    - Distinct dry-run logs preserved without overwriting initial evidence (P3-02)
+        #    - Both CLI waiver flags passed as SEPARATE argv tokens via POSIX `set --` (P2-05)
+        with tempfile.TemporaryDirectory() as d:
+            usb, vols, stub, _, calls_log = self.setup_mock_env(
+                d, dry_run_mode="both_waivers", preflight_rc=10,
+                preflight_prk_missing=True, preflight_al_absent=True,
+                preflight_noisy_os_log=True)
+            res = subprocess.run(
+                ["sh", os.path.join(usb, "go")],
+                input="y\ny\ny\n",
+                env={**os.environ, "AURORA_USB_TEST_VOLUMES": vols, "TMPDIR": d},
+                capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            # P3-01: embedded OS error lines between --- begin / --- end must NOT spam summary!
+            summary_block = res.stdout.split("=== Preflight Summary")[1].split("==================================")[0]
+            self.assertNotIn("CACHE_DELETE_ERROR", summary_block)
+            self.assertNotIn("RawCamera", summary_block)
+            self.assertIn("WARN (NVRAM clean; system_profiler absent in 1TR)", summary_block)
+            # P3-02: 3 distinct dry-run logs (initial, waived-1, waived-2) preserved on USB!
+            usb_logs = sorted(os.listdir(os.path.join(usb, "logs")))
+            init_logs = [n for n in usb_logs if n.startswith("dry-run-initial-")]
+            w1_logs = [n for n in usb_logs if n.startswith("dry-run-waived-1-")]
+            w2_logs = [n for n in usb_logs if n.startswith("dry-run-waived-2-")]
+            self.assertEqual(len(init_logs), 1, usb_logs)
+            self.assertEqual(len(w1_logs), 1, usb_logs)
+            self.assertEqual(len(w2_logs), 1, usb_logs)
+            with open(os.path.join(usb, "logs", init_logs[0])) as f:
+                self.assertIn("FileVault recovery record", f.read())
+            with open(os.path.join(usb, "logs", w1_logs[0])) as f:
+                self.assertIn("system_profiler is absent", f.read())
+            with open(os.path.join(usb, "logs", w2_logs[0])) as f:
+                self.assertIn("waived both", f.read())
+            # P2-05: Each waiver flag MUST be a separate argv token (never combined)!
+            with open(os.path.join(d, "argv_tokens.log")) as f:
+                tok_lines = f.read().splitlines()
+            self.assertEqual(len(tok_lines), 4, tok_lines)
+            live_tokens = tok_lines[-1]
+            self.assertIn("[<--accept-recovery-lockout-risk>]", live_tokens)
+            self.assertIn("[<--accept-missing-recovery-key>]", live_tokens)
+            self.assertIn("[<--accept-unverified-activation-lock>]", live_tokens)
+
+        # 8. P0-01: Absent system_profiler ONLY (PRK present): --gui refuses, CLI succeeds,
+        #    and conflicting preflight (FMM=PASS) refuses Activation Lock waiver!
+        with tempfile.TemporaryDirectory() as d:
+            usb, vols, _, _, calls_log = self.setup_mock_env(
+                d, dry_run_mode="absent_profiler", preflight_rc=10,
+                preflight_prk_missing=False, preflight_al_absent=True)
+            r_gui = subprocess.run(
+                ["sh", os.path.join(usb, "go"), "--gui"],
+                env={**os.environ, "AURORA_USB_TEST_VOLUMES": vols, "TMPDIR": d},
+                capture_output=True, text=True)
+            self.assertEqual(r_gui.returncode, 10)
+            self.assertIn("GUI mode (--gui) cannot waive", r_gui.stderr)
+            self.assertFalse(os.path.exists(calls_log))
+
+            r_cli = subprocess.run(
+                ["sh", os.path.join(usb, "go")],
+                input="y\ny\n",
+                env={**os.environ, "AURORA_USB_TEST_VOLUMES": vols, "TMPDIR": d},
+                capture_output=True, text=True)
+            self.assertEqual(r_cli.returncode, 0, r_cli.stdout + r_cli.stderr)
+            with open(os.path.join(d, "argv_tokens.log")) as f:
+                live_tokens = f.read().splitlines()[-1]
+            self.assertIn("[<--accept-unverified-activation-lock>]", live_tokens)
+            self.assertNotIn("[<--accept-missing-recovery-key>]", live_tokens)
+
+        with tempfile.TemporaryDirectory() as d:
+            usb, vols, _, _, _ = self.setup_mock_env(
+                d, dry_run_mode="absent_profiler", preflight_rc=0,
+                preflight_prk_missing=False, preflight_al_absent=False)
+            r_conf = subprocess.run(
+                ["sh", os.path.join(usb, "go")],
+                input="y\ny\n",
+                env={**os.environ, "AURORA_USB_TEST_VOLUMES": vols, "TMPDIR": d},
+                capture_output=True, text=True)
+            self.assertEqual(r_conf.returncode, 1)
+            self.assertIn("conflicting diagnostics", r_conf.stderr)
+
 
 class J715PrepareMacOSScript(unittest.TestCase):
     SCRIPT = os.path.join(HERE, "..", "tools", "whole-disk", "j715-prepare-macos.sh")
@@ -4278,7 +4489,7 @@ if tool == "swift":
         bin_path = os.path.join(out_dir, "AuroraRecovery")
         with open(bin_path, "w") as f:
             f.write("#!/bin/sh\\n")
-            f.write("# accept-recovery-lockout-risk accept-missing-recovery-key remove-macos\\n")
+            f.write("# accept-recovery-lockout-risk accept-missing-recovery-key accept-unverified-activation-lock remove-macos\\n")
             f.write('if [ "$1" = "--build-mode" ]; then echo recovery; exit 0; fi\\n')
             f.write("exit 0\\n")
         os.chmod(bin_path, 0o755)
@@ -4342,6 +4553,7 @@ sys.exit(1)
             self.assertIn(".build/out/Products/Release/AuroraRecovery", log_text)
             self.assertIn("--- otool -L OmarchyRecovery ---", log_text)
             self.assertIn("DEFAULT Startup Disk", log_text)
+            self.assertIn("READY FOR STEP 2", log_text)
             # codesign --verify must run on the USB temp sibling keeping exact `.app` name,
             # AFTER xattr -cr & dot_clean -m strip FAT32 AppleDouble metadata!
             m_usb_xattr = re.search(r"xattr -cr .*\.aurora-app-new\.[A-Za-z0-9]+/Aurora Installer\.app", trace)
@@ -4366,6 +4578,9 @@ sys.exit(1)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertIn(".build/release/AuroraRecovery", log_text)
             self.assertIn("Find My Mac status is UNKNOWN", log_text)
+            # P3-04: Must NOT claim READY FOR STEP 2 when NVRAM check failed!
+            self.assertIn("ACTION REQUIRED BEFORE STEP 2", log_text)
+            self.assertNotIn("READY FOR STEP 2", log_text)
             self.assertIn("stranded previous app backup", log_text)
             # R3-21: Pre-existing stranded backup MUST NOT be deleted by new unique mktemp staging!
             self.assertTrue(os.path.isdir(os.path.join(usb, ".aurora-app-old.99999")))
@@ -4429,6 +4644,7 @@ class J715FedoraFinishAndAutoFinalizer(unittest.TestCase):
     TEST_REMOVED_UUID = "BC0BE725-522A-482A-A65E-2920C3DCF8D8"
     TEST_CONTAINER_UUID = "22222222-2222-4222-8222-222222222222"
     TEST_STORE_UUID = "19894DF2-B017-431A-90EB-F9D177CF75AC"
+    TEST_ROOT_UUID = "36D0EBB8-8585-473E-8ACF-0E63AA658687"
 
     @classmethod
     def _removed_record(cls, **overrides):
@@ -4455,6 +4671,13 @@ class J715FedoraFinishAndAutoFinalizer(unittest.TestCase):
             "espUUID": cls.TEST_ESP_UUID,
             "removedPartitionUUID": cls.TEST_REMOVED_UUID,
         }
+        if phase == "claimed":
+            rec.update({
+                "claimedPartitionUUID": cls.TEST_ROOT_UUID,
+                "claimedNode": "/dev/nvme0n1p6",
+                "claimedSize": 486785789952,
+                "layout": "one-root",
+            })
         rec.update(overrides)
         return rec
 
@@ -5833,6 +6056,103 @@ sys.exit(0)
             with open(sb["swaps"]) as f:
                 self.assertNotIn(sb["swapfile"], f.read())
             self.assertTrue(os.path.isfile(os.path.join(sb["state_dir"], "completed.json")))
+
+        # 21. P2-01: Incomplete/malformed terminal claimed.json (e.g., 4-field stub missing
+        #     claimedPartitionUUID/claimedNode/claimedSize, invalid layout, or colliding UUID)
+        #     MUST classify as INVALID_CLAIMED in both main script and embedded finalizer!
+        incomplete_claims = [
+            {"schema": 1, "phase": "claimed", "espUUID": self.TEST_ESP_UUID,
+             "removedPartitionUUID": self.TEST_REMOVED_UUID},
+            self._claimed_record(phase="claimed", claimedSize=0),
+            self._claimed_record(phase="claimed", claimedSize=True),
+            self._claimed_record(phase="claimed", claimedNode="nvme0n1p6"),
+            self._claimed_record(phase="claimed", layout="bogus-layout"),
+            self._claimed_record(phase="claimed", claimedPartitionUUID=self.TEST_ESP_UUID),
+        ]
+        for bad_term in incomplete_claims:
+            with tempfile.TemporaryDirectory() as d:
+                sb = self.make_sandbox(d, with_removed=False)
+                with open(os.path.join(sb["esp"], "aurora", "whole-disk", "claimed.json"), "w") as f:
+                    json.dump(bad_term, f)
+                r_dry = subprocess.run(["bash", sb["script"], "--dry-run"],
+                                       env=sb["env"], capture_output=True, text=True)
+                self.assertEqual(r_dry.returncode, 1, bad_term)
+                self.assertIn("INVALID_CLAIMED", r_dry.stderr)
+
+        # 22. P2-02: Unreadable /proc/swaps MUST fail closed in --dry-run, execute, and
+        #     --restore-swap-only (and report unknown in --status)!
+        if os.geteuid() != 0:
+            with tempfile.TemporaryDirectory() as d:
+                sb = self.make_sandbox(d, with_removed=True, preflight_rc=0)
+                os.chmod(sb["swaps"], 0o000)
+                try:
+                    r_st = subprocess.run(["bash", sb["script"], "--status"],
+                                          env=sb["env"], capture_output=True, text=True)
+                    self.assertEqual(r_st.returncode, 0, r_st.stderr)
+                    self.assertIn("unknown (", r_st.stdout)
+
+                    r_dry = subprocess.run(["bash", sb["script"], "--dry-run"],
+                                           env=sb["env"], capture_output=True, text=True)
+                    self.assertEqual(r_dry.returncode, 1)
+                    self.assertIn("could not inspect active swaps", r_dry.stderr)
+
+                    r_exec = subprocess.run(["bash", sb["script"], "--yes", "--no-reboot"],
+                                            env=sb["env"], capture_output=True, text=True)
+                    self.assertEqual(r_exec.returncode, 1)
+                    self.assertIn("Cannot read", r_exec.stdout + r_exec.stderr)
+                    self.assertTrue(os.path.isfile(sb["swapfile"]))
+                finally:
+                    os.chmod(sb["swaps"], 0o644)
+
+        # 23. P2-03 + P3-05:
+        #     (a) Failing `sysctl -w kernel.hung_task_panic=0` refuses arming & rolls back!
+        #     (b) Boot 1 finalizer refuses reboot into Boot 2 if ANY protective drop-in is missing!
+        #     (c) Dangling symlink at shrunk-reboot-count fails closed in Boot 1 finalizer!
+        with tempfile.TemporaryDirectory() as d:
+            sb = self.make_sandbox(d, with_removed=True, preflight_rc=0)
+            sysctl_stub = os.path.join(os.path.dirname(sb["env"]["PATH"].split(":")[0]), "fakebin", "sysctl")
+            with open(sysctl_stub, "w") as f:
+                f.write(
+                    f"#!{sys.executable}\nimport sys\nargs=sys.argv[1:]\n"
+                    "if args==['-n','kernel.hung_task_panic']: print('1'); sys.exit(0)\n"
+                    "if len(args)==2 and args[0]=='-w': sys.exit(1)\n"
+                    "sys.exit(0)\n"
+                )
+            os.chmod(sysctl_stub, 0o755)
+            r_sc = subprocess.run(["bash", sb["script"], "--yes", "--no-reboot"],
+                                  env=sb["env"], capture_output=True, text=True)
+            self.assertEqual(r_sc.returncode, 1)
+            self.assertIn("Failed to apply live sysctl -w kernel.hung_task_panic=0", r_sc.stdout + r_sc.stderr)
+            self.assertTrue(os.path.isfile(sb["swapfile"]))
+
+        with tempfile.TemporaryDirectory() as d:
+            sb = self.make_sandbox(d, with_removed=True, preflight_rc=0)
+            r_arm = subprocess.run(["bash", sb["script"], "--yes", "--no-reboot"],
+                                   env=sb["env"], capture_output=True, text=True)
+            self.assertEqual(r_arm.returncode, 0, r_arm.stdout + r_arm.stderr)
+            finalizer = os.path.join(sb["sbin_dir"], "aurora-j715-whole-disk-auto.sh")
+            with open(os.path.join(sb["esp"], "aurora", "whole-disk", "claimed.json"), "w") as f:
+                json.dump(self._claimed_record(phase="root-shrunk"), f)
+            # Remove watchdog drop-in -> Boot 1 finalizer MUST refuse reboot into Boot 2!
+            wd_dropin = os.path.join(sb["system_conf_dir"], "99-zz-aurora-whole-disk-watchdog.conf")
+            os.unlink(wd_dropin)
+            r_nodrop = subprocess.run(["bash", finalizer], env=sb["env"],
+                                      capture_output=True, text=True)
+            self.assertEqual(r_nodrop.returncode, 1)
+            self.assertIn("Protective Boot 2 drop-in", r_nodrop.stdout + r_nodrop.stderr)
+            with open(sb["actions_log"]) as f:
+                self.assertNotIn("systemctl --no-block reboot", f.read())
+
+            # Restore watchdog drop-in, place dangling symlink at shrunk-reboot-count -> MUST refuse!
+            with open(wd_dropin, "w") as f:
+                f.write("[Manager]\nRuntimeWatchdogSec=0\n")
+            os.symlink("/nonexistent/target", os.path.join(sb["state_dir"], "shrunk-reboot-count"))
+            r_sym = subprocess.run(["bash", finalizer], env=sb["env"],
+                                   capture_output=True, text=True)
+            self.assertEqual(r_sym.returncode, 1)
+            self.assertIn("not a regular file", r_sym.stdout + r_sym.stderr)
+            with open(sb["actions_log"]) as f:
+                self.assertNotIn("systemctl --no-block reboot", f.read())
 
 
 if __name__ == "__main__":

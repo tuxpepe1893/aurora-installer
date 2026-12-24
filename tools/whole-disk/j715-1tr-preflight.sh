@@ -78,6 +78,7 @@ HAVE_BPUTIL=0
 HAVE_DISKUTIL=0
 HAVE_NVRAM=0
 HAVE_SYSTEM_PROFILER=0
+HAVE_BLESS=0
 HAVE_LOG=0
 HAVE_MD5=0
 HAVE_SED=0
@@ -86,13 +87,14 @@ HAVE_DATE=0
 HAVE_AWK=0
 HAVE_PLUTIL=0
 
-for tool in bputil diskutil nvram system_profiler log md5 sed tee date awk plutil; do
+for tool in bputil diskutil nvram system_profiler bless log md5 sed tee date awk plutil; do
     if command -v "$tool" >/dev/null 2>&1; then
         case "$tool" in
             bputil) HAVE_BPUTIL=1 ;;
             diskutil) HAVE_DISKUTIL=1 ;;
             nvram) HAVE_NVRAM=1 ;;
             system_profiler) HAVE_SYSTEM_PROFILER=1 ;;
+            bless) HAVE_BLESS=1 ;;
             log) HAVE_LOG=1 ;;
             md5) HAVE_MD5=1 ;;
             sed) HAVE_SED=1 ;;
@@ -187,10 +189,11 @@ TMP_APFS="${TMP_BASE}.apfs.plist"
 TMP_USERS="${TMP_BASE}.users.plist"
 TMP_NVRAM="${TMP_BASE}.nvram.plist"
 TMP_HW="${TMP_BASE}.hw.xml"
+TMP_LIST="${TMP_BASE}.list.plist"
 TMP_OUT="${TMP_BASE}.out.txt"
 # shellcheck disable=SC2329  # invoked via trap
 cleanup() {
-    rm -f "$TMP_INFO" "$TMP_DATA_INFO" "$TMP_APFS" "$TMP_USERS" "$TMP_NVRAM" "$TMP_HW" "$TMP_OUT"
+    rm -f "$TMP_INFO" "$TMP_DATA_INFO" "$TMP_APFS" "$TMP_USERS" "$TMP_NVRAM" "$TMP_HW" "$TMP_LIST" "$TMP_OUT"
 }
 trap cleanup EXIT
 
@@ -201,13 +204,14 @@ else
     say "  env: not recoveryOS (/System/Installation/CDIS absent)"
 fi
 say "  euid: ${EUID:-unknown}"
-for tool in bputil diskutil nvram system_profiler log md5 sed tee date awk plutil; do
+for tool in bputil diskutil nvram system_profiler bless log md5 sed tee date awk plutil; do
     avail="missing"
     case "$tool" in
         bputil) [ "$HAVE_BPUTIL" -eq 1 ] && avail="ok" ;;
         diskutil) [ "$HAVE_DISKUTIL" -eq 1 ] && avail="ok" ;;
         nvram) [ "$HAVE_NVRAM" -eq 1 ] && avail="ok" ;;
         system_profiler) [ "$HAVE_SYSTEM_PROFILER" -eq 1 ] && avail="ok" ;;
+        bless) [ "$HAVE_BLESS" -eq 1 ] && avail="ok" ;;
         log) [ "$HAVE_LOG" -eq 1 ] && avail="ok" ;;
         md5) [ "$HAVE_MD5" -eq 1 ] && avail="ok" ;;
         sed) [ "$HAVE_SED" -eq 1 ] && avail="ok" ;;
@@ -245,6 +249,7 @@ ACCOUNT_PHASE=""
 ACCOUNT_USER=""
 ACCOUNT_GROUP=""
 INSTALL_CONFIG_GROUP=""
+INSTALL_CONFIG_ESP=""
 GROUP_MISMATCH=0
 SYS_INFO_FAILED=0
 DATA_BINDING_FAILED=0
@@ -274,6 +279,12 @@ if [ -n "$SYS" ] && [ -d "$SYS" ]; then
     fi
     if [ "$HAVE_PLUTIL" -eq 1 ] && [ -f "$SYS/Aurora/Recovery/InstallData/install-config.json" ]; then
         INSTALL_CONFIG_GROUP=$(plist_extract_stdin "$SYS/Aurora/Recovery/InstallData/install-config.json" "groupUUID" string || true)
+        INSTALL_CONFIG_ESP=$(plist_extract_stdin "$SYS/Aurora/Recovery/InstallData/install-config.json" "espUUID" string || true)
+        if [ -n "$INSTALL_CONFIG_ESP" ] && is_uuid "$INSTALL_CONFIG_ESP"; then
+            INSTALL_CONFIG_ESP=$(upper_uuid "$INSTALL_CONFIG_ESP")
+        else
+            INSTALL_CONFIG_ESP=""
+        fi
         if [ -n "$INSTALL_CONFIG_GROUP" ]; then
             INSTALL_CONFIG_GROUP=$(upper_uuid "$INSTALL_CONFIG_GROUP")
             if [ -n "$GROUP" ] && [ "$INSTALL_CONFIG_GROUP" != "$GROUP" ]; then
@@ -675,8 +686,12 @@ say ""
 say "== 3. Find My / Activation Lock check (nvram -x -p & system_profiler)"
 fmm_ok=0
 al_ok=0
-if [ "$HAVE_NVRAM" -ne 1 ] || [ "$HAVE_AWK" -ne 1 ]; then
-    say "  FAIL: nvram or awk unavailable"
+al_profiler_absent=0
+SYSTEM_PROFILER_PATH="${AURORA_TEST_SYSTEM_PROFILER_PATH:-/usr/sbin/system_profiler}"
+if [ "$HAVE_NVRAM" -ne 1 ]; then
+    say "  FAIL: nvram unavailable"
+elif [ "$HAVE_AWK" -ne 1 ]; then
+    say "  FAIL: awk unavailable; cannot parse nvram -x -p output"
 else
     if nvram -x -p > "$TMP_NVRAM" 2>"$TMP_OUT" && [ -s "$TMP_NVRAM" ]; then
         nvram_plist_ok=1
@@ -788,8 +803,15 @@ else
     fi
 fi
 
-if [ "$HAVE_SYSTEM_PROFILER" -ne 1 ] || [ "$HAVE_AWK" -ne 1 ]; then
-    say "  FAIL: system_profiler or awk unavailable"
+if [ "$HAVE_SYSTEM_PROFILER" -ne 1 ]; then
+    if [ -e "$SYSTEM_PROFILER_PATH" ] || [ -L "$SYSTEM_PROFILER_PATH" ]; then
+        say "  FAIL: $SYSTEM_PROFILER_PATH exists but is not executable"
+    else
+        al_profiler_absent=1
+        say "  warn: $SYSTEM_PROFILER_PATH is absent in this Recovery environment (cannot hardware-verify Activation Lock)"
+    fi
+elif [ "$HAVE_AWK" -ne 1 ]; then
+    say "  FAIL: awk unavailable; cannot parse system_profiler SPHardwareDataType output"
 else
     if system_profiler SPHardwareDataType -xml > "$TMP_HW" 2>"$TMP_OUT" && [ -s "$TMP_HW" ]; then
         if [ "$HAVE_PLUTIL" -eq 1 ]; then
@@ -888,15 +910,91 @@ else
     fi
 fi
 
+FMM_WARN_STATUS="WARN (NVRAM clean; system_profiler absent in 1TR)"
 if [ "$fmm_ok" -eq 1 ] && [ "$al_ok" -eq 1 ]; then
     STATUS_FMM="PASS"
     say "  PASS: Find My token absent and Activation Lock disabled"
+elif [ "$fmm_ok" -eq 1 ] && [ "$al_profiler_absent" -eq 1 ]; then
+    STATUS_FMM="$FMM_WARN_STATUS"
+    say "  WARN: fmm-mobileme-token-FMM absent in nvram, but system_profiler is absent in 1TR (confirm Activation Lock is Disabled in macOS or at icloud.com/find)"
 fi
 
 say ""
-say "== 4. #423 Diagnostic capture (install.log & unified log)"
+say "== 4. #423 Diagnostic capture (install.log, unified log & raw disk/boot plists)"
 diag_install_ok=0
 diag_log_ok=0
+
+capture_diag_cmd() {
+    local label="$1"
+    shift
+    local cmd_rc=0
+    { echo "--- begin $label ---"; } >> "$LOG" 2>/dev/null || LOG_WRITE_FAILED=1
+    "$@" > "$TMP_OUT" 2>&1 || cmd_rc=$?
+    log_file_contents "$TMP_OUT" || true
+    { echo "--- end $label (rc=$cmd_rc) ---"; } >> "$LOG" 2>/dev/null || LOG_WRITE_FAILED=1
+    return "$cmd_rc"
+}
+
+if [ "$HAVE_DISKUTIL" -eq 1 ]; then
+    list_rc=0
+    { echo "--- begin diskutil list -plist internal physical ---"; } >> "$LOG" 2>/dev/null || LOG_WRITE_FAILED=1
+    diskutil list -plist internal physical > "$TMP_LIST" 2>&1 || list_rc=$?
+    log_file_contents "$TMP_LIST" || true
+    { echo "--- end diskutil list -plist internal physical (rc=$list_rc) ---"; } >> "$LOG" 2>/dev/null || LOG_WRITE_FAILED=1
+
+    capture_diag_cmd "diskutil apfs list -plist" diskutil apfs list -plist || true
+    capture_diag_cmd "diskutil apfs listVolumeGroups -plist" diskutil apfs listVolumeGroups -plist || true
+
+    if [ -n "$SYS" ]; then
+        if [ -s "$TMP_INFO" ]; then
+            { echo "--- begin diskutil info -plist stub ($SYS) ---"; } >> "$LOG" 2>/dev/null || LOG_WRITE_FAILED=1
+            log_file_contents "$TMP_INFO" || true
+            { echo "--- end diskutil info -plist stub ($SYS) (rc=0) ---"; } >> "$LOG" 2>/dev/null || LOG_WRITE_FAILED=1
+        else
+            capture_diag_cmd "diskutil info -plist stub ($SYS)" diskutil info -plist "$SYS" || true
+        fi
+    fi
+    if [ -n "$DATA_TARGET" ]; then
+        capture_diag_cmd "diskutil info -plist data ($DATA_TARGET)" diskutil info -plist "$DATA_TARGET" || true
+    fi
+    efi_captured=0
+    if [ -n "$INSTALL_CONFIG_ESP" ]; then
+        capture_diag_cmd "diskutil info -plist EFI ($INSTALL_CONFIG_ESP)" diskutil info -plist "$INSTALL_CONFIG_ESP" || true
+        efi_captured=1
+    fi
+    if [ "$list_rc" -eq 0 ] && [ -s "$TMP_LIST" ] && [ "$HAVE_PLUTIL" -eq 1 ]; then
+        part_count=$(plist_extract_stdin "$TMP_LIST" "AllDisksAndPartitions.0.Partitions" array || echo 0)
+        case "$part_count" in
+            [0-9]|[0-9][0-9])
+                pi=0
+                while [ "$pi" -lt "$part_count" ] && [ "$pi" -lt 32 ]; do
+                    p_id=""
+                    if plist_extract_raw_var p_id "$TMP_LIST" "AllDisksAndPartitions.0.Partitions.$pi.DeviceIdentifier" string && [ -n "$p_id" ]; then
+                        capture_diag_cmd "diskutil info -plist $p_id" diskutil info -plist "$p_id" || true
+                        if [ "$p_id" = "disk0s4" ]; then
+                            efi_captured=1
+                        fi
+                    fi
+                    pi=$((pi + 1))
+                done
+                ;;
+        esac
+    fi
+    if [ "$efi_captured" -eq 0 ]; then
+        capture_diag_cmd "diskutil info -plist EFI (disk0s4)" diskutil info -plist disk0s4 || true
+    fi
+    say "  raw diskutil plists: captured inside diagnostic log"
+else
+    say "  warn: diskutil unavailable; raw disk/APFS plist capture skipped"
+fi
+
+if [ "$HAVE_BLESS" -eq 1 ]; then
+    bless_rc=0
+    capture_diag_cmd "bless --getBoot --plist" bless --getBoot --plist || bless_rc=$?
+    say "  bless --getBoot --plist: captured (rc=$bless_rc)"
+else
+    say "  warn: bless unavailable; default boot plist capture skipped"
+fi
 
 if [ -r "$INSTALL_LOG" ]; then
     if [ "$HAVE_MD5" -eq 1 ]; then
@@ -958,6 +1056,14 @@ if [ "$STATUS_1TR" = "PASS" ] && [ "$STATUS_OWNER" = "PASS" ] && \
 elif [ "$STATUS_1TR" = "PASS" ] && [ "$STATUS_OWNER" = "PASS" ] && \
      [ "$STATUS_FMM" = "PASS" ] && [ "$STATUS_PRK" = "FAIL" ]; then
     say "  RESULT: BLOCKED (missing FileVault PRK / iCloudRecovery only; issue #423 applies)"
+    pf_exit=10
+elif [ "$STATUS_1TR" = "PASS" ] && [ "$STATUS_OWNER" = "PASS" ] && \
+     [ "$STATUS_FMM" = "$FMM_WARN_STATUS" ] && [ "$STATUS_PRK" = "PASS" ]; then
+    say "  RESULT: BLOCKED (system_profiler absent in 1TR; NVRAM clean; explicit CLI waiver required)"
+    pf_exit=10
+elif [ "$STATUS_1TR" = "PASS" ] && [ "$STATUS_OWNER" = "PASS" ] && \
+     [ "$STATUS_FMM" = "$FMM_WARN_STATUS" ] && [ "$STATUS_PRK" = "FAIL" ]; then
+    say "  RESULT: BLOCKED (missing FileVault PRK / iCloudRecovery [#423] and system_profiler absent in 1TR; explicit CLI waivers required)"
     pf_exit=10
 else
     say "  RESULT: BLOCKED (see FAIL items above; mandatory safety gate failed)"

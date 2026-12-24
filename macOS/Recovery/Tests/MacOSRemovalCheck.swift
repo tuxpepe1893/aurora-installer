@@ -639,6 +639,85 @@ import Foundation
           ["_items": []],
         ]))
 
+    // P0-02: requireActivationLockOff handles genuinely absent /usr/sbin/system_profiler
+    // via explicit opt-in while staying strictly fail-closed on dirty NVRAM or present profiler.
+    let cleanNVRAM: [String: Any] = ["boot-args": ""]
+    let dirtyNVRAM: [String: Any] = ["fmm-mobileme-token-FMM": Data([1])]
+    let disabledProfile: [[String: Any]] = [
+      ["_items": [["activation_lock_status": "activation_lock_disabled"]]]
+    ]
+    let enabledProfile: [[String: Any]] = [
+      ["_items": [["activation_lock_status": "activation_lock_enabled"]]]
+    ]
+    let corruptProfile: [[String: Any]] = [["_items": []]]
+    // Present + disabled -> passes without waiver (even if flag supplied).
+    let alPresentNoFlag = try MacOSRemoval.requireActivationLockOff(
+      nvram: cleanNVRAM, hardwareProbe: .profile(disabledProfile),
+      acceptUnverifiedActivationLock: false)
+    precondition(
+      alPresentNoFlag == ActivationLockCheckResult(waivedUnverifiedActivationLock: false))
+    let alPresentWithFlag = try MacOSRemoval.requireActivationLockOff(
+      nvram: cleanNVRAM, hardwareProbe: .profile(disabledProfile),
+      acceptUnverifiedActivationLock: true)
+    precondition(
+      alPresentWithFlag == ActivationLockCheckResult(waivedUnverifiedActivationLock: false))
+    // Present + enabled -> ALWAYS refuses (even with flag).
+    for flag in [false, true] {
+      refused("Find My / Activation Lock is enabled") {
+        _ = try MacOSRemoval.requireActivationLockOff(
+          nvram: cleanNVRAM, hardwareProbe: .profile(enabledProfile),
+          acceptUnverifiedActivationLock: flag)
+      }
+    }
+    // Present + corrupt/empty _items or unreadable -> ALWAYS refuses (even with flag).
+    for flag in [false, true] {
+      refused("Find My / Activation Lock is enabled or could not be confirmed disabled") {
+        _ = try MacOSRemoval.requireActivationLockOff(
+          nvram: cleanNVRAM, hardwareProbe: .profile(corruptProfile),
+          acceptUnverifiedActivationLock: flag)
+      }
+      refused("Activation Lock status couldn’t be read") {
+        _ = try MacOSRemoval.requireActivationLockOff(
+          nvram: cleanNVRAM, hardwareProbe: .unreadable,
+          acceptUnverifiedActivationLock: flag)
+      }
+    }
+    // Absent without flag -> refuses with clear instructions naming --accept-unverified-activation-lock.
+    refused("/usr/sbin/system_profiler is absent") {
+      _ = try MacOSRemoval.requireActivationLockOff(
+        nvram: cleanNVRAM, hardwareProbe: .profilerAbsent,
+        acceptUnverifiedActivationLock: false)
+    }
+    refused("--accept-unverified-activation-lock") {
+      _ = try MacOSRemoval.requireActivationLockOff(
+        nvram: cleanNVRAM, hardwareProbe: .profilerAbsent,
+        acceptUnverifiedActivationLock: false)
+    }
+    // Absent with flag + clean NVRAM -> passes with waivedUnverifiedActivationLock == true.
+    let alAbsentWithFlag = try MacOSRemoval.requireActivationLockOff(
+      nvram: cleanNVRAM, hardwareProbe: .profilerAbsent,
+      acceptUnverifiedActivationLock: true)
+    precondition(
+      alAbsentWithFlag == ActivationLockCheckResult(waivedUnverifiedActivationLock: true))
+    // Absent with flag + dirty NVRAM -> ALWAYS refuses!
+    refused("Find My is on for this Mac") {
+      _ = try MacOSRemoval.requireActivationLockOff(
+        nvram: dirtyNVRAM, hardwareProbe: .profilerAbsent,
+        acceptUnverifiedActivationLock: true)
+    }
+    refused("Find My is on for this Mac") {
+      _ = try MacOSRemoval.requireActivationLockOff(
+        nvram: dirtyNVRAM, hardwareProbe: .profile(disabledProfile),
+        acceptUnverifiedActivationLock: true)
+    }
+    precondition(
+      MacOSRemoval.unverifiedActivationLockWarning.contains(
+        "ACTIVATION LOCK NOT HARDWARE-VERIFIED"))
+    precondition(
+      MacOSRemoval.unverifiedActivationLockWarning.contains(
+        "--accept-unverified-activation-lock"))
+    precondition(MacOSRemoval.unverifiedActivationLockWarning.contains("icloud.com/find"))
+
     // Another Aurora startup container that has acquired an Update volume must
     // be kept as another startup container, never misclassified as macOS.
     let slotWithUpdateCID = "BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB"
@@ -1189,6 +1268,10 @@ import Foundation
       refused("temporarily disabled: see issue #423") {
         try MacOSRemoval.requireEnabled(MacOSRemovalOptions(acceptMissingRecoveryKey: true))
       }
+      refused("temporarily disabled: see issue #423") {
+        try MacOSRemoval.requireEnabled(
+          MacOSRemovalOptions(acceptUnverifiedActivationLock: true))
+      }
     #endif
     precondition(MacOSRemoval.disabledMessage.contains("temporarily disabled: see issue #423"))
     try MacOSRemoval.requireEnabled(MacOSRemovalOptions(acceptRecoveryLockoutRisk: true))
@@ -1249,18 +1332,21 @@ import Foundation
     precondition(!parsedDefault.dryRun && parsedDefault.options == MacOSRemovalOptions())
     let parsedAll = try MacOSRemoval.parseCLIArguments([
       "--dry-run", "--accept-recovery-lockout-risk", "--accept-missing-recovery-key",
+      "--accept-unverified-activation-lock",
     ])
     precondition(
       parsedAll.dryRun
         && parsedAll.options
           == MacOSRemovalOptions(
-            acceptRecoveryLockoutRisk: true, acceptMissingRecoveryKey: true)
+            acceptRecoveryLockoutRisk: true, acceptMissingRecoveryKey: true,
+            acceptUnverifiedActivationLock: true)
     )
     for badArgs in [
       ["--unknown"],
       ["--dry-run", "--dry-run"],
       ["--accept-recovery-lockout-risk", "--accept-recovery-lockout-risk"],
       ["--accept-missing-recovery-key", "--accept-missing-recovery-key"],
+      ["--accept-unverified-activation-lock", "--accept-unverified-activation-lock"],
       ["extra"],
     ] {
       refused("Usage: aura remove-macos") { _ = try MacOSRemoval.parseCLIArguments(badArgs) }

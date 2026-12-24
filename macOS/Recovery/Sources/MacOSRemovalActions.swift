@@ -176,9 +176,14 @@ extension RecoveryActions {
 
   /// Find My / Activation Lock keeps Activation Lock on this Mac after macOS
   /// is gone, and then only the Apple Account's password can restore it. Turn
-  /// it off first. Fails closed when NVRAM cannot be read, when Activation
-  /// Lock status cannot be read, or when either source reports it enabled.
-  static func findMyEnabled() throws -> Bool {
+  /// it off first. Fails closed when NVRAM cannot be read, when NVRAM contains
+  /// the Find My token, when `/usr/sbin/system_profiler` exists (or cannot be
+  /// stat'd) and fails or reports anything other than `activation_lock_disabled`,
+  /// or when `/usr/sbin/system_profiler` is genuinely absent (`ENOENT`) without
+  /// explicit CLI waiver (`--accept-unverified-activation-lock`).
+  static func verifyActivationLockOff(acceptUnverifiedActivationLock: Bool = false) throws
+    -> ActivationLockCheckResult
+  {
     let unknown = RecoveryFailure(
       message:
         "This Mac’s firmware variables couldn’t be read, so it isn’t known whether Find My is on. macOS was not removed."
@@ -187,19 +192,39 @@ extension RecoveryActions {
       let values = try? PropertyListSerialization.propertyList(from: data, format: nil)
         as? [String: Any], !values.isEmpty
     else { throw unknown }
-    guard FileManager.default.isExecutableFile(atPath: "/usr/sbin/system_profiler"),
+
+    if MacOSRemoval.findMyOn(nvram: values) {
+      return try MacOSRemoval.requireActivationLockOff(
+        nvram: values, hardwareProbe: .unreadable, acceptUnverifiedActivationLock: false)
+    }
+
+    let profilerURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
+    let profilerExists: Bool
+    do {
+      profilerExists = try entryExists(profilerURL)
+    } catch {
+      return try MacOSRemoval.requireActivationLockOff(
+        nvram: values, hardwareProbe: .unreadable, acceptUnverifiedActivationLock: false)
+    }
+
+    let hardwareProbe: HardwareActivationLockProbe
+    if !profilerExists {
+      hardwareProbe = .profilerAbsent
+    } else if FileManager.default.isExecutableFile(atPath: profilerURL.path),
       let result = try? AccountNativeCommand.run(
-        "/usr/sbin/system_profiler", ["SPHardwareDataType", "-xml"], timeout: 30),
+        profilerURL.path, ["SPHardwareDataType", "-xml"], timeout: 30),
       result.status == 0,
       let hardwareProfile = try? PropertyListSerialization.propertyList(
         from: result.output, format: nil) as? [[String: Any]]
-    else {
-      throw RecoveryFailure(
-        message:
-          "This Mac’s Activation Lock status couldn’t be read. Confirm Find My Mac is off in macOS or at icloud.com/find, then try again in this Recovery. macOS was not removed."
-      )
+    {
+      hardwareProbe = .profile(hardwareProfile)
+    } else {
+      hardwareProbe = .unreadable
     }
-    return MacOSRemoval.activationLockBlocked(nvram: values, hardwareProfile: hardwareProfile)
+
+    return try MacOSRemoval.requireActivationLockOff(
+      nvram: values, hardwareProbe: hardwareProbe,
+      acceptUnverifiedActivationLock: acceptUnverifiedActivationLock)
   }
 
   private static func plistContainsUUID(_ value: Any, _ expected: String) -> Bool {
@@ -325,12 +350,16 @@ extension RecoveryActions {
     let owner: RecoveryAccountRecord
     let options: MacOSRemovalOptions
     let waivedMissingRecoveryKey: Bool
+    let waivedUnverifiedActivationLock: Bool
     var text: String {
       var summary =
         MacOSRemoval.describe(plan)
         + "\nOwner for future startup changes: \(owner.username) (verified volume owner of \(RecoveryActions.volumeName))."
       if waivedMissingRecoveryKey {
         summary += "\n\n" + MacOSRemoval.missingRecoveryKeyWarning
+      }
+      if waivedUnverifiedActivationLock {
+        summary += "\n\n" + MacOSRemoval.unverifiedActivationLockWarning
       }
       return summary
     }
@@ -366,16 +395,17 @@ extension RecoveryActions {
       removed: readReceipt(at: espURL.appendingPathComponent(claimRecordPath)),
       claimed: readReceipt(at: espURL.appendingPathComponent(claimedRecordPath)),
       growLuks: readReceipt(at: espURL.appendingPathComponent(growLuksRecordPath)))
-    let (owner, readiness) = try verifiedWholeDiskOwner(options: options)
+    let (owner, readiness, activationLock) = try verifiedWholeDiskOwner(options: options)
     let plan = try MacOSRemoval.plan(try readWholeDisk(), installation: installation)
     return .review(
       MacOSRemovalReview(
         installation: installation, plan: plan, owner: owner, options: options,
-        waivedMissingRecoveryKey: readiness.waivedMissingRecoveryKey))
+        waivedMissingRecoveryKey: readiness.waivedMissingRecoveryKey,
+        waivedUnverifiedActivationLock: activationLock.waivedUnverifiedActivationLock))
   }
 
   private static func verifiedWholeDiskOwner(options: MacOSRemovalOptions) throws
-    -> (RecoveryAccountRecord, RecoveryReadinessResult)
+    -> (RecoveryAccountRecord, RecoveryReadinessResult, ActivationLockCheckResult)
   {
     _ = try installed()
     try check(
@@ -388,11 +418,9 @@ extension RecoveryActions {
       try targetIsDefaultBoot(),
       "Choose \(volumeName) as the startup disk first (Apple menu → Startup Disk), so the Mac starts Aurora without macOS. macOS was not removed."
     )
-    try check(
-      !(try findMyEnabled()),
-      "Find My is on for this Mac. Turn it off in macOS (System Settings → your name → iCloud → Find My Mac) or remove this Mac at icloud.com/find first: once macOS is gone, restoring this Mac would need that Apple Account. macOS was not removed."
-    )
-    return (owner, readiness)
+    let activationLock = try verifyActivationLockOff(
+      acceptUnverifiedActivationLock: options.acceptUnverifiedActivationLock)
+    return (owner, readiness, activationLock)
   }
 
   /// Deletes the reviewed macOS container. The phrase and the owner's password
@@ -409,10 +437,13 @@ extension RecoveryActions {
     try recoveryOnly()
     try requireRemovalEnrollmentEnvironment()
     let installation = try wholeDiskInstallation()
-    let (currentOwner, currentReadiness) = try verifiedWholeDiskOwner(options: review.options)
+    let (currentOwner, currentReadiness, currentActivationLock) = try verifiedWholeDiskOwner(
+      options: review.options)
     try check(
       installation == review.installation && currentOwner == review.owner
-        && !(currentReadiness.waivedMissingRecoveryKey && !review.waivedMissingRecoveryKey),
+        && !(currentReadiness.waivedMissingRecoveryKey && !review.waivedMissingRecoveryKey)
+        && !(currentActivationLock.waivedUnverifiedActivationLock
+          && !review.waivedUnverifiedActivationLock),
       "The installation or its owner changed during review. macOS was not removed.")
     try verifyOwnerPassword(review.owner, password)
     let plan = review.plan
@@ -510,6 +541,11 @@ extension RecoveryActions {
     if review.waivedMissingRecoveryKey {
       InstallerLog.shared.append(
         "Remove macOS: waiving missing PersonalRecovery/iCloudRecovery key check under explicit opt-in (--accept-missing-recovery-key).",
+        level: .progress)
+    }
+    if review.waivedUnverifiedActivationLock {
+      InstallerLog.shared.append(
+        "Remove macOS: waiving hardware Activation Lock check because /usr/sbin/system_profiler is absent in this Recovery (NVRAM clean; --accept-unverified-activation-lock).",
         level: .progress)
     }
     if MacOSRemoval.isEnabled || options.acceptRecoveryLockoutRisk {
