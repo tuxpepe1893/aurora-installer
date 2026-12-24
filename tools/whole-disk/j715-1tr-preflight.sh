@@ -164,6 +164,7 @@ TMP_USERS="${TMP_BASE}.users.plist"
 TMP_NVRAM="${TMP_BASE}.nvram.plist"
 TMP_HW="${TMP_BASE}.hw.xml"
 TMP_OUT="${TMP_BASE}.out.txt"
+# shellcheck disable=SC2329  # invoked via trap
 cleanup() {
     rm -f "$TMP_INFO" "$TMP_APFS" "$TMP_USERS" "$TMP_NVRAM" "$TMP_HW" "$TMP_OUT"
 }
@@ -243,14 +244,14 @@ fi
 if [ -n "$GROUP" ]; then
     GROUP=$(upper_uuid "$GROUP")
 fi
-if [ -n "$DATA_TARGET" ]; then
+if [ -n "$DATA_TARGET" ] && is_uuid "$DATA_TARGET"; then
     DATA_TARGET=$(upper_uuid "$DATA_TARGET")
 fi
 say "  container: ${CONTAINER:-unknown}"
 say "  volume group: ${GROUP:-unknown}"
 
 if [ -z "$DATA_TARGET" ] && [ -n "$CONTAINER" ] && [ "$HAVE_DISKUTIL" -eq 1 ] && [ "$HAVE_PLUTIL" -eq 1 ]; then
-    if diskutil apfs list "$CONTAINER" -plist > "$TMP_APFS" 2>/dev/null && [ -s "$TMP_APFS" ]; then
+    if diskutil apfs list -plist "$CONTAINER" > "$TMP_APFS" 2>/dev/null && [ -s "$TMP_APFS" ]; then
         vol_count=$(plist_extract_stdin "$TMP_APFS" "Containers.0.Volumes" array || echo 0)
         case "$vol_count" in
             [0-9]|[0-9][0-9])

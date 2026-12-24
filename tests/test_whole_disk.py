@@ -3321,6 +3321,202 @@ else:
         self.assertEqual(rc, 0, out)
         self.assertIn("'log' tool unavailable", out)
 
+    def test_preflight_preserves_lowercase_bsd_data_device(self):
+        with tempfile.TemporaryDirectory() as d:
+            bindir = os.path.join(d, "bin")
+            os.makedirs(bindir)
+            for tool in ("sed", "tee", "date", "awk"):
+                os.symlink(shutil.which(tool), os.path.join(bindir, tool))
+            seen_arg = os.path.join(d, "seen-data-arg.txt")
+            diskutil_path = os.path.join(bindir, "diskutil")
+            with open(diskutil_path, "w") as f:
+                f.write(f"""#!{sys.executable}
+import sys
+args = sys.argv[1:]
+if args[:3] == ["apfs", "listUsers", "-plist"]:
+    with open({seen_arg!r}, "w") as out:
+        out.write(args[3])
+sys.exit(1)
+""")
+            os.chmod(diskutil_path, 0o755)
+            plutil_path = os.path.join(bindir, "plutil")
+            with open(plutil_path, "w") as f:
+                f.write("#!/bin/sh\nexit 1\n")
+            os.chmod(plutil_path, 0o755)
+            out_log = os.path.join(d, "preflight.log")
+            subprocess.run(
+                ["/bin/bash", self.SCRIPT, "--data", "disk4s5", "--log", out_log],
+                env={"PATH": bindir, "TMPDIR": d, "HOME": d},
+                capture_output=True, text=True)
+            with open(seen_arg) as f:
+                self.assertEqual(f.read(), "disk4s5")
+
+
+class J715UsbGoLauncher(unittest.TestCase):
+    SCRIPT = os.path.join(HERE, "..", "tools", "whole-disk", "j715-1tr-usb-go.sh")
+    PREFLIGHT = os.path.join(HERE, "..", "tools", "whole-disk", "j715-1tr-preflight.sh")
+
+    def test_posix_sh_syntax_and_no_bashisms(self):
+        subprocess.run(["sh", "-n", self.SCRIPT], check=True)
+        subprocess.run(["bash", "--posix", "-n", self.SCRIPT], check=True)
+        with open(self.SCRIPT) as f:
+            code = "\n".join(line for line in f if not line.lstrip().startswith("#"))
+        self.assertNotIn("PIPESTATUS", code)
+        self.assertNotIn("1-BUILD-ON-MACOS.command", code)
+        self.assertIsNone(re.search(r"(?<![A-Za-z0-9_])local\s+", code))
+
+    def setup_mock_env(self, d, *, dry_run_mode="pass", gui_clobber_aura=False,
+                       include_app=True):
+        usb = os.path.join(d, "Volumes", "AURORA1TR")
+        vols = os.path.join(d, "Volumes")
+        os.makedirs(os.path.join(usb, "logs"))
+        shutil.copy2(self.SCRIPT, os.path.join(usb, "go"))
+        # Stub preflight so go tests focus on launcher orchestration.
+        pf = os.path.join(usb, "j715-1tr-preflight.sh")
+        with open(pf, "w") as f:
+            f.write("""#!/bin/bash
+log=""
+while [ $# -gt 0 ]; do
+  case "$1" in --log) log="$2"; shift ;; esac
+  shift
+done
+msg="RESULT: READY (mock)"
+echo "$msg"
+[ -n "$log" ] && echo "$msg" > "$log"
+exit 0
+""")
+        os.chmod(pf, 0o755)
+
+        # Full macOS volume (MUST be skipped).
+        macos = os.path.join(vols, "Macintosh HD")
+        os.makedirs(os.path.join(macos, "System", "Library", "CoreServices", "Finder.app"))
+        os.makedirs(os.path.join(macos, "usr", "bin"))
+        with open(os.path.join(macos, "System", "Library", "CoreServices",
+                               "SystemVersion.plist"), "w") as f:
+            f.write("<plist/>")
+        with open(os.path.join(macos, "usr", "bin", "sw_vers"), "w") as f:
+            f.write("#!/bin/sh\n")
+
+        # Finalized Aurora stub volume (HAS SystemVersion.plist AND install-config.json!).
+        stub = os.path.join(vols, "Aurora Fedora Remix")
+        os.makedirs(os.path.join(stub, "System", "Library", "CoreServices"))
+        with open(os.path.join(stub, "System", "Library", "CoreServices",
+                               "SystemVersion.plist"), "w") as f:
+            f.write("<plist/>")
+        os.makedirs(os.path.join(stub, "Aurora", "Recovery", "InstallData"))
+        with open(os.path.join(stub, "Aurora", "Recovery", "InstallData",
+                               "install-config.json"), "w") as f:
+            f.write("{}")
+        orig_aura = os.path.join(stub, "aura")
+        with open(orig_aura, "w") as f:
+            f.write("#!/bin/sh\nexec '/Volumes/Aurora Fedora Remix/Aurora Installer.app/Contents/MacOS/OmarchyRecovery' \"$@\"\n")
+        os.chmod(orig_aura, 0o755)
+
+        calls_log = os.path.join(d, "calls.log")
+        if include_app:
+            bin_path = os.path.join(usb, "Aurora Installer.app", "Contents", "MacOS",
+                                    "OmarchyRecovery")
+            os.makedirs(os.path.dirname(bin_path))
+            with open(bin_path, "w") as f:
+                f.write(f"""#!/bin/sh
+echo "ARGV:$*" >> {calls_log!r}
+if [ "$#" -eq 0 ]; then
+  if [ "{1 if gui_clobber_aura else 0}" = "1" ]; then
+    echo "#!/bin/sh" > {orig_aura!r}
+    echo "exec '{stub}/Aurora-WholeDisk-Eval.app/Contents/MacOS/OmarchyRecovery'" >> {orig_aura!r}
+  fi
+  echo "MOCK GUI LAUNCHED"
+  exit 0
+fi
+case "$*" in
+  *"--dry-run"*)
+    if [ "{dry_run_mode}" = "missing_prk" ]; then
+      case "$*" in
+        *"--accept-missing-recovery-key"*)
+          echo "Dry run: waived missing recovery record."
+          exit 0
+          ;;
+        *)
+          echo "This installation's Data volume has no recognized personal or iCloud FileVault recovery record. Removing macOS could leave only Erase Mac in Recovery Assistant and prevent future startup security changes. macOS was not removed." >&2
+          exit 1
+          ;;
+      esac
+    elif [ "{dry_run_mode}" = "fmm_error" ]; then
+      echo "Find My is on for this Mac. macOS was not removed." >&2
+      exit 1
+    else
+      echo "Dry run: nothing was changed."
+      exit 0
+    fi
+    ;;
+  *)
+    echo "MOCK EXECUTE: $*"
+    exit 0
+    ;;
+esac
+""")
+            # Deliberately leave non-executable on "FAT32" USB to test chmod after staging.
+            os.chmod(bin_path, 0o644)
+
+        return usb, vols, stub, orig_aura, calls_log
+
+    def test_detects_finalized_stub_and_handles_missing_recovery_record(self):
+        with tempfile.TemporaryDirectory() as d:
+            usb, vols, stub, orig_aura, calls_log = self.setup_mock_env(
+                d, dry_run_mode="missing_prk")
+            res = subprocess.run(
+                ["sh", os.path.join(usb, "go")],
+                input="y\ny\n",
+                env={**os.environ, "AURORA_USB_TEST_VOLUMES": vols, "TMPDIR": d},
+                capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn(f"Selected volume: {stub}", res.stdout)
+            self.assertIn("Retry dry-run WITH --accept-missing-recovery-key?", res.stdout)
+            self.assertIn("Dry-run PASSED cleanly.", res.stdout)
+            self.assertFalse(os.path.exists(os.path.join(stub, "Aurora-WholeDisk-Eval.app")))
+            with open(calls_log) as f:
+                calls = f.read().splitlines()
+            self.assertEqual(calls, [
+                "ARGV:--aura-command remove-macos --dry-run --accept-recovery-lockout-risk",
+                "ARGV:--aura-command remove-macos --dry-run --accept-recovery-lockout-risk --accept-missing-recovery-key",
+                "ARGV:--aura-command remove-macos --accept-recovery-lockout-risk --accept-missing-recovery-key",
+            ])
+
+    def test_gui_restores_original_aura_wrapper_on_exit(self):
+        with tempfile.TemporaryDirectory() as d:
+            usb, vols, stub, orig_aura, _ = self.setup_mock_env(d, gui_clobber_aura=True)
+            res = subprocess.run(
+                ["sh", os.path.join(usb, "go"), "--gui"],
+                env={**os.environ, "AURORA_USB_TEST_VOLUMES": vols, "TMPDIR": d},
+                capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertFalse(os.path.exists(os.path.join(stub, "Aurora-WholeDisk-Eval.app")))
+            with open(orig_aura) as f:
+                content = f.read()
+            self.assertIn("Aurora Installer.app", content)
+            self.assertNotIn("Aurora-WholeDisk-Eval.app", content)
+
+    def test_non_prk_dryrun_failure_does_not_offer_waiver_and_missing_app_names_prepare(self):
+        with tempfile.TemporaryDirectory() as d:
+            usb, vols, stub, _, _ = self.setup_mock_env(d, dry_run_mode="fmm_error")
+            res = subprocess.run(
+                ["sh", os.path.join(usb, "go")],
+                input="y\ny\n",
+                env={**os.environ, "AURORA_USB_TEST_VOLUMES": vols, "TMPDIR": d},
+                capture_output=True, text=True)
+            self.assertEqual(res.returncode, 1)
+            self.assertNotIn("accept-missing-recovery-key", res.stdout)
+            self.assertFalse(os.path.exists(os.path.join(stub, "Aurora-WholeDisk-Eval.app")))
+
+        with tempfile.TemporaryDirectory() as d:
+            usb, vols, _, _, _ = self.setup_mock_env(d, include_app=False)
+            res = subprocess.run(
+                ["sh", os.path.join(usb, "go")],
+                env={**os.environ, "AURORA_USB_TEST_VOLUMES": vols, "TMPDIR": d},
+                capture_output=True, text=True)
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("1-PREPARE-IN-MACOS.command", res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

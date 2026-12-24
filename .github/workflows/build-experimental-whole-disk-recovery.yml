@@ -77,7 +77,7 @@ jobs:
             echo 'Recovery executable links a framework unavailable in older Recovery OS' >&2
             exit 1
           fi
-          while read -r lib; do
+          while IFS= read -r lib; do
             [[ -n "$lib" ]] || continue
             case $lib in
               libswiftCore.dylib | libswiftDarwin.dylib | libswiftDispatch.dylib | libswiftObjectiveC.dylib | libswift_Concurrency.dylib) ;;
@@ -86,16 +86,19 @@ jobs:
                 exit 1
                 ;;
             esac
-          done < <(printf '%s\n' "$dependencies" | grep '/usr/lib/swift/' | grep -v ', weak)' | sed -E 's#.*/usr/lib/swift/([^ ]+).*#\1#')
+          done < <(printf '%s\n' "$dependencies" | awk '/\/usr\/lib\/swift\// && !/, weak\)/ { sub(/^.*\/usr\/lib\/swift\//, ""); sub(/[[:space:]].*$/, ""); print }')
           if grep -REn '^[[:space:]]*import[[:space:]]+(SwiftUI|Combine|CryptoKit|CryptoTokenKit)' Recovery/Sources; then
             echo 'Recovery sources import a framework unavailable in older Recovery OS' >&2
             exit 1
           fi
 
-          # Confirm experimental whole-disk CLI flags are compiled in.
-          strings "$BIN" | grep -q 'accept-recovery-lockout-risk'
-          strings "$BIN" | grep -q 'accept-missing-recovery-key'
-          strings "$BIN" | grep -q 'remove-macos'
+          # Confirm experimental whole-disk CLI flags are compiled in
+          # (avoid `strings | grep -q` under pipefail, which triggers SIGPIPE 141).
+          strings "$BIN" > "$OUT/bin.strings"
+          grep -Fq 'accept-recovery-lockout-risk' "$OUT/bin.strings"
+          grep -Fq 'accept-missing-recovery-key' "$OUT/bin.strings"
+          grep -Fq 'remove-macos' "$OUT/bin.strings"
+          rm -f "$OUT/bin.strings"
 
           cat > "$APP/Contents/Info.plist" <<'PLIST'
           <?xml version="1.0" encoding="UTF-8"?>

@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/bin/sh
 # SPDX-License-Identifier: MIT
 # Single-command paired-1TR USB launcher for J715 (M4 MacBook Air)
 # experimental whole-disk preflight and macOS removal.
@@ -6,8 +6,8 @@
 # Usage in macOS paired 1TR Recovery Terminal:
 #   sh /Volumes/AURORA1TR/go [--preflight | --gui | --volume <NAME>]
 #
-# Bash 3.2-safe; uses shell builtins for path/string work and checks Recovery
-# tools dynamically before calling them.
+# Strict POSIX sh & macOS Bash 3.2-safe; uses shell builtins for path/string
+# work and checks Recovery tools dynamically before calling them.
 
 set -u
 export LC_ALL=C
@@ -15,25 +15,28 @@ PATH="${PATH:+${PATH}:}/usr/bin:/bin:/usr/sbin:/sbin"
 
 # Resolve our own directory using shell builtins only (no dirname/readlink).
 resolve_usb_dir() {
-    local self="$1"
-    case "$self" in
+    _rud_self="$1"
+    case "$_rud_self" in
         /*) ;;
-        */*) self="${PWD}/${self}" ;;
-        *) self="${PWD}/${self}" ;;
+        */*) _rud_self="${PWD}/${_rud_self}" ;;
+        *) _rud_self="${PWD}/${_rud_self}" ;;
     esac
-    case "$self" in
-        */*) USB_DIR="${self%/*}" ;;
+    case "$_rud_self" in
+        */*) USB_DIR="${_rud_self%/*}" ;;
         *) USB_DIR="$PWD" ;;
     esac
     [ -n "$USB_DIR" ] || USB_DIR="/"
-    if cd "$USB_DIR" 2>/dev/null; then
-        USB_DIR="$(pwd)"
-        cd - >/dev/null 2>&1 || true
+    if [ -d "$USB_DIR" ]; then
+        USB_DIR="$(cd "$USB_DIR" && pwd)"
     fi
 }
 
 USB_DIR=""
 resolve_usb_dir "$0"
+
+TMP_ROOT="${TMPDIR:-/tmp}"
+TMP_ROOT="${TMP_ROOT%/}"
+[ -n "$TMP_ROOT" ] || TMP_ROOT="/tmp"
 
 MODE="interactive"
 EXPLICIT_VOL=""
@@ -42,6 +45,10 @@ LOGS_DIR="${USB_DIR}/logs"
 PREFLIGHT_SCRIPT="${USB_DIR}/j715-1tr-preflight.sh"
 APP_SRC="${USB_DIR}/Aurora Installer.app"
 STAGED_APP=""
+RC_TMPFILE="${TMP_ROOT}/aurora-go-rc.$$"
+AURA_BACKUP=""
+AURA_ORIG_PATH=""
+CLEANED_UP=0
 MOCK_MODE=0
 [ -n "${AURORA_USB_TEST_VOLUMES:-}" ] && MOCK_MODE=1
 
@@ -76,14 +83,49 @@ while [ $# -gt 0 ]; do
     shift
 done
 
+# Read file contents via shell builtin only (no cat/grep).
+file_contains() {
+    _fc_file="$1"
+    _fc_needle="$2"
+    _fc_line=""
+    [ -r "$_fc_file" ] || return 1
+    while IFS= read -r _fc_line || [ -n "$_fc_line" ]; do
+        case "$_fc_line" in
+            *"$_fc_needle"*) return 0 ;;
+        esac
+    done < "$_fc_file"
+    return 1
+}
+
+# shellcheck disable=SC2329  # invoked via trap
 cleanup() {
+    [ "$CLEANED_UP" -eq 0 ] || return 0
+    CLEANED_UP=1
+    rm -f "$RC_TMPFILE" 2>/dev/null || true
+    # If GUI launch invoked RecoveryActions.installCommand(), it overwrote
+    # <stub>/aura to point at Aurora-WholeDisk-Eval.app. Restore the original
+    # aura wrapper before deleting the temporary staged app.
+    if [ -n "$AURA_ORIG_PATH" ] && [ -n "$AURA_BACKUP" ] && [ -f "$AURA_BACKUP" ]; then
+        if [ -f "$AURA_ORIG_PATH" ] && file_contains "$AURA_ORIG_PATH" "Aurora-WholeDisk-Eval.app"; then
+            cp "$AURA_BACKUP" "$AURA_ORIG_PATH" 2>/dev/null || true
+            chmod 0755 "$AURA_ORIG_PATH" 2>/dev/null || true
+        fi
+        rm -f "$AURA_BACKUP" 2>/dev/null || true
+    elif [ -n "$AURA_ORIG_PATH" ] && [ -f "$AURA_ORIG_PATH" ]; then
+        if file_contains "$AURA_ORIG_PATH" "Aurora-WholeDisk-Eval.app"; then
+            rm -f "$AURA_ORIG_PATH" 2>/dev/null || true
+        fi
+    fi
     if [ -n "$STAGED_APP" ] && [ -e "$STAGED_APP" ]; then
         echo
         echo "Cleaning up temporary staged app: $STAGED_APP"
         rm -rf "$STAGED_APP" 2>/dev/null || true
     fi
 }
-trap cleanup EXIT HUP INT TERM
+trap cleanup EXIT
+trap 'cleanup; exit 129' HUP
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 # Timestamp helper (no dependency on GNU date flags).
 ts_now() {
@@ -94,97 +136,124 @@ ts_now() {
     fi
 }
 
-# Read file contents via shell builtin only (no cat).
-file_contains() {
-    local f="$1" needle="$2" line=""
-    [ -r "$f" ] || return 1
-    while IFS= read -r line || [ -n "$line" ]; do
-        case "$line" in
-            *"$needle"*) return 0 ;;
-        esac
-    done < "$f"
-    return 1
+# Run a command, streaming output live and saving to a log without PIPESTATUS.
+run_logged() {
+    _rl_log="$1"
+    shift
+    _rl_rc=0
+    if [ -d "$LOGS_DIR" ] && command -v tee >/dev/null 2>&1; then
+        rm -f "$RC_TMPFILE" 2>/dev/null || true
+        (
+            _rl_inner_rc=0
+            "$@" 2>&1 || _rl_inner_rc=$?
+            printf '%s\n' "$_rl_inner_rc" > "$RC_TMPFILE"
+        ) | tee "$_rl_log"
+        if [ -r "$RC_TMPFILE" ]; then
+            IFS= read -r _rl_rc < "$RC_TMPFILE" || _rl_rc=1
+            rm -f "$RC_TMPFILE" 2>/dev/null || true
+        else
+            _rl_rc=1
+        fi
+    elif [ -d "$LOGS_DIR" ]; then
+        "$@" >"$_rl_log" 2>&1 || _rl_rc=$?
+        while IFS= read -r _rl_line || [ -n "$_rl_line" ]; do
+            printf '%s\n' "$_rl_line"
+        done < "$_rl_log" 2>/dev/null || true
+    else
+        "$@" || _rl_rc=$?
+    fi
+    return "$_rl_rc"
 }
 
 # Print a compact summary from the preflight log using shell builtins.
 print_preflight_summary() {
-    local logf="$1" line=""
-    [ -r "$logf" ] || { echo "(preflight log not readable: $logf)"; return; }
+    _pps_log="$1"
+    _pps_line=""
+    [ -r "$_pps_log" ] || { echo "(preflight log not readable: $_pps_log)"; return; }
     echo
-    echo "=== Preflight Summary ($logf) ==="
-    while IFS= read -r line || [ -n "$line" ]; do
-        case "$line" in
+    echo "=== Preflight Summary ($_pps_log) ==="
+    while IFS= read -r _pps_line || [ -n "$_pps_line" ]; do
+        case "$_pps_line" in
             *"PASS"*|*"FAIL"*|*"WARN"*|*"ERROR"*|*"SKIP"*|*"SUMMARY"*|*"VolumeOwner"*|*"PersonalRecovery"*|*"iCloudRecovery"*|*"activation_lock"*|*"fmm-mobileme"*|*"RESULT:"*|*"STATUS:"*)
-                echo "  $line"
+                echo "  $_pps_line"
                 ;;
         esac
-    done < "$logf"
+    done < "$_pps_log"
     echo "=================================="
 }
 
 # Auto-detect the internal Aurora stub System volume.
+# NOTE: A finalized Aurora stub volume MUST have SystemVersion.plist present
+# (MacOSRemoval requires it), so never exclude volumes based on SystemVersion.plist.
+# Instead, exclude our USB drive and full macOS volumes (Finder.app / usr/bin/sw_vers)
+# and require Aurora stub configuration/recovery markers.
 STUB_VOL=""
 is_aurora_stub_vol() {
-    local cand="$1"
-    [ -d "$cand" ] || return 1
-    # Never pick our own USB drive or a full macOS system volume.
-    if [ "$cand" = "$USB_DIR" ]; then
+    _iasv_cand="$1"
+    [ -d "$_iasv_cand" ] || return 1
+    if [ "$_iasv_cand" = "$USB_DIR" ]; then
         return 1
     fi
-    if [ -e "$cand/System/Library/CoreServices/SystemVersion.plist" ]; then
+    # Reject full macOS System volumes.
+    if [ -d "$_iasv_cand/System/Library/CoreServices/Finder.app" ] ||
+       [ -e "$_iasv_cand/usr/bin/sw_vers" ]; then
         return 1
     fi
-    if [ -f "$cand/Aurora/Recovery/InstallData/install-config.json" ]; then
+    if [ -f "$_iasv_cand/Aurora/Recovery/InstallData/install-config.json" ] ||
+       [ -f "$_iasv_cand/Aurora/Recovery/account-target.json" ]; then
         return 0
     fi
-    if [ -f "$cand/Aurora Installer.app/Contents/Resources/install-config.json" ] ||
-       [ -f "$cand/Omarchy Installer.app/Contents/Resources/install-config.json" ]; then
+    if [ -f "$_iasv_cand/Aurora Installer.app/Contents/Resources/install-config.json" ] ||
+       [ -f "$_iasv_cand/Omarchy Installer.app/Contents/Resources/install-config.json" ]; then
         return 0
     fi
     return 1
 }
 
 detect_stub_volume() {
-    local cand="" found="" count=0
+    _dsv_cand=""
+    _dsv_found=""
+    _dsv_count=0
     if [ -n "$EXPLICIT_VOL" ]; then
         case "$EXPLICIT_VOL" in
-            /*) cand="$EXPLICIT_VOL" ;;
-            *) cand="${VOLUMES_ROOT}/${EXPLICIT_VOL}" ;;
+            /*) _dsv_cand="$EXPLICIT_VOL" ;;
+            *) _dsv_cand="${VOLUMES_ROOT}/${EXPLICIT_VOL}" ;;
         esac
-        if [ -d "$cand" ]; then
-            STUB_VOL="$cand"
+        if [ -d "$_dsv_cand" ]; then
+            STUB_VOL="$_dsv_cand"
             return 0
         fi
-        echo "ERROR: specified volume not found: $cand" >&2
+        echo "ERROR: specified volume not found: $_dsv_cand" >&2
         return 1
     fi
-    for cand in "${VOLUMES_ROOT}"/*; do
-        [ -d "$cand" ] || continue
-        if is_aurora_stub_vol "$cand"; then
-            found="$cand"
-            count=$((count + 1))
-            echo "  detected Aurora stub volume: $cand"
+    for _dsv_cand in "${VOLUMES_ROOT}"/*; do
+        [ -d "$_dsv_cand" ] || continue
+        if is_aurora_stub_vol "$_dsv_cand"; then
+            _dsv_found="$_dsv_cand"
+            _dsv_count=$((_dsv_count + 1))
+            echo "  detected Aurora stub volume: $_dsv_cand"
         fi
     done
-    if [ "$count" -eq 1 ]; then
-        STUB_VOL="$found"
+    if [ "$_dsv_count" -eq 1 ]; then
+        STUB_VOL="$_dsv_found"
         return 0
-    elif [ "$count" -eq 0 ]; then
+    elif [ "$_dsv_count" -eq 0 ]; then
         echo "ERROR: could not auto-detect an Aurora stub volume under $VOLUMES_ROOT." >&2
         echo "       Pass --volume <NAME> after checking: ls -la $VOLUMES_ROOT" >&2
         return 1
     else
-        echo "ERROR: multiple Aurora stub volumes detected ($count)." >&2
+        echo "ERROR: multiple Aurora stub volumes detected ($_dsv_count)." >&2
         echo "       Pass --volume <NAME> to select the right one." >&2
         return 1
     fi
 }
 
 ask_yes_no() {
-    local prompt="$1" ans=""
-    printf '%s [y/N]: ' "$prompt"
-    IFS= read -r ans || ans=""
-    case "$ans" in
+    _ayn_prompt="$1"
+    _ayn_ans=""
+    printf '%s [y/N]: ' "$_ayn_prompt"
+    IFS= read -r _ayn_ans || _ayn_ans=""
+    case "$_ayn_ans" in
         y|Y|yes|YES|Yes) return 0 ;;
         *) return 1 ;;
     esac
@@ -226,10 +295,12 @@ if [ ! -f "$PREFLIGHT_SCRIPT" ]; then
 fi
 if [ -d "$LOGS_DIR" ]; then
     bash "$PREFLIGHT_SCRIPT" --volume "$STUB_VOL" --log "$PREFLIGHT_LOG" || PREFLIGHT_RC=$?
+    if [ -r "$PREFLIGHT_LOG" ]; then
+        print_preflight_summary "$PREFLIGHT_LOG"
+    fi
 else
     bash "$PREFLIGHT_SCRIPT" --volume "$STUB_VOL" || PREFLIGHT_RC=$?
 fi
-print_preflight_summary "$PREFLIGHT_LOG"
 echo "Preflight exit code: $PREFLIGHT_RC"
 
 if [ "$MODE" = "preflight" ]; then
@@ -242,10 +313,10 @@ fi
 #    (NEVER overwriting the original Aurora Installer.app!).
 echo
 echo "[3/4] Staging experimental Recovery app (leaving original untouched)..."
-if [ ! -d "$APP_SRC" ] || [ ! -x "$APP_SRC/Contents/MacOS/OmarchyRecovery" ]; then
-    echo "ERROR: prebuilt experimental app not found or not executable:" >&2
+if [ ! -d "$APP_SRC" ] || [ ! -f "$APP_SRC/Contents/MacOS/OmarchyRecovery" ]; then
+    echo "ERROR: prebuilt experimental app not found:" >&2
     echo "       $APP_SRC/Contents/MacOS/OmarchyRecovery" >&2
-    echo "       If needed, run 1-BUILD-ON-MACOS.command from macOS first." >&2
+    echo "       Double-click 1-PREPARE-IN-MACOS.command from macOS first." >&2
     exit 1
 fi
 
@@ -261,17 +332,29 @@ if ! cp -R "$APP_SRC" "$STAGED_APP"; then
     STAGED_APP=""
     exit 1
 fi
-chmod +x "$STAGED_APP/Contents/MacOS/OmarchyRecovery" 2>/dev/null || true
 STAGED_BIN="$STAGED_APP/Contents/MacOS/OmarchyRecovery"
+chmod 0755 "$STAGED_BIN" 2>/dev/null || true
+if [ ! -x "$STAGED_BIN" ]; then
+    echo "ERROR: staged Recovery binary is not executable: $STAGED_BIN" >&2
+    exit 1
+fi
 echo "Staged app:      $STAGED_APP"
 
 if [ "$MODE" = "gui" ]; then
+    # Back up existing <stub>/aura wrapper because GUI startup runs
+    # RecoveryActions.installCommand() pointing at the staged bundle.
+    AURA_ORIG_PATH="${STUB_VOL}/aura"
+    if [ -f "$AURA_ORIG_PATH" ]; then
+        AURA_BACKUP="${TMP_ROOT}/aurora-go-orig-aura.$$"
+        cp "$AURA_ORIG_PATH" "$AURA_BACKUP" 2>/dev/null || AURA_BACKUP=""
+    fi
     echo
     echo "[4/4] Launching staged experimental app GUI..."
     echo "      Use Utilities -> Remove macOS... inside the app."
     echo "      Temporary app will be removed when the GUI exits."
-    "$STAGED_BIN"
-    exit $?
+    GUI_RC=0
+    "$STAGED_BIN" || GUI_RC=$?
+    exit "$GUI_RC"
 fi
 
 # 5. Run dry-run first (saves full output to USB logs/).
@@ -279,17 +362,13 @@ echo
 echo "[4/4] Running remove-macos --dry-run..."
 EXTRA_ARGS=""
 DRYRUN_RC=0
-if [ -d "$LOGS_DIR" ] && command -v tee >/dev/null 2>&1; then
-    "$STAGED_BIN" --aura-command remove-macos --dry-run --accept-recovery-lockout-risk 2>&1 | tee "$DRYRUN_LOG"
-    DRYRUN_RC=${PIPESTATUS[0]}
-else
-    "$STAGED_BIN" --aura-command remove-macos --dry-run --accept-recovery-lockout-risk >"$DRYRUN_LOG" 2>&1
-    DRYRUN_RC=$?
-    while IFS= read -r _line || [ -n "$_line" ]; do echo "$_line"; done < "$DRYRUN_LOG" 2>/dev/null || true
-fi
+run_logged "$DRYRUN_LOG" \
+    "$STAGED_BIN" --aura-command remove-macos --dry-run --accept-recovery-lockout-risk || DRYRUN_RC=$?
 
 if [ "$DRYRUN_RC" -ne 0 ]; then
-    if file_contains "$DRYRUN_LOG" "PersonalRecovery" ||
+    if file_contains "$DRYRUN_LOG" "FileVault recovery record" ||
+       file_contains "$DRYRUN_LOG" "recovery record" ||
+       file_contains "$DRYRUN_LOG" "PersonalRecovery" ||
        file_contains "$DRYRUN_LOG" "iCloudRecovery" ||
        file_contains "$DRYRUN_LOG" "recovery key" ||
        file_contains "$DRYRUN_LOG" "accept-missing-recovery-key"; then
@@ -305,14 +384,9 @@ if [ "$DRYRUN_RC" -ne 0 ]; then
         if ask_yes_no "Retry dry-run WITH --accept-missing-recovery-key?"; then
             EXTRA_ARGS="--accept-missing-recovery-key"
             DRYRUN_RC=0
-            if [ -d "$LOGS_DIR" ] && command -v tee >/dev/null 2>&1; then
-                "$STAGED_BIN" --aura-command remove-macos --dry-run --accept-recovery-lockout-risk --accept-missing-recovery-key 2>&1 | tee "$DRYRUN_LOG"
-                DRYRUN_RC=${PIPESTATUS[0]}
-            else
-                "$STAGED_BIN" --aura-command remove-macos --dry-run --accept-recovery-lockout-risk --accept-missing-recovery-key >"$DRYRUN_LOG" 2>&1
-                DRYRUN_RC=$?
-                while IFS= read -r _line || [ -n "$_line" ]; do echo "$_line"; done < "$DRYRUN_LOG" 2>/dev/null || true
-            fi
+            run_logged "$DRYRUN_LOG" \
+                "$STAGED_BIN" --aura-command remove-macos --dry-run \
+                --accept-recovery-lockout-risk --accept-missing-recovery-key || DRYRUN_RC=$?
         else
             echo "Aborted safely. Nothing was modified. Log: $DRYRUN_LOG"
             exit "$DRYRUN_RC"
@@ -339,11 +413,11 @@ fi
 
 echo
 echo "Launching remove-macos (Swift will prompt for confirmation phrase + owner password)..."
+EXEC_RC=0
 if [ -n "$EXTRA_ARGS" ]; then
-    "$STAGED_BIN" --aura-command remove-macos --accept-recovery-lockout-risk "$EXTRA_ARGS"
+    "$STAGED_BIN" --aura-command remove-macos --accept-recovery-lockout-risk "$EXTRA_ARGS" || EXEC_RC=$?
 else
-    "$STAGED_BIN" --aura-command remove-macos --accept-recovery-lockout-risk
+    "$STAGED_BIN" --aura-command remove-macos --accept-recovery-lockout-risk || EXEC_RC=$?
 fi
-EXEC_RC=$?
 echo "remove-macos exited with status: $EXEC_RC"
 exit "$EXEC_RC"
