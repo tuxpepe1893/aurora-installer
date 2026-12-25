@@ -7,6 +7,10 @@
     case metadataChanged
     case invalidPolicy
     case invalidLayout
+    /// A resize of the disk stopped between its steps, so an APFS container is
+    /// smaller than the partition around it. No data is lost.
+    case containerSmallerThanPartition(
+      partition: String, partitionBytes: UInt64, containerBytes: UInt64, freeBytes: UInt64)
     case invalidFirmwareVersion
     case systemVolumeUnreadable
     case queryTimedOut
@@ -20,9 +24,43 @@
       case .invalidPolicy, .invalidFirmwareVersion:
         "Couldn’t verify this Mac’s requirements."
       case .invalidLayout: "The internal disk changed or couldn’t be verified."
+      case .containerSmallerThanPartition:
+        "An earlier resize of this disk hasn’t finished, for example a shrink that was "
+          + "interrupted. Nothing is lost: macOS and your files are intact, and this check "
+          + "changed nothing."
       case .systemVolumeUnreadable: "Couldn’t safely check a system volume."
       case .queryTimedOut: "macOS took too long to check the disk. Try again."
       case .queryFailed: "macOS couldn’t finish the disk check."
+      }
+    }
+
+    /// What the person can do, for an error with a way out of its own.
+    var recoverySuggestion: String? {
+      switch self {
+      case .containerSmallerThanPartition(let partition, let size, let container, let free):
+        let restart = """
+          If a resize is still running, let it finish and choose Check again. \
+          If it’s stuck or was interrupted, restart this Mac and open the installer again.
+          """
+        // The size that repaired the Mac of issue #781: 1 GiB above the
+        // container's. It's for after the restart, which can rename partitions.
+        let target = container + (1 << 30)
+        let command = """
+          If this page comes back, end the resize in Terminal: \
+          run sudo diskutil apfs resizeContainer \(partition) \(target) and enter your password. \
+          You can select and copy the command in Details. \
+          When it finishes, choose Check again.
+          """
+        let log = """
+          If the installer still stops, save the Installer Log (Command-L) \
+          and share it on GitHub Issues.
+          """
+        // macOS cuts the partition to that size. So the size has to lie inside
+        // it, and the container needs as much free as the partition loses
+        // (otherwise error -69605).
+        let applies = target < size && size - target <= free
+        return (applies ? [restart, command, log] : [restart, log]).joined(separator: " ")
+      default: return nil
       }
     }
   }

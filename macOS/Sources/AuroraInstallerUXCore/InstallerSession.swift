@@ -1829,7 +1829,9 @@
 
     public var powerButtonGuide: MacPowerButtonGuide { lastHost?.powerButtonGuide ?? .generic }
 
-    public func prepareRecoveryHandoffAndShutdown() async throws -> Bool {
+    public func prepareRecoveryHandoffAndShutdown(
+      choosingStartupDisk: MachineOwnerAuthorization? = nil
+    ) async throws -> Bool {
       guard !isBusy else { return false }
       isBusy = true
       defer { isBusy = false }
@@ -1844,7 +1846,8 @@
       if let originalTarget, originalTarget != target {
         throw AccountSetupFailure("The Recovery target changed. Check this Mac again.")
       }
-      let reply = try await environment.prepareRecoveryHandoff(ticket: ticket)
+      let reply = try await environment.prepareRecoveryHandoff(
+        ticket: ticket, choosingStartupDisk: choosingStartupDisk)
       guard reply.target == target, reply.ticket == ticket else {
         throw AccountSetupFailure("The Recovery target changed. Check this Mac again.")
       }

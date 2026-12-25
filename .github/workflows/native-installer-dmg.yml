@@ -68,8 +68,8 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
       XCODEBUILDMCP_SENTRY_DISABLED: 'true'
       AURORA_DEVELOPER_BUILD: ${{ inputs.test-local-payloads && '1' || '0' }}
-      # AURORA_ENABLE_OMARCHY is set by the catalog step: 1 exactly when the
-      # profiles revision publishes omarchy-hyprland and this build bundles it.
+      # AURORA_ENABLE_OMARCHY is set by the catalog step: 1 only in the Omarchy
+      # flavour, which bundles omarchy-hyprland.
       AURORA_FLAVOUR: ${{ inputs.flavour }}
       AURORA_PLAYGROUND: ${{ inputs.playground && '1' || '0' }}
       AURORA_LOCAL_PAYLOAD_TEST_BUILD: ${{ inputs.test-local-payloads && '1' || '0' }}
@@ -173,11 +173,12 @@ jobs:
           expected={f'{d}-{s}' for d in ('fedora','arch','nixos','debian') for s in ('kde','gnome','minimal')}
           opt_in={'omarchy-hyprland'} | {f'ubuntu-{s}' for s in ('gnome','minimal')}
           assert expected <= {p.name for p in source.iterdir()} <= expected | opt_in
-          # Omarchy ships whenever this revision publishes its profile, with the
-          # same checks as every other profile. The app enables Omarchy exactly
-          # then: an Omarchy it can't install must never be offered.
-          omarchy=(source/'omarchy-hyprland').exists() or (source/'omarchy-hyprland').is_symlink()
-          assert omarchy or os.environ['AURORA_FLAVOUR']!='omarchy','the Omarchy flavour needs omarchy-hyprland at this profiles revision'
+          # Only the Omarchy flavour carries Omarchy, with the same checks as
+          # every other profile. The Aurora Installer links to Omarchy's own
+          # installer and must not hold a profile for it.
+          published=(source/'omarchy-hyprland').exists() or (source/'omarchy-hyprland').is_symlink()
+          omarchy=os.environ['AURORA_FLAVOUR']=='omarchy'
+          assert published or not omarchy,'the Omarchy flavour needs omarchy-hyprland at this profiles revision'
           # Ubuntu ships the same way, both profiles or none: an app without
           # them hides Ubuntu.
           ubuntu_profiles={f'ubuntu-{s}' for s in ('gnome','minimal')}
@@ -214,7 +215,7 @@ jobs:
               environment.write(f'AURORA_ENABLE_OMARCHY={int(omarchy)}\nAURORA_BUNDLE_UBUNTU={int(ubuntu)}\n')
           with open(os.environ['GITHUB_OUTPUT'],'a') as output:
               output.write(f'omarchy={str(omarchy).lower()}\nubuntu={str(ubuntu).lower()}\n')
-          print('Omarchy', 'bundled' if omarchy else 'not published at this revision')
+          print('Omarchy', 'bundled' if omarchy else 'not in this flavour')
           print('Ubuntu', 'bundled' if ubuntu else 'not published at this revision')
           PYCATALOGS
       - name: Require catalogs paired with this execution contract

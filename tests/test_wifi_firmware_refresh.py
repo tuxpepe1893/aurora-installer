@@ -45,6 +45,17 @@ def wifi_tree(tag, boards=("hokkaido", "maldives")):
     return t
 
 
+def own_digests(tree, board="hokkaido"):
+    """What all_firmware holds of a raw tree: the board's files, links as copies."""
+    out = {}
+    for rel, v in tree.items():
+        if board in rel:
+            if isinstance(v, tuple):
+                v = tree[f"{rel.rsplit('/', 1)[0]}/{v[1]}"]
+            out[rel] = awf.sha256(v)
+    return out
+
+
 class FakeVol:
     """The parts of apfs_ro.Volume the tool uses, over an in-memory tree."""
 
@@ -225,6 +236,40 @@ class UpdateTest(Case):
         self.assertEqual(awf.tree_hashes(esp), before)
         self.assertFalse(self.backups.exists())
 
+    def test_an_esp_with_only_this_board_is_not_a_change(self):
+        # The installer writes this Mac's board, macOS ships every one. This
+        # board's aliases can name another board's file.
+        system = wifi_tree("old")
+        system["C-4387__s-C2/maldives.trx"] = system["C-4387__s-C2/hokkaido.trx"]
+        system["C-4387__s-C2/hokkaido.trx"] = ("link", "maldives.trx")
+        esp = make_esp(self.root, wifi_tree("old", boards=(BOARD,)))
+        before = awf.tree_hashes(esp)
+        # No room for a second vendorfw, and none is needed.
+        with Disk(esp, awf.tree_size(esp)).patch():
+            self.assertEqual(self.update(esp, self.macos(system)), "identical")
+        self.assertEqual(awf.tree_hashes(esp), before)
+
+    def test_other_boards_files_go_with_the_next_change(self):
+        # An earlier version of the tool put every board's files on the ESP.
+        esp = make_esp(self.root, wifi_tree("old"))
+        system = wifi_tree("old", boards=("hokkaido", "maldives", "hokkaidox"))
+        self.assertEqual(self.update(esp, self.macos(system)), "identical")
+        # A chain of links through other boards' files, and one to nothing.
+        system = wifi_tree("new", boards=("hokkaido", "maldives", "hokkaidox"))
+        d = "C-4387__s-C2"
+        system[f"{d}/hokkaido.trx"] = ("link", "maldives-X0.trx")
+        system[f"{d}/hokkaido.sig"] = ("link", "gone.sig")
+        self.assertEqual(self.update(esp, self.macos(system)), "updated")
+        wifi = {k: v for k, v in self.manifest(esp).items() if k.startswith(awf.PKG_PREFIX)}
+        self.assertEqual({k.split(",")[1].split(".")[0].split("-")[0] for k in wifi}, {BOARD})
+        self.assertEqual(wifi["brcm/brcmfmac4387c2-pcie.apple,hokkaido.bin"],
+                         awf.sha256(b"new maldives firmware"))
+        raw = awf.raw_wifi(esp / "asahi" / "all_firmware.tar.gz")
+        self.assertEqual(raw[f"{d}/hokkaido.trx"], awf.sha256(b"new maldives firmware"))
+        self.assertEqual({rel for rel in raw if "maldives" in rel or "hokkaidox" in rel
+                          or rel.endswith(".sig")}, set())
+        self.assertEqual(self.update(esp, self.macos(system)), "identical")
+
     def test_newer_macos_replaces_only_wifi(self):
         esp = make_esp(self.root, wifi_tree("old"))
         old = self.manifest(esp)
@@ -241,7 +286,7 @@ class UpdateTest(Case):
         self.assertNotEqual(new[name], old[name])
         # all_firmware now carries the macOS tree, so a later rebuild agrees.
         self.assertEqual(awf.raw_wifi(esp / "asahi" / "all_firmware.tar.gz"),
-                         awf.tree_digest(new_tree))
+                         own_digests(new_tree))
         with tarfile.open(esp / "asahi" / "all_firmware.tar.gz") as tar:
             names = tar.getnames()
         self.assertIn("firmware/bluetooth/BCM4387C2_hokkaido.bin", names)
@@ -298,11 +343,11 @@ class UpdateTest(Case):
                         esp / "asahi" / "all_firmware.tar.gz")
         self.assertEqual(self.update(esp, self.macos(new_tree)), "updated")
         self.assertEqual(awf.raw_wifi(esp / "asahi" / "all_firmware.tar.gz"),
-                         awf.tree_digest(new_tree))
+                         own_digests(new_tree))
         self.assertEqual(self.update(esp, self.macos(new_tree)), "identical")
 
     def test_too_little_space_refuses_before_building_anything(self):
-        esp = make_esp(self.root, wifi_tree("old"))
+        esp = make_esp(self.root, wifi_tree("old", boards=(BOARD,)))
         before = awf.tree_hashes(esp)
         full = types.SimpleNamespace(f_bavail=0, f_frsize=4096)
         built = AssertionError("staged a package the ESP cannot hold")
@@ -358,7 +403,7 @@ class UpdateTest(Case):
         self.assertEqual(awf.leftovers(esp), [])
         self.assertEqual(self.manifest(esp), self.manifest(ref) | self.manifest(esp))
         self.assertEqual(awf.raw_wifi(esp / "asahi" / "all_firmware.tar.gz"),
-                         awf.tree_digest(wifi_tree("new")))
+                         own_digests(wifi_tree("new")))
 
     def test_raw_tree_with_a_member_twice_reads_as_tar_extracts_it(self):
         tree = wifi_tree("old")
@@ -412,19 +457,19 @@ class UpdateTest(Case):
         self.assertEqual(awf.tree_hashes(esp), before)
 
     def test_raw_tree_with_a_hard_link_to_nothing_is_rebuilt_not_a_crash(self):
-        esp, tree = self.hard_link_esp("maldives.clmb", "firmware/wifi/C-4387__s-C2/gone.clmb")
-        self.assertNotIn("C-4387__s-C2/maldives.clmb",
+        esp, tree = self.hard_link_esp("hokkaido.clmb", "firmware/wifi/C-4387__s-C2/gone.clmb")
+        self.assertNotIn("C-4387__s-C2/hokkaido.clmb",
                          awf.raw_wifi(esp / "asahi" / "all_firmware.tar.gz"))
         self.assertEqual(self.update(esp, self.macos(tree)), "updated")
         self.assertEqual(awf.raw_wifi(esp / "asahi" / "all_firmware.tar.gz"),
-                         awf.tree_digest(tree))
+                         own_digests(tree))
 
     def assert_bad_hard_link_is_rebuilt(self, linkname, before=()):
-        esp, tree = self.hard_link_esp("maldives.clmb", linkname, before)
+        esp, tree = self.hard_link_esp("hokkaido.clmb", linkname, before)
         all_fw = esp / "asahi" / "all_firmware.tar.gz"
-        self.assertNotIn("C-4387__s-C2/maldives.clmb", awf.raw_wifi(all_fw))
+        self.assertNotIn("C-4387__s-C2/hokkaido.clmb", awf.raw_wifi(all_fw))
         self.assertEqual(self.update(esp, self.macos(tree)), "updated")
-        self.assertEqual(awf.raw_wifi(all_fw), awf.tree_digest(tree))
+        self.assertEqual(awf.raw_wifi(all_fw), own_digests(tree))
 
     def test_hard_link_to_a_directory_is_rebuilt_not_a_crash(self):
         self.assert_bad_hard_link_is_rebuilt("firmware/wifi/C-4387__s-C2")
@@ -499,7 +544,7 @@ class UpdateTest(Case):
         with mock.patch.object(awf.BroadcomWiFi, "convert", convert):
             self.assertEqual(self.update(esp, self.macos(tree)), "updated")
         self.assertEqual(awf.raw_wifi(esp / "asahi" / "all_firmware.tar.gz"),
-                         awf.tree_digest(tree))
+                         own_digests(tree))
 
     def test_raw_tree_that_does_not_read_is_not_a_crash(self):
         esp = make_esp(self.root, wifi_tree("old"))
@@ -534,7 +579,7 @@ class UpdateTest(Case):
         esp = make_esp(self.root, wifi_tree("old"))
         new_tree = wifi_tree("new")
         self.update(esp, self.macos(new_tree))
-        ref = make_esp(self.root / "ref", new_tree)
+        ref = make_esp(self.root / "ref", wifi_tree("new", boards=(BOARD,)))
         self.assertEqual((esp / "vendorfw" / "manifest.txt").read_text(),
                          (ref / "vendorfw" / "manifest.txt").read_text())
 
@@ -1272,7 +1317,7 @@ class MainTest(Case):
         manifest = awf.radio_in(awf.parse_manifest(
             (self.esp / "vendorfw" / "manifest.txt").read_text("ascii")))
         self.assertEqual({k: v for k, v in manifest.items() if k.startswith(awf.PKG_PREFIX)}, {
-            k: v.sha for k, v in awf.converted(self.staged_new()).items()})
+            k: v.sha for k, v in awf.converted(self.staged_new()).items() if BOARD in k})
         self.assertEqual(awf.esp_wifi_digest(self.esp), awf.sha256("".join(
             f"{k} {v}\n" for k, v in sorted(manifest.items())).encode()))
         self.assertIsNone(awf.read_state().get("refused_build"))
@@ -1443,7 +1488,7 @@ class SelectionTest(Case):
         res = self.update(esp, macos)
         self.assertEqual(res, "updated")
         self.assertEqual(awf.raw_wifi(esp / "aurora" / "all_firmware.tar.gz"),
-                         awf.tree_digest(new_tree))
+                         own_digests(new_tree))
         self.assertFalse((esp / "asahi" / "all_firmware.tar.gz").exists())
         backups = list(self.backups.iterdir())
         self.assertEqual((backups[0] / awf.ALL_FIRMWARE_PATH_FILE).read_text().strip(),

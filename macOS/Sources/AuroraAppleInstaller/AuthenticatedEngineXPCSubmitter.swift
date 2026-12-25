@@ -420,6 +420,13 @@
       return try JSONDecoder().decode(AuroraRemovalReply.self, from: data)
     }
 
+    public func recoveryHandoff(
+      ticket: String, choosingStartupDisk owner: MachineOwnerAuthorization
+    ) async throws -> RecoveryAccountReply {
+      try await recoveryAccount(
+        action: "handoff", ticket: ticket, username: owner.username, password: owner.password)
+    }
+
     public func recoveryAccount(
       action: String, ticket: String = "", username: String = "", password: Data = Data()
     ) async throws -> RecoveryAccountReply {

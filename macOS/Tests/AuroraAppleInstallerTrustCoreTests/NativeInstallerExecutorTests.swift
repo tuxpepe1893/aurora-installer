@@ -880,6 +880,12 @@
       XCTAssertEqual(
         summary(.osPartitions, NativeOSPartitionError.changedLayout),
         "The disk changed after you approved the plan (NativeOSPartitionError.changedLayout).")
+      let unfinishedResize = NativeInspectionError.containerSmallerThanPartition(
+        partition: "disk0s2", partitionBytes: 8192, containerBytes: 4096, freeBytes: 0)
+      XCTAssertEqual(
+        summary(.apfs, unfinishedResize),
+        "The disk changed after you approved the plan "
+          + "(NativeInspectionError.containerSmallerThanPartition).")
       XCTAssertEqual(
         summary(.stubFiles, NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC))),
         "A volume ran out of space during the macOS boot files check (NSError NSPOSIXErrorDomain 28)."

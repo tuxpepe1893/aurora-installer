@@ -821,7 +821,7 @@
       case NativeAPFSError.changedLayout, NativeAPFSError.changedTarget,
         NativeOSPartitionError.changedLayout, NativeHandoffValidationError.changedLayout,
         NativeInstallAdmissionError.existingInstallation, NativeInstallAdmissionError.deviceChanged,
-        NativeInspectionError.invalidLayout:
+        NativeInspectionError.invalidLayout, NativeInspectionError.containerSmallerThanPartition:
         true
       default: false
       }

@@ -409,6 +409,35 @@
         before.containers.filter { $0.storeUUID != secondary })
     }
 
+    /// The review draws only each line's title, so it has to name everything
+    /// a person could miss in the container.
+    func testTheReviewNamesEverySystemAndDataVolumeOfAContainer() throws {
+      let backup = RemovalVolume(uuid: Fixture.uuid(741), name: "Backups", roles: ["Backup"])
+      let photos = RemovalVolume(uuid: Fixture.uuid(742), name: "Photo Archive", roles: [])
+      let music = RemovalVolume(uuid: Fixture.uuid(743), name: "Music", roles: [])
+      let leftData = RemovalVolume(
+        uuid: Fixture.uuid(744), name: "Old Mac - Data", roles: ["Data"], group: Fixture.uuid(744))
+      let systems =
+        Fixture.systemVolumes("macOS Beta", number: 71)
+        + Fixture.systemVolumes("macOS Work", number: 72)
+      let cases: [([RemovalVolume], String)] = [
+        (
+          systems + [photos, backup],
+          "Startup container “macOS Beta”, “macOS Work”, “Photo Archive”, “Backups”"
+        ),
+        ([photos, music], "APFS container “Photo Archive”, “Music”"),
+        ([leftData], "APFS container “Old Mac - Data”"),
+        (Fixture.systemVolumes("macOS Beta", number: 71), "Startup container “macOS Beta”"),
+      ]
+      for (volumes, title) in cases {
+        let fixture = try Fixture.base()
+        let store = fixture.addContainer(
+          uuid: Fixture.uuid(701), size: 60 << 30, after: 1 << 30, volumes: volumes)
+        let part = try XCTUnwrap(fixture.disk.state.partitions.first { $0.uuid == store })
+        XCTAssertEqual(RemovalText.erasedItem(part, fixture.disk.state).title, title)
+      }
+    }
+
     func testTheRunningStoreIsProtectedEvenWhenItIsNotTheFirstMacOS() throws {
       let fixture = try Fixture.base()
       let secondary = fixture.addContainer(

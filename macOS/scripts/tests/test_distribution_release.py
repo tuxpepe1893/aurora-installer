@@ -984,8 +984,8 @@ def extract_heredoc(script, tag):
 
 
 class NativeInstallerDmgWorkflowOmarchyTests(unittest.TestCase):
-    """The release bundles Omarchy, and builds with it enabled, exactly when
-    the pinned profiles revision publishes omarchy-hyprland."""
+    """Only the Omarchy flavour bundles Omarchy and builds with it enabled; the
+    Aurora flavour links to Omarchy's own installer."""
 
     WORKFLOW = NativeInstallerDmgWorkflowTagTests.WORKFLOW
 
@@ -1035,10 +1035,19 @@ class NativeInstallerDmgWorkflowOmarchyTests(unittest.TestCase):
     def loaded(self):
         return sorted(path.name for path in (self.runner_temp / "alpha-catalogs/Profiles").iterdir())
 
-    def test_a_published_omarchy_profile_is_bundled_and_enabled(self):
+    def test_the_aurora_flavour_never_bundles_omarchy(self):
         for profile in CORE_PROFILES + ["omarchy-hyprland"]:
             self.publish(profile)
         result = self.load()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.loaded(), sorted(CORE_PROFILES))
+        self.assertEqual(self.github_env.read_text(), "AURORA_ENABLE_OMARCHY=0\nAURORA_BUNDLE_UBUNTU=0\n")
+        self.assertEqual(self.github_output.read_text(), "omarchy=false\nubuntu=false\n")
+
+    def test_the_omarchy_flavour_bundles_and_enables_omarchy(self):
+        for profile in CORE_PROFILES + ["omarchy-hyprland"]:
+            self.publish(profile)
+        result = self.load(flavour="omarchy")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.loaded(), sorted(CORE_PROFILES + ["omarchy-hyprland"]))
         omarchy = self.runner_temp / "alpha-catalogs/Profiles/omarchy-hyprland"
@@ -1094,7 +1103,7 @@ class NativeInstallerDmgWorkflowOmarchyTests(unittest.TestCase):
                 for profile in CORE_PROFILES:
                     self.publish(profile)
                 self.publish("omarchy-hyprland", missing=(missing,))
-                result = self.load()
+                result = self.load(flavour="omarchy")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(self.github_env.exists())
 

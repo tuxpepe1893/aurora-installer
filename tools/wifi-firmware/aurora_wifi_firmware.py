@@ -24,6 +24,9 @@ differs from the ESP's package it puts it in:
   vendorfw/                  the converted files replace the old set; every
                              other file stays, by path, hash and mode
 
+Broadcom Wi-Fi is this Mac's board only, in both places, as the installer
+writes it: macOS ships every board's files.
+
 Both are backed up to /var/lib/aurora-rollback/ first. The new firmware is
 used from the next boot; nothing is reloaded at runtime. The boot after a
 change checks that the drivers came up with it and puts the previous files
@@ -97,6 +100,11 @@ VERIFY_WAIT = 150
 FAILED = ("Dongle setup failed", "brcmf_fw_crashed", "firmware: failed to load brcm/brcmfmac",
           "brcmf_pcie_download_fw_nvram: FW failed to initialize", "brcmf_pcie_setup: Dongle setup")
 UP = re.compile(r"brcmf_c_preinit_dcmds: Firmware: (\S+) wl0: (.*?) version (\S+)")
+# Boots a change may go without Wi-Fi associating before it is put back, when
+# nothing else is wrong: no known network in range looks the same.
+LINK_BOOTS = 3
+# A driver's own report that it tried to associate and could not.
+CONNECT_FAILED = re.compile(r"mt7932-fullmac .*CONNECT_FAILED")
 
 
 class Refused(Exception):
@@ -311,6 +319,24 @@ def converted(raw_dir):
     return dict(sorted(WiFiFWCollection(str(raw_dir)).files()))
 
 
+def board_tree(tree, board):
+    """The board's own files of a raw Wi-Fi tree, a link as a copy of the file
+    it names (that can be another board's): the set the installer puts in
+    all_firmware (board_files in macOS/scripts/radio_firmware_recipes.py)."""
+    own = re.compile(rf"(?:P-)?{re.escape(board)}[-_.].*")
+
+    def read(rel):
+        for _ in range(8):
+            v = tree.get(rel)
+            if not isinstance(v, tuple):
+                return v
+            rel = os.path.normpath(os.path.join(os.path.dirname(rel), v[1]))
+        return None
+    files = {rel: read(rel) for rel in tree if own.fullmatch(rel.rsplit("/", 1)[-1])}
+    # A link to a file the image lacks carries no firmware.
+    return {rel: v for rel, v in files.items() if v is not None}
+
+
 # ---------------------------------------------------------------- the ESP side
 
 def parse_manifest(text):
@@ -409,7 +435,12 @@ class Part:
     always = ()         # probes that must come up even if they were down before
 
     def owns(self, name):
+        """Whether a change replaces this vendorfw name."""
         raise NotImplementedError
+
+    def follows(self, name):
+        """Whether an owned name that differs from macOS's is a change."""
+        return self.owns(name)
 
     def unavailable(self, macos):
         """Why macos cannot supply this part (shown to the user), or None."""
@@ -449,8 +480,17 @@ class BroadcomWiFi(Part):
     def owns(self, name):
         return name.startswith(PKG_PREFIX)
 
+    def follows(self, name):
+        # An ESP can hold every board's files (from an earlier version of this
+        # tool). The others are never loaded here: they go with the next
+        # change, and are no reason for one.
+        return re.match(rf"{re.escape(PKG_PREFIX)}[^,]*,{re.escape(self.board)}[-.]", name) is not None
+
+    def stage(self, macos, src, dest, want):
+        return board_tree(super().stage(macos, src, dest, want), self.board)
+
     def convert(self, staged):
-        return converted(staged[WIFI])
+        return {k: v for k, v in converted(staged[WIFI]).items() if self.follows(k)}
 
     def missing(self, new, current):
         return missing_for_board(new, self.board, self.chips)
@@ -1567,7 +1607,7 @@ def update(esp, macos=None, board=None, dry_run=False, backup_root=None,
         check_vendorfw(vendorfw, pin)
     with tempfile.TemporaryDirectory(prefix="aurora-wifi-firmware-") as tmp:
         tmp = pathlib.Path(tmp)
-        parts, files, trees, raw_same = [], {}, {}, True
+        parts, files, trees, same, raw_same = [], {}, {}, True, True
         has_raw = all_fw.is_file()
         for part in p["parts"]:
             gone = part.unavailable(macos)
@@ -1586,10 +1626,11 @@ def update(esp, macos=None, board=None, dry_run=False, backup_root=None,
             if missing:
                 raise Refused(f"macOS {macos.build}'s {part.label} firmware lacks what this Mac "
                               f"loads: " + ", ".join(missing))
-            cur = {k: v for k, v in p["current"].items() if part.owns(k)}
-            same = cur == {k: v.sha for k, v in new.items()}
+            cur = {k: v for k, v in p["current"].items() if part.follows(k)}
+            part_same = cur == {k: v.sha for k, v in new.items()}
+            same = same and part_same
             out(f"{part.label}: ESP {len(cur)} files, macOS {len(new)} files"
-                + (" (the same)" if same else ""))
+                + (" (the same)" if part_same else ""))
             for name, fw in sorted(part.expect(new).items()):
                 out(f"  {name}: ESP {p['current'].get(name, 'none')[:16]}  macOS {fw[:16]}")
             if has_raw and any(prefix for _, prefix, _ in part.sources):
@@ -1600,9 +1641,7 @@ def update(esp, macos=None, board=None, dry_run=False, backup_root=None,
         if not parts:
             raise Refused(f"macOS {macos.build} ships none of the radio firmware on the ESP")
         owns = lambda name: any(part.owns(name) for part in parts)  # noqa: E731
-        current = {k: v for k, v in p["current"].items() if owns(k)}
-        new = {k: v.sha for k, v in files.items()}
-        if current == new and raw_same:
+        if same and raw_same:
             out(f"The ESP already holds macOS {macos.build}'s radio firmware. Nothing to do.")
             return "identical"
 
@@ -1785,7 +1824,8 @@ def staged_this_boot(pending):
 def verify(state, esp, out=print, log_text=None, wait=VERIFY_WAIT, sleep=time.sleep,
            unpacked_sha=unpacked, swap=exchange, state_dir=None, probe=None):
     """The first boot after a change: did the drivers come up with the new
-    firmware? "ok", "reverted" or "waiting" (still the boot that changed it)."""
+    firmware? "ok", "reverted" or "waiting" (still the boot that changed it,
+    or only Wi-Fi has not associated yet: LINK_BOOTS boots have to agree)."""
     pend = state.get("pending") or {}
     if not pend:
         return "ok"
@@ -1818,6 +1858,15 @@ def verify(state, esp, out=print, log_text=None, wait=VERIFY_WAIT, sleep=time.sl
         state["esp_wifi"] = esp_wifi_digest(esp)
         write_state(state, state_dir)
         return "ok"
+    unlinked = pend.get("unlinked", 0) + 1
+    if got == expect and not bad and all(x.startswith("link:") for x in down) \
+            and not CONNECT_FAILED.search(text) and unlinked < LINK_BOOTS:
+        # boot_id: this boot is counted; a second run in it changes nothing.
+        pend.update(unlinked=unlinked, boot_id=boot_id())
+        write_state(state, state_dir)
+        out(f"The drivers came up with macOS {state.get('build')}'s firmware, but Wi-Fi has not "
+            f"connected (start {unlinked} of {LINK_BOOTS}). Keeping it; the next start checks again.")
+        return "waiting"
     why = (f"the kernel reported '{bad}'" if bad else
            "the unpacked firmware is not the one put on the ESP" if got != expect else
            f"{', '.join(down)} did not come up within {wait} s")

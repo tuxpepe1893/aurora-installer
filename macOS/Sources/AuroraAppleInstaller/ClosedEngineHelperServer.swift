@@ -316,8 +316,21 @@
         throw AccountSetupFailure(
           "The account target changed or expired. Reopen this installer to inspect it again.")
       }
+      // Only a repair of the startup disk sends a password with the hand-off.
+      let startup =
+        action == "handoff" && !password.isEmpty
+        ? try MachineOwnerAuthorization(username: username, password: password) : nil
+      let validator = credentialValidator
       let record: RecoveryAccountRecord? = try await Task.detached {
         if action == "handoff" {
+          if let startup {
+            try RecoveryAccountHandoff.selectStartup(
+              observed.target, authorization: startup,
+              accepts: {
+                (try? validator.validate($0)) != nil
+                  && OpenDirectoryAdministratorMembership().isAdministrator($0.username)
+              })
+          }
           try RecoveryAccountHandoff.requireStartupSelection(for: observed.target)
           try NativeRecoveryTemplate.refresh(data: recoveryTemplate, in: directory)
           try RecoveryAccountHandoff.updateRecoveryApp(for: observed.target, resumeAccount: true)

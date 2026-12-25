@@ -203,6 +203,82 @@
       }
     }
 
+    /// Issue #781: macOS had shrunk the container and stopped before the
+    /// partition. A captured, healthy layout with other sizes for the macOS
+    /// container goes through the real collector.
+    func testAContainerSmallerThanItsPartitionHasItsOwnError() throws {
+      let fixture = try NativeCollectorReplay("legacy-removed")
+      func collect(capacity: UInt64, free: UInt64) throws -> NativeCollectedDisk {
+        var disks = fixture.makeOperator()
+        let captured = disks.commands
+        disks.commands = { arguments in
+          let answer = try captured(arguments)
+          guard arguments == ["apfs", "list", "-plist"] else { return answer }
+          var listing = try XCTUnwrap(
+            PropertyListSerialization.propertyList(from: answer, format: nil) as? [String: Any])
+          var containers = try XCTUnwrap(listing["Containers"] as? [[String: Any]])
+          let index = try XCTUnwrap(
+            containers.firstIndex { $0["ContainerReference"] as? String == "disk4" })
+          containers[index]["CapacityCeiling"] = capacity
+          containers[index]["CapacityFree"] = free
+          listing["Containers"] = containers
+          return try PropertyListSerialization.data(
+            fromPropertyList: listing, format: .xml, options: 0)
+        }
+        return try NativeDiskCollector(disks: disks).collect(host: fixture.host())
+      }
+
+      let partition = try fixture.mac.size(of: "disk0s2")
+      let block: UInt64 = 4096
+      let healthy = try collect(capacity: partition, free: block)
+      let macOS = healthy.containers.first { $0.storeUUID == healthy.snapshot.macOSStoreUUID }
+      XCTAssertEqual(macOS?.capacity, partition)
+
+      for capacity in [partition - 107_374_182_400, partition - block] {
+        XCTAssertThrowsError(try collect(capacity: capacity, free: block)) {
+          XCTAssertEqual(
+            $0 as? NativeInspectionError,
+            .containerSmallerThanPartition(
+              partition: "disk0s2", partitionBytes: partition, containerBytes: capacity,
+              freeBytes: block))
+        }
+      }
+      // Any other mismatch stays a layout that couldn't be verified.
+      for (capacity, free) in [
+        (partition + block, block), (partition, partition + block),
+        (partition - block, partition + block),
+      ] {
+        XCTAssertThrowsError(try collect(capacity: capacity, free: free)) {
+          XCTAssertEqual($0 as? NativeInspectionError, .invalidLayout)
+        }
+      }
+    }
+
+    func testAnUnfinishedResizeNamesItsCommandOnlyWhereMacOSTakesIt() throws {
+      // The sizes of issue #781, and the command that repaired that disk.
+      let container: UInt64 = 1_887_791_554_560
+      let target: UInt64 = 1_888_865_296_384
+      let lost = 1_995_165_736_960 - target
+      let command = "run sudo diskutil apfs resizeContainer disk0s2 1888865296384 and enter"
+      let block: UInt64 = 4096
+      for (partition, free, named) in [
+        (target + lost, lost, true),
+        // The partition would lose more than the container has free.
+        (target + lost, lost - block, false),
+        // The container is exactly 1 GiB smaller, then one block more.
+        (target, lost, false), (target + block, lost, true),
+      ] {
+        let error = NativeInspectionError.containerSmallerThanPartition(
+          partition: "disk0s2", partitionBytes: partition, containerBytes: container,
+          freeBytes: free)
+        let words = try XCTUnwrap(error.errorDescription)
+        XCTAssertTrue(words.contains("macOS and your files are intact"), words)
+        let wayOut = try XCTUnwrap(error.recoverySuggestion)
+        XCTAssertEqual(wayOut.contains(command), named, "\(partition), \(free): \(wayOut)")
+        XCTAssertEqual(wayOut.contains("Terminal"), named, "\(partition), \(free): \(wayOut)")
+      }
+    }
+
     func testSelectedMetadataRequiresExactAuthenticatedBytes() throws {
       let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
         UUID().uuidString)

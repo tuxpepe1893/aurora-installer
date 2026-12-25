@@ -27,7 +27,42 @@
     let espUUID: String
   }
 
+  /// The refusal of the shutdown that a password clears. Startup Disk in
+  /// System Settings doesn't list the new system before its step in Recovery,
+  /// so the helper has to choose it again.
+  public enum RecoveryStartupDiskRefusal {
+    public static let summary = "Aurora is not the selected startup disk."
+    public static let notChanged =
+      "macOS didn’t choose Aurora as the startup disk. Check the user name and password, then try again."
+  }
+
   enum RecoveryAccountHandoff {
+    /// Chooses the installed system as the startup disk again, after someone
+    /// picked macOS in between. Nothing else on the disk changes. `bless`
+    /// accepts a wrong password for this volume, so the account is checked
+    /// first.
+    static func selectStartup(
+      _ target: RecoveryAccountTarget, authorization: MachineOwnerAuthorization,
+      accepts: (MachineOwnerAuthorization) -> Bool,
+      disk: (String) throws -> [String: Any] = AccountNativeCommand.disk,
+      bless: ([String], Data) throws -> Int32 = {
+        try AccountNativeCommand.run("/usr/sbin/bless", $0, input: $1, timeout: 90).status
+      }
+    ) throws {
+      guard accepts(authorization) else {
+        throw AccountSetupFailure(RecoveryStartupDiskRefusal.notChanged)
+      }
+      let info = try disk(target.systemUUID)
+      guard (info["VolumeUUID"] as? String)?.uppercased() == target.systemUUID,
+        (info["APFSVolumeGroupID"] as? String)?.uppercased() == target.groupUUID,
+        let mount = info["MountPoint"] as? String, mount.hasPrefix("/Volumes/")
+      else { throw AccountSetupFailure("The new system’s startup volume isn’t available.") }
+      let status = try bless(
+        ["--mount", mount, "--setBoot", "--user", authorization.username, "--stdinpass"],
+        authorization.password + Data([10]))
+      guard status == 0 else { throw AccountSetupFailure(RecoveryStartupDiskRefusal.notChanged) }
+    }
+
     static func requireStartupSelection(for target: RecoveryAccountTarget) throws {
       let bytes = try AccountNativeCommand.checked(
         "/usr/sbin/bless", ["--getBoot", "--plist"])
@@ -41,9 +76,7 @@
     static func requireStartupSelection(_ target: RecoveryAccountTarget, info: [String: Any]) throws
     {
       guard (info["APFSVolumeGroupID"] as? String)?.uppercased() == target.groupUUID else {
-        throw AccountSetupFailure(
-          "Aurora is not the selected startup disk. Select Aurora in Startup Disk, then try Shut Down again."
-        )
+        throw AccountSetupFailure(RecoveryStartupDiskRefusal.summary)
       }
     }
 

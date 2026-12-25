@@ -2,7 +2,7 @@
 
 A native macOS app for installing Aurora Linux on Apple Silicon Macs alongside macOS.
 
-Start with **Omarchy** (featured first, keyboard-first desktop on Arch Linux ARM and Hyprland) or open **Other distributions** to choose **Aurora Fedora Remix**, **Arch Linux ARM (Aurora Alarm)**, **Aurora NixOS**, or **Aurora, based on Debian testing**, with **KDE Plasma**, **GNOME**, or a **minimal shell** system.
+Choose **Aurora Fedora Remix**, **Arch Linux ARM (Aurora Alarm)**, **Aurora NixOS**, or **Aurora, based on Debian testing**, with **KDE Plasma**, **GNOME**, or a **minimal shell** system. **Omarchy** has its own installer: its tile opens [omarchy.org](https://omarchy.org/#install) in your browser. An Omarchy system that an earlier version of this app installed is still listed and can be started or removed.
 
 **Aurora Fedora Remix** defaults to GNOME. If you switch from another distribution, the installer keeps your selected desktop when Fedora offers it. You can change the desktop before installation.
 
@@ -20,7 +20,7 @@ Screenshots automatically adapt to your GitHub light or dark theme.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/aurora-start-dark.png">
-  <img alt="Aurora Installer start screen featuring Omarchy with Fedora Remix, Arch Linux ARM, and NixOS chips" src="docs/images/aurora-start-light.png" width="760">
+  <img alt="Aurora Installer start screen of an earlier version" src="docs/images/aurora-start-light.png" width="760">
 </picture>
 
 ### Distribution and desktop choice

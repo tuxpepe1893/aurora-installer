@@ -492,6 +492,11 @@
     static let eraseUnreadable =
       "Couldn’t read the disk’s partitions reliably. The disk wasn’t changed."
 
+    /// Volumes macOS makes for itself next to a system.
+    private static let systemVolumeRoles: Set<String> = [
+      "System", "Data", "Preboot", "Recovery", "VM", "Update", "xART", "Hardware",
+    ]
+
     /// One line of an erase plan: what the partition is, by type and the
     /// volumes it holds, so the person sees exactly what goes.
     static func erasedItem(_ part: RemovalPartition, _ snapshot: RemovalSnapshot)
@@ -501,10 +506,20 @@
       switch part.type {
       case "Apple_APFS":
         let volumes = snapshot.containers.first { $0.storeUUID == part.uuid }?.volumes ?? []
-        let system = volumes.first { $0.roles == ["System"] }
+        // The review draws only this title: every system and data volume that
+        // goes is named in it, macOS's own helper volumes aren't.
+        let systems = volumes.filter { $0.roles == ["System"] }
+        let others = volumes.filter { volume in
+          volume.roles.isEmpty || !Set(volume.roles).isSubset(of: systemVolumeRoles)
+            || (volume.roles == ["Data"]
+              && !systems.contains { $0.group != nil && $0.group == volume.group })
+        }
+        let shown = systems + others
+        let list = (shown.isEmpty ? Array(volumes.prefix(1)) : shown)
+          .map { "“\($0.name)”" }.joined(separator: ", ")
         let title =
-          system.map { "Startup container “\($0.name)”" }
-          ?? "APFS container\(volumes.isEmpty ? named : " “\(volumes[0].name)”")"
+          systems.isEmpty
+          ? "APFS container\(list.isEmpty ? named : " \(list)")" : "Startup container \(list)"
         let names = volumes.map { "“\($0.name)”" }.joined(separator: ", ")
         return AuroraRemovalItem(
           title: title,

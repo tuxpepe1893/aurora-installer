@@ -541,6 +541,12 @@
         entries.append(
           Entry(member: NativeInstallIDs.member, path: NativeInstallIDs.path, identity: identity))
       }
+      // Aura overwrites this fixed-size checkpoint in place without editing FAT metadata.
+      // Do not include the mutable log in the immutable installation receipt.
+      let bootLogPath = "headless/aura.log"
+      if !entries.contains(where: { $0.path.lowercased() == bootLogPath }) {
+        _ = try await espStore.data(Data(count: 64 << 10), at: bootLogPath)
+      }
       var proxyMarkerIdentity: NativeStubFileIdentity?
       if package.developerInstallMode?.writesAuraProxyMarker == true {
         proxyMarkerIdentity = try await espStore.data(Data(), at: AuraProxyMarker.fileName)

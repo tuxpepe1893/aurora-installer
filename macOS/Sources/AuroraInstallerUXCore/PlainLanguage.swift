@@ -1111,6 +1111,16 @@
     public static let inspectionRequired =
       "Complete the Mac and disk checks before continuing."
 
+    /// What the page says when the first disk check fails. An error with a way
+    /// out of its own is shown in its own words, any other by its name.
+    public static func diskCheckFailure(_ error: any Error) -> String {
+      if let known = error as? any LocalizedError, let wayOut = known.recoverySuggestion {
+        return [known.errorDescription, wayOut].compactMap { $0 }.joined(separator: " ")
+      }
+      return
+        "The disk compatibility check failed. Installation is unavailable. Details: \(String(describing: error))"
+    }
+
     /// Maps a thrown error to the four-part failure card the screens render.
     /// `technicalDetail` always preserves `String(describing:)` so nothing is
     /// lost behind the plain-language headline.

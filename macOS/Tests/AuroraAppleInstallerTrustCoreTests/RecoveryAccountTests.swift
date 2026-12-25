@@ -465,6 +465,64 @@
       XCTAssertThrowsError(try RecoveryAccountHandoff.requireStartupSelection(target, info: [:]))
     }
 
+    func testTheStartupDiskIsChosenOnlyForTheExactVolume() throws {
+      let owner = try MachineOwnerAuthorization(username: "owner", password: Data("secret".utf8))
+      let live: [String: Any] = [
+        "VolumeUUID": target.systemUUID, "APFSVolumeGroupID": target.groupUUID,
+        "MountPoint": "/Volumes/Aurora",
+      ]
+      var arguments = [[String]]()
+      var inputs = [Data]()
+      try RecoveryAccountHandoff.selectStartup(
+        target, authorization: owner, accepts: { $0 == owner }, disk: { _ in live },
+        bless: {
+          arguments.append($0)
+          inputs.append($1)
+          return 0
+        })
+      XCTAssertEqual(
+        arguments,
+        [["--mount", "/Volumes/Aurora", "--setBoot", "--user", "owner", "--stdinpass"]])
+      XCTAssertEqual(inputs, [Data("secret\n".utf8)])
+
+      XCTAssertThrowsError(
+        try RecoveryAccountHandoff.selectStartup(
+          target, authorization: owner, accepts: { $0 == owner }, disk: { _ in live },
+          bless: { _, _ in 1 })
+      ) {
+        XCTAssertEqual(
+          ($0 as? AccountSetupFailure)?.message, RecoveryStartupDiskRefusal.notChanged)
+      }
+      for (key, value) in [
+        ("VolumeUUID", "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"),
+        ("APFSVolumeGroupID", "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"), ("MountPoint", ""),
+        ("MountPoint", "/"),
+      ] {
+        var other = live
+        other[key] = value
+        XCTAssertThrowsError(
+          try RecoveryAccountHandoff.selectStartup(
+            target, authorization: owner, accepts: { $0 == owner }, disk: { _ in other },
+            bless: { _, _ in
+              XCTFail("no startup change for another volume")
+              return 0
+            }))
+      }
+
+      // bless takes a wrong password here, so it must not run with one.
+      XCTAssertThrowsError(
+        try RecoveryAccountHandoff.selectStartup(
+          target, authorization: owner, accepts: { _ in false }, disk: { _ in live },
+          bless: { _, _ in
+            XCTFail("no startup change for a rejected account")
+            return 0
+          })
+      ) {
+        XCTAssertEqual(
+          ($0 as? AccountSetupFailure)?.message, RecoveryStartupDiskRefusal.notChanged)
+      }
+    }
+
     func testCompletedInstallationRequiresLivePartitionIdentities() throws {
       let ids = (1...4).map { String(format: "%08d-1111-4111-8111-111111111111", $0) }
       let evidence = [

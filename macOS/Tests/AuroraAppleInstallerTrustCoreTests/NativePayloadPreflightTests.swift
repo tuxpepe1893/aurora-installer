@@ -63,15 +63,11 @@
       document["os_list"] = templates
       let archive = try await IPSWArchive.open(
         PayloadFixtureSource(bytes: try XCTUnwrap(fixture.archives[vector.archive])))
-      let optedIn = ProcessInfo.processInfo.environment["AURORA_ENABLE_OMARCHY"] != "0"
-      do {
-        try await NativePayloadPreflight.validate(
-          metadata: JSONSerialization.data(withJSONObject: document), payloadName: "payload.zip",
-          archive: archive)
-        XCTAssertTrue(optedIn, "Default builds must reject Omarchy")
-      } catch NativePayloadPreflightError.invalidMetadata {
-        XCTAssertFalse(optedIn, "Opt-in builds must admit the Omarchy ALARM layout")
-      }
+      // Also where Omarchy is hidden: an installation an earlier version
+      // started can still be finished. A new one is refused when it starts.
+      try await NativePayloadPreflight.validate(
+        metadata: JSONSerialization.data(withJSONObject: document), payloadName: "payload.zip",
+        archive: archive)
       templates[0]["installation_profile"] = "omarchy-kde"
       document["os_list"] = templates
       do {

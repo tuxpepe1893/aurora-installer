@@ -391,6 +391,14 @@
         let accepted = try await session.prepareRecoveryHandoffAndShutdown()
         XCTAssertTrue(accepted)
         XCTAssertEqual(environment.requestShutdownCount, before + 1)
+        XCTAssertTrue(environment.startupDiskOwners.isEmpty)
+        // With an account the same step chooses the startup disk first.
+        let owner = try MachineOwnerAuthorization(username: "owner", password: Data("pw".utf8))
+        let repaired = try await session.prepareRecoveryHandoffAndShutdown(
+          choosingStartupDisk: owner)
+        XCTAssertTrue(repaired)
+        XCTAssertEqual(environment.startupDiskOwners, [owner])
+        environment.startupDiskOwners = []
       }
     }
     func testRecoveryHandoffFailureDoesNotShutDown() async throws {
@@ -2453,8 +2461,12 @@
     var hasCompletedInstallation = false
     var handoffFails = false
     var handoffOverride: RecoveryAccountReply?
-    func prepareRecoveryHandoff(ticket: String) async throws -> RecoveryAccountReply {
+    var startupDiskOwners = [MachineOwnerAuthorization]()
+    func prepareRecoveryHandoff(ticket: String, choosingStartupDisk: MachineOwnerAuthorization?)
+      async throws -> RecoveryAccountReply
+    {
       accountCalls.append("handoff:\(ticket)")
+      if let choosingStartupDisk { startupDiskOwners.append(choosingStartupDisk) }
       if handoffFails { throw AccountSetupFailure("fixture failure") }
       return handoffOverride ?? accountReply!
     }

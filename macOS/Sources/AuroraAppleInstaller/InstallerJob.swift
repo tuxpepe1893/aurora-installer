@@ -52,7 +52,7 @@
       guard SHA256Digest(rawValue: bindingDigest) != nil,
         observationToken.utf8.count == 64,
         observationToken.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
-        AuroraInstallationSelection.allProfileIDs.contains(selection.profileID)
+        AuroraInstallationSelection.knownProfileIDs.contains(selection.profileID)
       else { throw InstallerJobError.invalidRequest }
     }
 
@@ -585,6 +585,10 @@
           }
           return false
         }
+        // Saved jobs of a hidden distribution can be finished, not started.
+        guard
+          AuroraInstallationSelection.allProfileIDs.contains(request.ticket.selection.profileID)
+        else { throw InstallerJobError.invalidRequest }
         guard !records.values.contains(where: { $0.phase == .interrupted }) else {
           throw InstallerJobError.interrupted
         }

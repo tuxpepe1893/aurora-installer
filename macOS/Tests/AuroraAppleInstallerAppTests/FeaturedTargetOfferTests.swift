@@ -6,33 +6,108 @@
 
   @testable import AuroraAppleInstallerApp
 
-  /// The Aurora flavour offers and features a target only when this build can
-  /// install it. v0.2.0-alpha.2 showed Omarchy as the hero card from the
-  /// flavour's own config while the registry hid Omarchy and the app carried
-  /// no omarchy-hyprland release, so Install could only fail.
+  extension InstallerFlavour {
+    /// Aurora's look with a hero card, which no shipped flavour with a list
+    /// uses now.
+    static var featuringOmarchy: InstallerFlavour {
+      let base = InstallerFlavour.aurora
+      return InstallerFlavour(
+        id: base.id, productName: base.productName, logo: base.logo,
+        logoSubdirectory: base.logoSubdirectory, palette: base.palette, tagline: base.tagline,
+        website: base.website, sourceCode: base.sourceCode, credit: base.credit,
+        aboutLinks: base.aboutLinks, targetOrder: nil, alternates: nil,
+        featuredTarget: "omarchy", featuredNote: "A note.", steps: base.steps,
+        stepBar: base.stepBar, stepBarStyle: base.stepBarStyle, showsChannels: base.showsChannels,
+        allowsDeveloperMode: base.allowsDeveloperMode, hiddenOptions: base.hiddenOptions,
+        updateFeed: base.updateFeed, artwork: base.artwork)
+    }
+  }
+
+  /// A flavour offers and features a target only when this build can install
+  /// it. v0.2.0-alpha.2 showed Omarchy as the hero card while the app carried
+  /// no omarchy-hyprland release, so Install could only fail. The Aurora
+  /// flavour now only links to Omarchy's own installer.
   @MainActor
   final class FeaturedTargetOfferTests: XCTestCase {
-    func testAuroraFeaturesOmarchyOnlyWhenTheBuildCanInstallIt() {
-      let aurora = InstallerFlavour.aurora
-      let withoutOmarchy = aurora.offered(from: [.fedora, .arch])
-      XCTAssertEqual(withoutOmarchy.map(\.targetID), ["fedora", "arch"])
-      XCTAssertNil(aurora.featured(in: withoutOmarchy))
-
-      let withOmarchy = aurora.offered(from: [.fedora, .arch, .omarchy])
-      XCTAssertEqual(withOmarchy.map(\.targetID), ["omarchy", "fedora", "arch"])
-      XCTAssertEqual(aurora.featured(in: withOmarchy)?.targetID, "omarchy")
+    func testATargetIsFeaturedOnlyWhenTheBuildCanInstallIt() {
+      let flavour = InstallerFlavour.featuringOmarchy
+      let without = flavour.offered(from: [.fedora, .arch])
+      XCTAssertEqual(without.map(\.targetID), ["fedora", "arch"])
+      XCTAssertNil(flavour.featured(in: without))
+      let with = flavour.offered(from: [.fedora, .arch, .omarchy])
+      XCTAssertEqual(with.map(\.targetID), ["omarchy", "fedora", "arch"])
+      XCTAssertEqual(flavour.featured(in: with)?.targetID, "omarchy")
     }
 
-    func testThisBuildFeaturesOmarchyExactlyWhenItsRegistryCanInstallIt() {
+    func testAuroraLinksToOmarchyAndNeverOffersIt() throws {
       let aurora = InstallerFlavour.aurora
-      for developerMode in [false, true] {
-        let installable = DeveloperMode.distributions(isOn: developerMode)
-        let canInstall = installable.contains { $0.distribution == .omarchy }
-        let offered = aurora.offered(from: installable)
-        let label = "Developer mode \(developerMode)"
-        XCTAssertEqual(offered.contains { $0.distribution == .omarchy }, canInstall, label)
-        XCTAssertEqual(aurora.featured(in: offered)?.distribution == .omarchy, canInstall, label)
+      let link = try XCTUnwrap(aurora.externalTargets.first)
+      XCTAssertEqual(aurora.externalTargets.map(\.id), ["omarchy"])
+      XCTAssertEqual(link.page.absoluteString, "https://omarchy.org/#install")
+      XCTAssertEqual(aurora.inDeveloperMode.externalTargets.map(\.id), ["omarchy"])
+      XCTAssertTrue(InstallerFlavour.omarchy.externalTargets.isEmpty)
+      for list in [
+        DistributionRegistry.all, DeveloperMode.distributions(isOn: true),
+        DeveloperMode.distributions(isOn: false),
+      ] {
+        for offered in [aurora.offered(from: list), AuroraWelcomeView.shown(list, in: aurora)] {
+          XCTAssertEqual(offered.map(\.targetID), ["fedora", "arch", "nixos", "debian", "ubuntu"])
+          XCTAssertNil(aurora.featured(in: offered))
+        }
       }
+    }
+
+    /// Omarchy's list changes without this app, so no Mac is told that it is
+    /// refused.
+    func testTheLinkSaysWhenThisMacMayBeMissing() throws {
+      let link = try XCTUnwrap(InstallerFlavour.aurora.externalTargets.first)
+      let listed = [
+        nil, "Apple M1", "Apple M1 Ultra", "Apple M2", "Apple M2 Max", "Apple M3", "Apple M3 Max",
+        "Apple A18 Pro",
+      ]
+      for chip in listed {
+        XCTAssertEqual(link.note(chip: chip), "Opens omarchy.org", chip ?? "unknown")
+      }
+      for chip in ["Apple M4", "Apple M4 Pro", "Apple M4 Max"] {
+        XCTAssertEqual(link.note(chip: chip), "Choose the edge version", chip)
+        XCTAssertEqual(
+          link.explanation(chip: chip), "On this Mac, choose Omarchy’s edge version", chip)
+      }
+      for chip in ["Apple M5", "Apple M5 Pro", "Apple M6 Max"] {
+        XCTAssertEqual(link.note(chip: chip), "Being added to edge", chip)
+        XCTAssertEqual(
+          link.explanation(chip: chip),
+          "Omarchy is adding this Mac to its edge version. Look at omarchy.org for the current state.",
+          chip)
+      }
+      XCTAssertEqual(link.explanation(chip: "Apple M2"), "Opens omarchy.org")
+      for chip in ["Apple M3 Ultra", "Apple M10", "Apple M40"] {
+        XCTAssertEqual(link.note(chip: chip), "May not list this Mac yet", chip)
+      }
+    }
+
+    /// An earlier version may have left an unfinished Omarchy installation.
+    /// Its helper is found without the Omarchy release; other missing
+    /// releases are still an error.
+    func testAHiddenSystemsSavedJobStillFindsTheHelper() throws {
+      let resources = try makeResources()
+      defer { try? FileManager.default.removeItem(at: resources) }
+      let key = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+      try writeRelease(profile: "fedora-gnome", key: key, in: resources)
+      let omarchy = AuroraInstallationSelection(.omarchy)
+      if DistributionDescriptor.omarchy.availability == .hidden {
+        XCTAssertEqual(
+          try LiveInstallerEnvironment.helperConfiguration(for: omarchy, resources: resources)
+            .helperMachServiceName, InstallerProductIdentity.helperIdentifier)
+      } else {
+        XCTAssertThrowsError(
+          try LiveInstallerEnvironment.helperConfiguration(for: omarchy, resources: resources))
+      }
+      XCTAssertThrowsError(
+        try LiveInstallerEnvironment.releaseConfiguration(for: omarchy, resources: resources))
+      XCTAssertThrowsError(
+        try LiveInstallerEnvironment.helperConfiguration(
+          for: AuroraInstallationSelection(.arch), resources: resources))
     }
 
     func testTheOmarchyFlavourStillOffersOmarchyFromItsOwnConfig() {

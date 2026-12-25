@@ -145,6 +145,12 @@ public struct AuroraInstallationSelection: Equatable, Codable, Sendable {
     Set(DistributionRegistry.installable.flatMap(\.profileIDs))
   }
 
+  /// Every profile this app knows, hidden ones included, for finishing or
+  /// removing what an earlier version installed.
+  static var knownProfileIDs: Set<String> {
+    Set(DistributionRegistry.all.flatMap(\.profileIDs))
+  }
+
   public mutating func selectDistribution(_ distribution: AuroraDistribution) {
     self.distribution = distribution
     if !distribution.availableDesktops.contains(desktop) {

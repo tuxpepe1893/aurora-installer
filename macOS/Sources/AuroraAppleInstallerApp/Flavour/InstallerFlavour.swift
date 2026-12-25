@@ -119,6 +119,50 @@ struct FlavourLink: Sendable, Equatable, Identifiable {
   var id: String { title }
 }
 
+/// A system on the choose page that has its own installer elsewhere. Its tile
+/// opens that page in the browser; this app never installs it.
+struct ExternalTarget: Sendable, Identifiable {
+  let target: DistributionDescriptor
+  let page: URL
+  /// The page's name as the tile shows it.
+  let site: String
+  /// Chip names the page is known to list, and the ones to leave out again.
+  let listedChips: [String]
+  let unlistedChips: [String]
+  /// Chips that only the system's edge version supports.
+  let edgeChips: [String]
+  /// Chips the edge version is getting, but doesn't list yet.
+  let comingChips: [String]
+  var id: String { target.targetID }
+
+  /// Their list changes without this app, so an unknown Mac is only told that
+  /// it may be missing.
+  func note(chip: String?) -> String {
+    guard let chip, !Self.names(listedChips, chip) || unlistedChips.contains(chip) else {
+      return "Opens \(site)"
+    }
+    if Self.names(edgeChips, chip) { return "Choose the edge version" }
+    return Self.names(comingChips, chip) ? "Being added to edge" : "May not list this Mac yet"
+  }
+
+  /// The note as a full sentence, for the tooltip and VoiceOver.
+  func explanation(chip: String?) -> String {
+    if let chip, Self.names(edgeChips, chip) {
+      return "On this Mac, choose \(target.shortTitle)’s edge version"
+    }
+    if let chip, Self.names(comingChips, chip) {
+      return "\(target.shortTitle) is adding this Mac to its edge version. "
+        + "Look at \(site) for the current state."
+    }
+    return note(chip: chip)
+  }
+
+  /// "Apple M4" also names the M4 Pro and Max, but not an M40.
+  private static func names(_ chips: [String], _ chip: String) -> Bool {
+    chips.contains { chip == $0 || chip.hasPrefix($0 + " ") }
+  }
+}
+
 // MARK: - The flavour
 
 /// One front end of the installer: branding plus configuration. The flow,
@@ -161,6 +205,8 @@ struct InstallerFlavour: Sendable, Identifiable {
   let featuredTarget: String?
   /// The hero card's last line.
   let featuredNote: String?
+  /// Systems shown as links after the targets, and never offered as targets.
+  var externalTargets: [ExternalTarget] = []
   let steps: [InstallerFlowStep]
   let stepBar: [StepBarItem]
   let stepBarStyle: StepBarStyle
@@ -197,7 +243,8 @@ struct InstallerFlavour: Sendable, Identifiable {
       palette: palette.developerMode, tagline: tagline, website: website,
       sourceCode: sourceCode, credit: credit, aboutLinks: aboutLinks, targetOrder: targetOrder,
       alternates: alternates, featuredTarget: featuredTarget, featuredNote: featuredNote,
-      steps: steps, stepBar: stepBar, stepBarStyle: stepBarStyle, showsChannels: showsChannels,
+      externalTargets: externalTargets, steps: steps, stepBar: stepBar, stepBarStyle: stepBarStyle,
+      showsChannels: showsChannels,
       allowsDeveloperMode: allowsDeveloperMode, hiddenOptions: hiddenOptions,
       updateFeed: updateFeed, artwork: artwork)
   }
@@ -209,7 +256,8 @@ struct InstallerFlavour: Sendable, Identifiable {
       id: id, productName: productName, logo: logo, logoSubdirectory: logoSubdirectory,
       palette: palette, tagline: tagline, website: website, sourceCode: sourceCode,
       credit: credit, aboutLinks: aboutLinks, targetOrder: targetOrder, alternates: alternates,
-      featuredTarget: featuredTarget, featuredNote: featuredNote, steps: steps, stepBar: items,
+      featuredTarget: featuredTarget, featuredNote: featuredNote,
+      externalTargets: externalTargets, steps: steps, stepBar: items,
       stepBarStyle: stepBarStyle, showsChannels: showsChannels,
       allowsDeveloperMode: allowsDeveloperMode, hiddenOptions: hiddenOptions,
       updateFeed: updateFeed, artwork: artwork)
@@ -263,7 +311,7 @@ struct InstallerFlavour: Sendable, Identifiable {
     from installable: [DistributionDescriptor],
     registry: [DistributionDescriptor] = DistributionRegistry.all
   ) -> [DistributionDescriptor] {
-    var pool = installable
+    var pool = withoutExternalTargets(installable)
     guard allowsDistributionPicker else {
       if let featuredTarget, !pool.contains(where: { $0.targetID == featuredTarget }),
         let entry = registry.first(where: { $0.targetID == featuredTarget })
@@ -286,6 +334,11 @@ struct InstallerFlavour: Sendable, Identifiable {
     return targetOrder.compactMap { id in pool.first { $0.targetID == id } }
   }
 
+  /// What is left once the systems this flavour only links to are gone.
+  func withoutExternalTargets(_ targets: [DistributionDescriptor]) -> [DistributionDescriptor] {
+    targets.filter { target in !externalTargets.contains { $0.id == target.targetID } }
+  }
+
   /// The hero card's entry, when it is on offer.
   func featured(in offered: [DistributionDescriptor]) -> DistributionDescriptor? {
     guard let featuredTarget else { return nil }
@@ -300,8 +353,8 @@ struct InstallerFlavour: Sendable, Identifiable {
 extension InstallerFlavour {
   private static func url(_ string: String) -> URL { URL(string: string)! }
 
-  /// Aurora Installer: every distribution, Omarchy featured first when this
-  /// build can install it.
+  /// Aurora Installer: every distribution Aurora publishes. Omarchy has its own
+  /// installer for these Macs, so its tile opens Omarchy's download page.
   static let aurora = InstallerFlavour(
     id: .aurora,
     productName: "Aurora Installer",
@@ -320,8 +373,15 @@ extension InstallerFlavour {
     ],
     targetOrder: nil,
     alternates: nil,
-    featuredTarget: "omarchy",
-    featuredNote: "Our flagship, tuned for Apple silicon.",
+    featuredTarget: nil,
+    featuredNote: nil,
+    externalTargets: [
+      ExternalTarget(
+        target: .omarchy, page: url("https://omarchy.org/#install"), site: "omarchy.org",
+        listedChips: ["Apple M1", "Apple M2", "Apple M3", "Apple A18 Pro"],
+        unlistedChips: ["Apple M3 Ultra"],
+        edgeChips: ["Apple M4"], comingChips: ["Apple M5", "Apple M6"])
+    ],
     steps: [.choose, .space, .review, .install, .restart, .done],
     stepBar: [
       StepBarItem(title: "Choose", steps: [.choose]),

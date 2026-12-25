@@ -51,7 +51,7 @@
     }
   }
 
-  private final class NativeCollectorReplay: @unchecked Sendable {
+  final class NativeCollectorReplay: @unchecked Sendable {
     let mac: CapturedMac
     private let root: URL
     private let second: URL

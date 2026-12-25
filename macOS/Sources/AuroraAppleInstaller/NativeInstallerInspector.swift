@@ -187,8 +187,16 @@
         else { throw NativeInspectionError.invalidLayout }
         let capacity = try unsigned(raw, "CapacityCeiling")
         let free = try unsigned(raw, "CapacityFree")
-        guard capacity == part.size, free <= capacity else {
+        guard free <= capacity, capacity <= part.size else {
           throw NativeInspectionError.invalidLayout
+        }
+        // A container never exceeds its partition: a shrink cuts the partition
+        // last, and a grow enlarges it first. Stopped in between, either one
+        // leaves the container the smaller one.
+        guard capacity == part.size else {
+          throw NativeInspectionError.containerSmallerThanPartition(
+            partition: part.identifier, partitionBytes: part.size, containerBytes: capacity,
+            freeBytes: free)
         }
         let systemVolumes = container.volumes.filter { $0.roles == ["System"] }
         if !systemVolumes.isEmpty {

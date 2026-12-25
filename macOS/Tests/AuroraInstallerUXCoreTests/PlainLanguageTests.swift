@@ -1,8 +1,8 @@
 #if os(macOS)
   import Foundation
-  import AuroraAppleInstallerTrustCore
   import XCTest
 
+  @testable import AuroraAppleInstallerTrustCore
   @testable import AuroraInstallerUXCore
 
   final class PlainLanguageTests: XCTestCase {
@@ -47,6 +47,33 @@
           FailureDisplay(
             headline: "This Mac isn’t supported yet", plainDetail: "Not yet.",
             isBlockedModel: true)))
+    }
+
+    func testAnUnfinishedResizeIsShownInItsOwnWordsWithTheWayOut() {
+      func page(free: UInt64) -> [String] {
+        let error = NativeInspectionError.containerSmallerThanPartition(
+          partition: "disk0s2", partitionBytes: 1_995_165_736_960,
+          containerBytes: 1_887_791_554_560, freeBytes: free)
+        return PlainLanguage.messageLines(PlainLanguage.diskCheckFailure(error))
+      }
+      var lines = [
+        "An earlier resize of this disk hasn’t finished, for example a shrink that was interrupted.",
+        "Nothing is lost: macOS and your files are intact, and this check changed nothing.",
+        "If a resize is still running, let it finish and choose Check again.",
+        "If it’s stuck or was interrupted, restart this Mac and open the installer again.",
+        "If this page comes back, end the resize in Terminal: run sudo diskutil apfs resizeContainer disk0s2 1888865296384 and enter your password.",
+        "You can select and copy the command in Details.",
+        "When it finishes, choose Check again.",
+        "If the installer still stops, save the Installer Log (Command-L) and share it on GitHub Issues.",
+      ]
+      XCTAssertEqual(page(free: 200_000_000_000), lines)
+      // Where macOS would refuse the command, everything about it goes.
+      lines.removeSubrange(4...6)
+      XCTAssertEqual(page(free: 50_000_000_000), lines)
+      // An error without a way out of its own is named, as before.
+      XCTAssertEqual(
+        PlainLanguage.diskCheckFailure(NativeInspectionError.invalidLayout),
+        "The disk compatibility check failed. Installation is unavailable. Details: invalidLayout")
     }
 
     func testDiskAccountingPreservesOtherStorageAndNamesTheActualAllocationSource() {

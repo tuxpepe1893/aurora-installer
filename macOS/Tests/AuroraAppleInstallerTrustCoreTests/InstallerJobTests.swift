@@ -553,6 +553,52 @@
       }
     }
 
+    /// An earlier version installed Omarchy; this one may only link to it.
+    func testAHiddenDistributionsSavedJobIsObservedButNoneCanStart() throws {
+      let omarchy = AuroraInstallationSelection(distribution: .omarchy)
+      let offered = AuroraDistribution.installable.contains(.omarchy)
+      let ticket = try InstallerJobTicket(
+        bindingDigest: "sha256:" + String(repeating: "a", count: 64), selection: omarchy)
+      let start = InstallerJobStartRequest(
+        ticket: ticket, operation: "install",
+        installConf: try InstallConf(encrypt: true, lane: "stable", bootMode: .dualBoot)
+          .serializedData)
+      let root = try workspace()
+      if offered {
+        let jobs = InstallerJobRegistry(workingDirectory: root, work: HelperWorkState())
+        XCTAssertTrue(try jobs.begin(start, initiatingUID: 501))
+        return
+      }
+      XCTAssertThrowsError(
+        try InstallerJobRegistry(workingDirectory: root, work: HelperWorkState())
+          .begin(start, initiatingUID: 501)
+      ) { XCTAssertEqual($0 as? InstallerJobError, .invalidRequest) }
+
+      // The record an earlier version left, with this selection.
+      let saved = try request()
+      XCTAssertTrue(
+        try InstallerJobRegistry(workingDirectory: root, work: HelperWorkState())
+          .begin(saved, initiatingUID: 501))
+      func asOmarchy(_ data: Data) throws -> Data {
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        object["selection"] = ["distribution": "omarchy", "desktop": "hyprland"]
+        return try JSONSerialization.data(withJSONObject: object)
+      }
+      let file = root.appendingPathComponent("installation-jobs")
+        .appendingPathComponent(saved.ticket.identifier.uuidString.lowercased() + ".json")
+      let handle = try FileHandle(forUpdating: file)
+      let record = try asOmarchy(XCTUnwrap(handle.readToEnd()))
+      try handle.truncate(atOffset: 0)
+      try handle.write(contentsOf: record)
+      try handle.close()
+      let old = try JSONDecoder().decode(
+        InstallerJobTicket.self, from: asOmarchy(JSONEncoder().encode(saved.ticket)))
+      let status = try InstallerJobRegistry(workingDirectory: root, work: HelperWorkState())
+        .status(InstallerJobStatusRequest(ticket: old, journalOffset: 0), initiatingUID: 501)
+      XCTAssertEqual(status.phase, .interrupted)
+      XCTAssertEqual(status.selection, omarchy)
+    }
+
     func testOnlyVerifiedInterruptedRecoveryCanReuseItsExistingWorkHold() throws {
       for eligible in [false, true] {
         let root = try workspace()

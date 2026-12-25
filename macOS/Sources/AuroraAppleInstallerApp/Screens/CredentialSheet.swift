@@ -18,6 +18,14 @@ struct CredentialSheet: View {
   let onSubmit: (MachineOwnerAuthorization) -> Void
   /// Asks whether the helper is switched off, as the sheet appears.
   var onCheckHelper: () async -> Void = {}
+  /// Words for a password that isn't about an installation.
+  var copy: Copy?
+
+  struct Copy {
+    let title: String
+    let description: String
+    let action: String
+  }
 
   @State private var input = CredentialInput(username: "")
   @FocusState private var focus: Field?
@@ -129,7 +137,8 @@ struct CredentialSheet: View {
   }
 
   private var sheetTitle: String {
-    switch context.kind {
+    if let copy { return copy.title }
+    return switch context.kind {
     case .retryRecoveryAuthorization:
       PlainLanguage.authorizeRetryTitle
     case .startHelperToResume:
@@ -143,6 +152,7 @@ struct CredentialSheet: View {
     if isSimulation {
       return "This simulation uses a test account. No real password is needed."
     }
+    if let copy { return copy.description }
     switch context.kind {
     case .updateBootLoader:
       return
@@ -157,6 +167,7 @@ struct CredentialSheet: View {
   }
 
   private var primaryTitle: String {
+    if let copy { return copy.action }
     if context.helperSwitchedOff && !isSimulation {
       switch context.kind {
       case .retryRecoveryAuthorization:
