@@ -97,6 +97,7 @@ fi
 
 GROWFS_ROOT_DROPIN="${SYSTEMD_DIR}/systemd-growfs-root.service.d/99-aurora-whole-disk-defer.conf"
 GROWFS_AT_DROPIN="${SYSTEMD_DIR}/systemd-growfs@.service.d/99-aurora-whole-disk-defer.conf"
+MOVE_NODISCARD_DROPIN="${SYSTEMD_DIR}/aurora-whole-disk-move.service.d/99-zz-aurora-whole-disk-nodiscard.conf"
 SYSCTL_DROPIN="${SYSCTL_DIR}/99-zz-aurora-whole-disk-no-hung-panic.conf"
 SYSCTL_PENDING_FLAG="${STATE_DIR}/sysctl-restore-pending"
 WATCHDOG_DROPIN="${SYSTEM_CONF_DIR}/99-zz-aurora-whole-disk-watchdog.conf"
@@ -571,6 +572,11 @@ remove_temp_boot_overrides() {
     fi
     rmdir "${SYSTEMD_DIR}/systemd-growfs-root.service.d" 2>/dev/null || true
     rmdir "${SYSTEMD_DIR}/systemd-growfs@.service.d" 2>/dev/null || true
+    if [[ -e "$MOVE_NODISCARD_DROPIN" ]]; then
+        rm -f "$MOVE_NODISCARD_DROPIN" || rc=1
+        [[ ! -e "$MOVE_NODISCARD_DROPIN" ]] || rc=1
+    fi
+    rmdir "${SYSTEMD_DIR}/aurora-whole-disk-move.service.d" 2>/dev/null || true
     if [[ -e "$SYSCTL_DROPIN" ]]; then
         rm -f "$SYSCTL_DROPIN" || rc=1
         [[ ! -e "$SYSCTL_DROPIN" ]] || rc=1
@@ -821,11 +827,17 @@ self_cleanup() {
 }
 
 verify_boot2_protective_dropins() {
-    if ! "$PYTHON_BIN" -I -B - "$STATE_DIR" "$GROWFS_ROOT_DROPIN" "$GROWFS_AT_DROPIN" "$SYSCTL_DROPIN" "$WATCHDOG_DROPIN" <<'PY'
+    if ! "$PYTHON_BIN" -I -B - "$STATE_DIR" "$GROWFS_ROOT_DROPIN" "$GROWFS_AT_DROPIN" "$MOVE_NODISCARD_DROPIN" "$SYSCTL_DROPIN" "$WATCHDOG_DROPIN" <<'PY'
 import os, stat, sys
 
-state_dir, growfs_root, growfs_at, sysctl_dropin, watchdog_dropin = sys.argv[1:6]
+state_dir, growfs_root, growfs_at, move_nodiscard, sysctl_dropin, watchdog_dropin = sys.argv[1:7]
 expected_growfs = f"[Unit]\nConditionPathExists=!{state_dir}/state.env\n".encode("utf-8")
+expected_nodiscard = (
+    "[Service]\n"
+    "ExecStartPre=/usr/bin/mount -o remount,nodiscard /\n"
+    "ExecStartPre=/usr/bin/sync\n"
+    "ExecStopPost=-/usr/bin/mount -o remount,discard=async /\n"
+).encode("utf-8")
 expected_sysctl = (
     "# Temporary override while aurora-whole-disk Boot 2 FIFREEZE copies encrypted root.\n"
     "kernel.hung_task_panic = 0\n"
@@ -835,6 +847,7 @@ expected_watchdog = "[Manager]\nRuntimeWatchdogSec=0\n".encode("utf-8")
 checks = [
     (growfs_root, expected_growfs),
     (growfs_at, expected_growfs),
+    (move_nodiscard, expected_nodiscard),
     (sysctl_dropin, expected_sysctl),
     (watchdog_dropin, expected_watchdog),
 ]
@@ -1098,6 +1111,7 @@ fi
 
 GROWFS_ROOT_DROPIN="${SYSTEMD_DIR}/systemd-growfs-root.service.d/99-aurora-whole-disk-defer.conf"
 GROWFS_AT_DROPIN="${SYSTEMD_DIR}/systemd-growfs@.service.d/99-aurora-whole-disk-defer.conf"
+MOVE_NODISCARD_DROPIN="${SYSTEMD_DIR}/aurora-whole-disk-move.service.d/99-zz-aurora-whole-disk-nodiscard.conf"
 SYSCTL_DROPIN="${SYSCTL_DIR}/99-zz-aurora-whole-disk-no-hung-panic.conf"
 SYSCTL_PENDING_FLAG="${STATE_DIR}/sysctl-restore-pending"
 WATCHDOG_DROPIN="${SYSTEM_CONF_DIR}/99-zz-aurora-whole-disk-watchdog.conf"
@@ -1172,6 +1186,11 @@ remove_temp_boot_overrides() {
     fi
     rmdir "${SYSTEMD_DIR}/systemd-growfs-root.service.d" 2>/dev/null || true
     rmdir "${SYSTEMD_DIR}/systemd-growfs@.service.d" 2>/dev/null || true
+    if [[ -e "$MOVE_NODISCARD_DROPIN" ]]; then
+        rm -f "$MOVE_NODISCARD_DROPIN" || rc=1
+        [[ ! -e "$MOVE_NODISCARD_DROPIN" ]] || rc=1
+    fi
+    rmdir "${SYSTEMD_DIR}/aurora-whole-disk-move.service.d" 2>/dev/null || true
     if [[ -e "$SYSCTL_DROPIN" ]]; then
         rm -f "$SYSCTL_DROPIN" || rc=1
         [[ ! -e "$SYSCTL_DROPIN" ]] || rc=1
@@ -1638,6 +1657,7 @@ is_already_armed() {
        -f "$SYSTEMD_DIR/aurora-j715-whole-disk-auto.service" || \
        -f "$GROWFS_ROOT_DROPIN" || \
        -f "$GROWFS_AT_DROPIN" || \
+       -f "$MOVE_NODISCARD_DROPIN" || \
        -f "$SYSCTL_DROPIN" || \
        -f "$WATCHDOG_DROPIN" ]]
 }
@@ -1757,7 +1777,7 @@ show_status() {
         auto_state="COMPLETED"
     fi
     echo "Auto state dir:  $auto_state"
-    echo "Temp overrides:  growfs=$([[ -f "$GROWFS_ROOT_DROPIN" || -f "$GROWFS_AT_DROPIN" ]] && echo ACTIVE || echo absent) sysctl=$([[ -f "$SYSCTL_DROPIN" ]] && echo ACTIVE || echo absent) watchdog=$([[ -f "$WATCHDOG_DROPIN" ]] && echo ACTIVE || echo absent)"
+    echo "Temp overrides:  growfs=$([[ -f "$GROWFS_ROOT_DROPIN" || -f "$GROWFS_AT_DROPIN" ]] && echo ACTIVE || echo absent) nodiscard=$([[ -f "$MOVE_NODISCARD_DROPIN" ]] && echo ACTIVE || echo absent) sysctl=$([[ -f "$SYSCTL_DROPIN" ]] && echo ACTIVE || echo absent) watchdog=$([[ -f "$WATCHDOG_DROPIN" ]] && echo ACTIVE || echo absent)"
     if command -v systemctl >/dev/null 2>&1; then
         local u u_state u_rc
         for u in aurora-whole-disk-move.service aurora-whole-disk-claim.service aurora-j715-whole-disk-auto.service; do
@@ -2441,6 +2461,7 @@ SWAP_SIZE_SPEC="24g"
 FSTAB_BACKUP_SHA256=""
 CREATED_EXP_FLAG=0
 CREATED_GROWFS_DROPINS=0
+CREATED_NODISCARD_DROPIN=0
 CREATED_SYSCTL_DROPIN=0
 CREATED_WATCHDOG_DROPIN=0
 INSTALLED_AUTO_SCRIPT=0
@@ -2502,7 +2523,7 @@ rollback_on_exit() {
                 [[ ! -e "$SBIN_DIR/aurora-j715-whole-disk-auto.sh" ]] || rb_errors=1
             fi
         fi
-        if (( CREATED_GROWFS_DROPINS == 1 || CREATED_SYSCTL_DROPIN == 1 || CREATED_WATCHDOG_DROPIN == 1 )); then
+        if (( CREATED_GROWFS_DROPINS == 1 || CREATED_NODISCARD_DROPIN == 1 || CREATED_SYSCTL_DROPIN == 1 || CREATED_WATCHDOG_DROPIN == 1 )); then
             if ! remove_temp_boot_overrides; then
                 rb_errors=1
             fi
@@ -2802,6 +2823,10 @@ log "Preflight PASSED cleanly!"
 #    writing so partial failures are always rolled back cleanly):
 #    - Defer systemd-growfs-root.service & systemd-growfs@.service so Boot 2
 #      cannot undo Boot 1's Btrfs shrink before aurora-whole-disk-move runs.
+#    - Disable Btrfs async discard (`mount -o remount,nodiscard /`) around
+#      aurora-whole-disk-move.service so `btrfs_discard_workfn` cannot issue
+#      BLKDISCARD through dm-crypt (`flags: discards`) during Boot 2's FIFREEZE
+#      copy and mutate the source partition's SHA-256 mid-readback.
 #    - Temporarily set kernel.hung_task_panic = 0 and RuntimeWatchdogSec=0 so
 #      Boot 2's multi-minute FIFREEZE encrypted copy cannot trigger a 60s
 #      khungtaskd panic or 30s hardware watchdog reset.
@@ -2809,6 +2834,7 @@ log "[4/5] Installing autonomous multi-boot handoff worker, service, and Boot 2 
 mkdir -p "$SBIN_DIR" "$SYSTEMD_DIR" "$ETC_DIR" \
     "${SYSTEMD_DIR}/systemd-growfs-root.service.d" \
     "${SYSTEMD_DIR}/systemd-growfs@.service.d" \
+    "${SYSTEMD_DIR}/aurora-whole-disk-move.service.d" \
     "$SYSCTL_DIR" "$SYSTEM_CONF_DIR"
 
 INSTALLED_AUTO_SCRIPT=1
@@ -2846,6 +2872,15 @@ cat > "$GROWFS_AT_DROPIN" <<EOF
 ConditionPathExists=!${STATE_DIR}/state.env
 EOF
 chmod 0644 "$GROWFS_AT_DROPIN"
+
+CREATED_NODISCARD_DROPIN=1
+cat > "$MOVE_NODISCARD_DROPIN" <<'EOF'
+[Service]
+ExecStartPre=/usr/bin/mount -o remount,nodiscard /
+ExecStartPre=/usr/bin/sync
+ExecStopPost=-/usr/bin/mount -o remount,discard=async /
+EOF
+chmod 0644 "$MOVE_NODISCARD_DROPIN"
 
 orig_hung_panic=""
 if ! command -v sysctl >/dev/null 2>&1; then
@@ -2888,6 +2923,8 @@ if command -v restorecon >/dev/null 2>&1; then
         "$GROWFS_ROOT_DROPIN" \
         "${SYSTEMD_DIR}/systemd-growfs@.service.d" \
         "$GROWFS_AT_DROPIN" \
+        "${SYSTEMD_DIR}/aurora-whole-disk-move.service.d" \
+        "$MOVE_NODISCARD_DROPIN" \
         "$SYSCTL_DROPIN" \
         "$WATCHDOG_DROPIN" \
         "$STATE_DIR" >> "$LOG_FILE" 2>&1 || true

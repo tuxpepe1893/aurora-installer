@@ -5107,6 +5107,8 @@ sys.exit(0)
             self.assertFalse(os.path.exists(os.path.join(
                 sb["systemd_dir"], "systemd-growfs@.service.d", "99-aurora-whole-disk-defer.conf")))
             self.assertFalse(os.path.exists(os.path.join(
+                sb["systemd_dir"], "aurora-whole-disk-move.service.d", "99-zz-aurora-whole-disk-nodiscard.conf")))
+            self.assertFalse(os.path.exists(os.path.join(
                 sb["sysctl_dir"], "99-zz-aurora-whole-disk-no-hung-panic.conf")))
             self.assertFalse(os.path.exists(os.path.join(
                 sb["system_conf_dir"], "99-zz-aurora-whole-disk-watchdog.conf")))
@@ -5144,21 +5146,28 @@ sys.exit(0)
                 sb["systemd_dir"], "systemd-growfs-root.service.d", "99-aurora-whole-disk-defer.conf")
             growfs_at = os.path.join(
                 sb["systemd_dir"], "systemd-growfs@.service.d", "99-aurora-whole-disk-defer.conf")
+            nodiscard_dropin = os.path.join(
+                sb["systemd_dir"], "aurora-whole-disk-move.service.d", "99-zz-aurora-whole-disk-nodiscard.conf")
             sysctl_dropin = os.path.join(
                 sb["sysctl_dir"], "99-zz-aurora-whole-disk-no-hung-panic.conf")
             watchdog_dropin = os.path.join(
                 sb["system_conf_dir"], "99-zz-aurora-whole-disk-watchdog.conf")
             self.assertTrue(os.path.exists(finalizer))
             self.assertTrue(os.path.exists(unit_file))
-            # P0 #1 & P0 #2: temporary growfs, hung_task_panic, and watchdog overrides MUST be installed!
+            # P0 #1 & P0 #2: temporary growfs, nodiscard, hung_task_panic, and watchdog overrides MUST be installed!
             self.assertTrue(os.path.isfile(growfs_root))
             self.assertTrue(os.path.isfile(growfs_at))
+            self.assertTrue(os.path.isfile(nodiscard_dropin))
             self.assertTrue(os.path.isfile(sysctl_dropin))
             self.assertTrue(os.path.isfile(watchdog_dropin))
             with open(growfs_root) as f:
                 self.assertIn(f"ConditionPathExists=!{sb['state_dir']}/state.env", f.read())
             with open(growfs_at) as f:
                 self.assertIn(f"ConditionPathExists=!{sb['state_dir']}/state.env", f.read())
+            with open(nodiscard_dropin) as f:
+                nd_text = f.read()
+                self.assertIn("ExecStartPre=/usr/bin/mount -o remount,nodiscard /", nd_text)
+                self.assertIn("ExecStopPost=-/usr/bin/mount -o remount,discard=async /", nd_text)
             with open(sysctl_dropin) as f:
                 self.assertIn("kernel.hung_task_panic = 0", f.read())
             with open(watchdog_dropin) as f:
@@ -5208,6 +5217,7 @@ sys.exit(0)
             self.assertFalse(os.path.exists(unit_file))
             self.assertFalse(os.path.exists(growfs_root))
             self.assertFalse(os.path.exists(growfs_at))
+            self.assertFalse(os.path.exists(nodiscard_dropin))
             self.assertFalse(os.path.exists(sysctl_dropin))
             self.assertFalse(os.path.exists(watchdog_dropin))
             self.assertFalse(os.path.exists(os.path.join(sb["etc_dir"], "whole-disk-experimental")))
@@ -6193,9 +6203,24 @@ sys.exit(0)
             with open(sb["actions_log"]) as f:
                 self.assertNotIn("systemctl --no-block reboot", f.read())
 
-            # Restore watchdog drop-in, place dangling symlink at shrunk-reboot-count -> MUST refuse!
+            # Restore watchdog drop-in, remove nodiscard drop-in -> MUST refuse!
             with open(wd_dropin, "w") as f:
                 f.write("[Manager]\nRuntimeWatchdogSec=0\n")
+            nd_dropin = os.path.join(
+                sb["systemd_dir"], "aurora-whole-disk-move.service.d", "99-zz-aurora-whole-disk-nodiscard.conf")
+            os.unlink(nd_dropin)
+            r_nond = subprocess.run(["bash", finalizer], env=sb["env"],
+                                    capture_output=True, text=True)
+            self.assertEqual(r_nond.returncode, 1)
+            self.assertIn("Protective Boot 2 drop-in", r_nond.stdout + r_nond.stderr)
+            with open(nd_dropin, "w") as f:
+                f.write(
+                    "[Service]\n"
+                    "ExecStartPre=/usr/bin/mount -o remount,nodiscard /\n"
+                    "ExecStartPre=/usr/bin/sync\n"
+                    "ExecStopPost=-/usr/bin/mount -o remount,discard=async /\n"
+                )
+            # Place dangling symlink at shrunk-reboot-count -> MUST refuse!
             os.symlink("/nonexistent/target", os.path.join(sb["state_dir"], "shrunk-reboot-count"))
             r_sym = subprocess.run(["bash", finalizer], env=sb["env"],
                                    capture_output=True, text=True)
