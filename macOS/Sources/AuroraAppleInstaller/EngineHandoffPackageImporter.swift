@@ -39,6 +39,9 @@
     /// A developer's macOS stub pick for a fresh installation, from
     /// request.json. Each stage checks it against the sealed policy itself.
     public let stubOverride: StubOverrideChoice?
+    var freshStubVersion: String? {
+      installationIntent == .fresh ? stubOverride?.version : nil
+    }
     /// Developer boot mode (`proxy-only`, `chainload`, `install-proxy-marker`).
     public let developerInstallMode: DeveloperInstallMode?
     /// Developer Startup Options stub volume name (`nil` for normal installs).

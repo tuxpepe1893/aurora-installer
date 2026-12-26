@@ -130,6 +130,24 @@
       }
     }
 
+    func testHandoffIncludesCommonStage1OnlyForTheChosenOverride() throws {
+      let fixture = try NativeRecoveryHandoffFixture(0)
+      defer { fixture.remove() }
+      let evidence = try NativeHandoffEvidence(
+        snapshot: fixture.journalSnapshot(),
+        metadata: Data((fixture.vector["metadata"] as! String).utf8))
+      let member = NativeBootChain.commonStage1MachO
+      let members: Set<String> = [member, NativeBootChain.commonStage1, "esp/m1n1/boot.bin"]
+      func layout(_ overrideVersion: String?) throws -> [String: String] {
+        try evidence.espLayout(
+          members: members, firmware: "15.1", overrideVersion: overrideVersion, executeWindow: false
+        )
+      }
+      XCTAssertNil(try layout(nil)[member])
+      XCTAssertNil(try layout("15.7.9")[member])
+      XCTAssertEqual(try layout("15.1")[member], "aurora/stage1.macho")
+    }
+
     func testHandoffLayoutKeepsTheConfinedStage2OfAPaddedMachOStage1() throws {
       // The handoff re-derives the ESP layout the installer wrote. For a padded
       // Mach-O Stage 1 that layout has m1n1/boot-ctxr.bin; without it, the file

@@ -341,6 +341,7 @@
       if try NativeBootChain.machORefusal(
         metadata: data, deviceIdentifier: deviceIdentifier,
         firmware: firmware.version.components(separatedBy: " ")[0],
+        overrideVersion: stubOverride?.version,
         executeWindow: AuraStage1Format.usesExecuteWindow(chipID: facts.hardware.chipID)) != nil
       {
         throw InstallerPlanPreparationError.releaseLacksMachOStartup

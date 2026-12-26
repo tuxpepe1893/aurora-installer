@@ -20,6 +20,7 @@ import zlib
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "tools", "restore"))
 sys.path.insert(0, os.path.join(HERE, "..", "tools", "whole-disk"))
+import apple_remote as R  # noqa: E402
 import installer_media as im  # noqa: E402
 
 APP = "Install macOS Test.app"
@@ -386,6 +387,85 @@ class DeviceBinding(unittest.TestCase):
         with mock.patch.object(im.os, "fstat", return_value=mock.Mock(st_rdev=os.makedev(8, 16))):
             with self.assertRaisesRegex(im.Refusal, "not the disk that was confirmed"):
                 im.held_is_confirmed(3, d, "erasing")
+
+
+class RemoteDropTests(unittest.TestCase):
+    """Mid-body TCP drops raise http.client.IncompleteRead, not OSError."""
+
+    def serve_truncating(self, payload, fail_count, skip=0):
+        import http.server
+        import threading
+
+        state = {"gets": 0, "ranges": []}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_HEAD(self):
+                self.send_response(200)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+
+            def do_GET(self):
+                state["gets"] += 1
+                rng = self.headers.get("Range", "")
+                start, end = (int(x) for x in rng.split("=")[1].split("-"))
+                state["ranges"].append((start, end))
+                chunk = payload[start:end + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                if skip < state["gets"] <= skip + fail_count:
+                    self.wfile.write(chunk[: len(chunk) // 2])
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                self.wfile.write(chunk)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}/InstallAssistant.pkg", state
+
+    def test_stream_retries_mid_body_http_drop(self):
+        from unittest import mock
+
+        payload = os.urandom(4096)
+        url, state = self.serve_truncating(payload, fail_count=1, skip=1)
+        f = R.HTTPFile(url, block=256, retries=2)
+        member = {"offset": 0, "length": len(payload), "sha1": hashlib.sha1(payload).hexdigest()}
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(R.time, "sleep"), mock.patch.object(im, "CHUNK", 1024):
+            dest = os.path.join(td, "SharedSupport.dmg")
+            got = im.stream(f, member, dest, progress=lambda *a: None, retries=2)
+            with open(dest, "rb") as fh:
+                self.assertEqual(fh.read(), payload)
+            self.assertEqual(got, member["sha1"])
+            # The cut piece is asked for again from its own start, nothing else is.
+            self.assertEqual([a for a, _ in state["ranges"]], [0, 1024, 1024, 2048, 3072])
+            # A retried download still has to match the package's checksum.
+            with self.assertRaisesRegex(im.Refusal, "doesn't match the package's checksum"):
+                im.stream(f, dict(member, sha1="0" * 40), dest, progress=lambda *a: None)
+
+    def test_persistent_mid_body_drop_is_remote_error_and_refusal(self):
+        from unittest import mock
+
+        payload = b"X" * 4096
+        url, state = self.serve_truncating(payload, fail_count=100)
+        f = R.HTTPFile(url, block=1024, retries=1)
+        member = {"offset": 0, "length": len(payload), "sha1": hashlib.sha1(payload).hexdigest()}
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(R.time, "sleep"), mock.patch.object(im.time, "sleep"):
+            with self.assertRaises(R.RemoteError):
+                f.pread(0, len(payload))
+            self.assertEqual(state["gets"], 2)
+            with self.assertRaisesRegex(im.Refusal, "download stopped"):
+                im.stream(f, member, os.path.join(td, "out"), progress=lambda *a: None, retries=1)
 
 
 if __name__ == "__main__":

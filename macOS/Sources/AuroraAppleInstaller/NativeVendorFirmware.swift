@@ -480,8 +480,22 @@
           var wifi = try BroadcomFirmware.wifi(
             subtree(radio.files, "wifi/"), links: sublinks(radio.links, "wifi/"))
           var wifiSource = "stub:recovery"
-          let bluetooth = try BroadcomFirmware.bluetooth(
-            subtree(radio.files, "bluetooth/"), links: sublinks(radio.links, "bluetooth/"))
+          let bluetoothFiles = subtree(radio.files, "bluetooth/")
+          let bluetoothLinks = sublinks(radio.links, "bluetooth/")
+          var bluetooth = try BroadcomFirmware.bluetooth(bluetoothFiles, links: bluetoothLinks)
+          if let board {
+            // Only this board's Bluetooth files are ever loaded. An image that
+            // has none for it keeps its whole set, as before.
+            let own = try BroadcomFirmware.bluetoothInputs(
+              bluetoothFiles, links: bluetoothLinks, board: board)
+            let converted = try BroadcomFirmware.bluetooth(own)
+            if !converted.isEmpty {
+              bluetooth = converted
+              fallback = fallback.filter { !$0.key.hasPrefix("firmware/bluetooth/") }
+              radioLinks = radioLinks.filter { !$0.key.hasPrefix("firmware/bluetooth/") }
+              for (name, data) in own { fallback["firmware/bluetooth/" + name] = data }
+            }
+          }
           if !usesPreparedPeripherals {
             // For every covered IPSW (26B123, 25G83, ...), Wi-Fi firmware
             // comes exclusively from the IPSW System volume by its sealed

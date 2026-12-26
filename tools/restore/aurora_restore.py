@@ -30,6 +30,7 @@ It never writes APFS, the startup security policy, NVRAM or the boot loader.
 import argparse
 import concurrent.futures
 import hashlib
+import http.client
 import json
 import os
 import plistlib
@@ -102,8 +103,11 @@ def read_board(dt="/proc/device-tree"):
 
 def fetch(url, timeout=60):
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read()
+    except http.client.HTTPException as e:  # cut off mid-body; not an OSError
+        raise OSError(str(e)) from e
 
 
 def vkey(version):

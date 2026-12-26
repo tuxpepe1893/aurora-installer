@@ -504,6 +504,7 @@
       // Only a padded configuration names the confined Stage 2 (checked above).
       let layout = try evidence.espLayout(
         members: Set(espMembers.map(\.name)), firmware: firmware,
+        overrideVersion: package.freshStubVersion,
         executeWindow: stage2Path == AuraStage1Format.confinedStage2Path)
       try await Self.verifyESP(
         archive: archive, espMembers: espMembers, layout: layout, espTree: espTree, esp: esp,

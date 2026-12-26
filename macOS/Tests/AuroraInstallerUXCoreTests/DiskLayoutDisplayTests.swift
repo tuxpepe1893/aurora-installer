@@ -44,7 +44,7 @@
 
     func display(
       freeSpace: Set<UInt64>? = nil, shrinkable: [String: UInt64]? = nil,
-      resettable: Set<String>? = nil
+      resettable: Set<String>? = nil, includesDownloadReserve: Bool = false
     ) -> DiskLayoutDisplay {
       var shrink = [String: UInt64]()
       for region in regions where region.kind == .macOS {
@@ -63,6 +63,7 @@
         shrinkableBytes: shrinkable ?? shrink,
         resettableSources: resettable
           ?? Set(regions.filter { $0.recognized }.compactMap(\.identifier)),
+        includesDownloadReserve: includesDownloadReserve,
         icon: { $0.recognized ? .auroraVolume : .internalDrive })
     }
 
@@ -273,8 +274,16 @@
       // says so and offers only what shrinking gives.
       XCTAssertEqual(shrink.adjacentFreeBytes, 60 * gb)
       XCTAssertEqual(shrink.maximumBytes, 54 * gb)
-      XCTAssertEqual(shrink.sizeText, "up to 54 GB")
+      XCTAssertTrue(shrink.isEstimate)
+      XCTAssertEqual(shrink.sizeText, "up to 54 GB (estimate)")
+      XCTAssertTrue(
+        shrink.detail.contains("Estimate before room for the download and temporary files"))
       XCTAssertTrue(shrink.detail.contains("60 GB free right after it can’t be added"))
+      let exact = disk.display(includesDownloadReserve: true)
+      let exactShrink = try! XCTUnwrap(exact.option(for: .shrink(sourceIdentifier: macOS)))
+      XCTAssertFalse(exactShrink.isEstimate)
+      XCTAssertEqual(exactShrink.sizeText, "up to 54 GB")
+      XCTAssertTrue(exactShrink.detail.contains("plus room for the download and temporary files"))
       let free = try! XCTUnwrap(layout.option(for: .freeSpace(offsetBytes: gap)))
       XCTAssertEqual(free.title, "Use the free space after Macintosh HD")
       XCTAssertEqual(free.maximumBytes, 60 * gb)
@@ -356,6 +365,16 @@
         "No free space is big enough, and Macintosh HD has 41 GB free. Erase a partition above, or free up space in macOS until it has more than 50 GB free."
       )
       XCTAssertNil(LayoutFixture.mixed().display().noRoomReason)
+
+      var tight = LayoutFixture()
+      tight.add(.macOS, "Macintosh HD", 300 * gb, free: 52 * gb)
+      tight.add(.linux, "Aurora Fedora Remix", 128 * gb, recognized: true)
+      let blocked = tight.display(shrinkable: [:])
+      XCTAssertTrue(blocked.options.isEmpty)
+      XCTAssertEqual(
+        blocked.noRoomReason,
+        "No free space is big enough, and Macintosh HD can’t shrink enough after keeping room for updates, the download and temporary files. Erase a partition above, or free up more space in macOS."
+      )
     }
 
     func testAnUnfinishedInstallationCanOnlyBeErased() {

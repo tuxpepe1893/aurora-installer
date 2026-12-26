@@ -367,8 +367,9 @@ struct LiveDeveloperSetup: DeveloperSetupBackend {
   func supports(_ mode: DeveloperBootMode) -> Bool { mode == .install }
   var setsStubLayout: Bool { true }
 
-  /// Resolves `request` against the sealed policy first and then Apple's live
-  /// Software Update catalog (`NativeStubOverride.customChoice`), matching
+  /// Resolves `request` against the sealed policy first and then Apple's
+  /// restore images and live Software Update catalog
+  /// (`NativeStubOverride.customChoice`), matching
   /// `#285`'s warn-before-block contract.
   func check(_ request: DeveloperSetupRequest) async -> DeveloperStubCheck {
     if let stage1 = request.requestedStage1Path {

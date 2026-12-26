@@ -50,6 +50,113 @@ final class LiveNativeInspectionTests: XCTestCase {
     XCTAssertEqual(calls, [false])
   }
 
+  @MainActor
+  func testExternalStorageBlockSurfacesBlockingReasonThroughLiveSession() async throws {
+    let reason = "Start this installer from macOS on your Mac’s internal storage."
+    let (supportedHost, bytes, _) = try fixture()
+    let externalHost = AppleSiliconHostInspection(
+      identity: supportedHost.identity,
+      eligibility: .blocked(reason: reason),
+      macOSVersion: supportedHost.macOSVersion,
+      powerSource: supportedHost.powerSource,
+      fileVaultEnabled: supportedHost.fileVaultEnabled,
+      storage: APFSStorageInspection(
+        containerIdentifier: supportedHost.storage.containerIdentifier,
+        physicalStoreIdentifier: supportedHost.storage.physicalStoreIdentifier,
+        isInternal: false,
+        containerSizeBytes: supportedHost.storage.containerSizeBytes,
+        containerFreeBytes: supportedHost.storage.containerFreeBytes,
+        minimumPreferredSizeBytes: supportedHost.storage.minimumPreferredSizeBytes))
+    let service = FixedNativeInspection(
+      result: try NativeInstallerInspection(transcript: bytes))
+    let environment = LiveInstallerEnvironment(inspector: service, inspectHost: { externalHost })
+    let session = InstallerSession(environment: environment)
+
+    await session.inspect()
+
+    XCTAssertTrue(environment.installationBlocked)
+    XCTAssertTrue(session.installationBlocked)
+    guard case .unsupported(let failure) = session.phase else {
+      return XCTFail("Expected unsupported, got \(session.phase)")
+    }
+    XCTAssertFalse(failure.isBlockedModel)
+    XCTAssertEqual(failure.headline, PlainLanguage.notReadyHeadline)
+    XCTAssertEqual(failure.plainDetail, reason)
+    XCTAssertNil(failure.remedy)
+    XCTAssertNil(failure.device?.unsupportedModel)
+  }
+
+  func testLayoutDisplayUsesAllocationRecommendationAndReserveForShrinkOptions() throws {
+    let unit = NativePlanRequest.allocationUnitBytes
+    let gb: UInt64 = 1_000_000_000
+    let containerBytes: UInt64 = 300 * gb
+    let freeBytes: UInt64 = 52 * gb
+    let shrinkableBytes: UInt64 = 14 * gb
+    let minimumInstallBytes: UInt64 = 12 * gb
+    let layout = NativeDiskLayout(
+      diskBytes: 500 * gb,
+      regions: [
+        NativeDiskLayout.Region(
+          kind: .macOS, identifier: "disk0s2", uuid: "uuid-macos",
+          offsetBytes: 128 * unit, lengthBytes: containerBytes, name: "Macintosh HD",
+          freeBytes: freeBytes, isRunningMacOS: true),
+        NativeDiskLayout.Region(
+          kind: .linux, identifier: "disk0s3", uuid: "uuid-linux",
+          offsetBytes: 128 * unit + containerBytes, lengthBytes: 128 * gb,
+          name: "Aurora Fedora Remix", recognized: true),
+      ])
+    let inventory = ValidatedEngineInventory(
+      layoutDigest: "sha256:" + String(repeating: "a", count: 64),
+      systemStoreIdentifier: "disk0",
+      candidates: [
+        ValidatedEngineCandidate(
+          kind: "resize", sourceIdentifier: "disk0s2",
+          offsetBytes: 128 * unit, lengthBytes: containerBytes,
+          minimumInstallBytes: minimumInstallBytes,
+          minimumContainerBytes: containerBytes - shrinkableBytes,
+          identityDigest: nil, recommendedInstallBytes: nil, recommendedContainerBytes: nil)
+      ])
+
+    let preCatalog = try XCTUnwrap(
+      LiveInstallerEnvironment.layoutDisplay(layout, inventory: inventory))
+    let estimateOption = try XCTUnwrap(
+      preCatalog.option(for: .shrink(sourceIdentifier: "disk0s2")))
+    let expectedRecommendation = try InstallerAllocationRecommendation(
+      inventory: inventory, reservedBytes: 0, target: .shrink(sourceIdentifier: "disk0s2"))
+    XCTAssertTrue(estimateOption.isEstimate)
+    XCTAssertEqual(estimateOption.maximumBytes, expectedRecommendation.maximumBytes)
+    XCTAssertTrue(estimateOption.sizeText.hasSuffix("(estimate)"))
+    XCTAssertTrue(
+      estimateOption.detail.contains("Estimate before room for the download and temporary files"))
+
+    // Once the release's download and temporary-file reserve (10 GB) is known,
+    // only 4 GB remains below the 12 GB floor, so Shrink macOS is no longer offered.
+    let withReserve = try XCTUnwrap(
+      LiveInstallerEnvironment.layoutDisplay(
+        layout, inventory: inventory, reservedBytes: 10 * gb, includesDownloadReserve: true))
+    XCTAssertNil(withReserve.option(for: .shrink(sourceIdentifier: "disk0s2")))
+    XCTAssertTrue(
+      try XCTUnwrap(withReserve.noRoomReason).contains(
+        "can’t shrink enough after keeping room for updates, the download and temporary files"))
+
+    // A container whose APFS floor already leaves less than the minimum install
+    // size is not offered even before reading the release.
+    let tightInventory = ValidatedEngineInventory(
+      layoutDigest: "sha256:" + String(repeating: "b", count: 64),
+      systemStoreIdentifier: "disk0",
+      candidates: [
+        ValidatedEngineCandidate(
+          kind: "resize", sourceIdentifier: "disk0s2",
+          offsetBytes: 128 * unit, lengthBytes: containerBytes,
+          minimumInstallBytes: minimumInstallBytes,
+          minimumContainerBytes: containerBytes - 8 * gb,
+          identityDigest: nil, recommendedInstallBytes: nil, recommendedContainerBytes: nil)
+      ])
+    let snapshotCapped = try XCTUnwrap(
+      LiveInstallerEnvironment.layoutDisplay(layout, inventory: tightInventory))
+    XCTAssertNil(snapshotCapped.option(for: .shrink(sourceIdentifier: "disk0s2")))
+  }
+
   private func fixture() throws -> (AppleSiliconHostInspection, Data, NativeKnownInstallation) {
     let unit: UInt64 = 1_048_576
     let candidate = EngineInstallCandidate(

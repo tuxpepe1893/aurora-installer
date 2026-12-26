@@ -15,6 +15,7 @@ megabytes of requests locate a member of a 17 GB installer package.
 
 from __future__ import annotations
 
+import http.client
 import io
 import plistlib
 import struct
@@ -97,25 +98,32 @@ class HTTPFile(_Reader):
             self.size = int(r.headers["Content-Length"])
             self.etag = r.headers.get("ETag")
 
-    def _open(self, req):
+    def _retry(self, attempt_once):
         delay = 1.0
         for attempt in range(self.retries + 1):
             try:
-                return self.opener.open(req, timeout=60)
-            except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+                return attempt_once()
+            except (OSError, http.client.HTTPException) as e:
                 if attempt == self.retries:
                     raise RemoteError(f"{self.url}: {e}") from e
                 time.sleep(delay)
                 delay *= 2
 
+    def _open(self, req):
+        return self._retry(lambda: self.opener.open(req, timeout=60))
+
     def _fetch(self, start, end):
         req = urllib.request.Request(
             self.url, headers={"User-Agent": USER_AGENT, "Range": f"bytes={start}-{end - 1}"}
         )
-        with self._open(req) as r:
-            if r.status != 206:
-                raise RemoteError(f"{self.url}: expected 206, got {r.status}")
-            data = r.read()
+
+        def read():
+            with self.opener.open(req, timeout=60) as r:
+                if r.status != 206:
+                    raise RemoteError(f"{self.url}: expected 206, got {r.status}")
+                return r.read()
+
+        data = self._retry(read)
         if len(data) != end - start:
             raise RemoteError(f"{self.url}: short range {len(data)} != {end - start}")
         self.requests += 1

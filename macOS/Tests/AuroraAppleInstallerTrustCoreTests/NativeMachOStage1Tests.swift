@@ -413,6 +413,28 @@
         executeWindow: machO)
     }
 
+    func testFreshStubChoiceStillNeedsAQualifiedBoardAndMachO() async throws {
+      let (metadata, payload, object) = try await Self.payload { Self.object(wrapping: $0) }
+      XCTAssertFalse(NativeBootChain.admitsCommon([], firmware: "15.1", overrideVersion: "15.1"))
+      XCTAssertFalse(NativeBootChain.admitsCommon([""], firmware: "15.1", overrideVersion: "15.1"))
+      for version in ["15.1", "15.7.9"] {
+        XCTAssertEqual(
+          try NativeBootChain.machORefusal(
+            metadata: metadata, deviceIdentifier: "apple,j700", firmware: version),
+          .missingMachOStage1)
+        XCTAssertNil(
+          try NativeBootChain.machORefusal(
+            metadata: metadata, deviceIdentifier: "apple,j700", firmware: version,
+            overrideVersion: version))
+        let archive = try await IPSWArchive.open(NativeRawImageWriterTests.Source(bytes: payload))
+        let plan = try await NativeESPPayloadPlan.make(
+          metadata: metadata, archive: archive, device: "apple,j700", firmware: version,
+          overrideVersion: version, executeWindow: true)
+        XCTAssertEqual(try XCTUnwrap(plan).stage1MachO, object)
+        XCTAssertEqual(try XCTUnwrap(plan).stage2Path, "m1n1/boot-ctxr.bin")
+      }
+    }
+
     func testNoChipHasARawOrBoardStage1Fallback() async throws {
       // No Mach-O object in the payload: refused on every chip, never the raw image.
       let (metadata, plain, _) = try NativeESPFileTests.inputs(withObject: false)

@@ -11,6 +11,7 @@ import json
 import os
 import pathlib
 import tarfile
+import tempfile
 import unittest
 from unittest import mock
 
@@ -324,10 +325,10 @@ class BroadcomBluetoothTest(Case):
         m = self.manifest(esp)
         self.assertEqual(m["brcm/brcmbt4387c2-apple,hokkaido-u.bin"], awf.sha256(b"bt new"))
         self.assertEqual(m["brcm/brcmbt4387c2-apple,hokkaido-u.ptb"], awf.sha256(b"ptb new"))
-        self.assertEqual(m["brcm/brcmbt4387c2-apple,maldives-u.bin"], awf.sha256(b"bt mal"))
+        self.assertNotIn("brcm/brcmbt4387c2-apple,maldives-u.bin", m)
         self.assertEqual(m["apple/same-as-bt.bin"], awf.sha256(b"bluetooth"))
         raw = awf.raw_tree(esp / "asahi" / "all_firmware.tar.gz", awf.RAW_BT_PREFIX)
-        self.assertEqual(set(raw), set(self.BT))
+        self.assertEqual(set(raw), {k for k in self.BT if "hokkaido" in k})
         self.assertEqual(awf.raw_wifi(esp / "asahi" / "all_firmware.tar.gz"),
                          own_digests(tree))
         st = awf.read_state(self.state)
@@ -336,6 +337,42 @@ class BroadcomBluetoothTest(Case):
         self.assertEqual(st["pending"]["expect"]["brcm/brcmbt4387c2-apple,hokkaido-u.bin"],
                          awf.sha256(b"bt new"))
         self.assertEqual(self.update(esp, self.macos(tree)), "identical")
+
+    def test_other_boards_bluetooth_is_no_difference(self):
+        # macOS ships every board's files. The installer writes this board's
+        # only; earlier versions of both left all of them on the ESP.
+        tree = wifi_tree("old")
+        esp = make_esp(self.root, tree)
+        self.assertEqual(self.update(esp, self.macos(tree)), "updated")
+        before = awf.tree_hashes(esp)
+        more = self.BT | {"BCM4388C0_1_PCIE_macOS_Willamette_Tokara_OS_USI_1.bin": b"other"}
+        self.assertEqual(self.update(esp, self.macos(tree, bt=more)), "identical")
+        self.assertEqual(awf.tree_hashes(esp), before)
+        with tempfile.TemporaryDirectory() as root:
+            old = make_esp(root, tree, extra_wifi={
+                "brcm/brcmbt4387c2-apple,maldives-u.bin": awf.FWFile("bt", b"bt mal")})
+            same = {"BCM4387C2_1_PCIE_macOS_hokkaido_OS_USI_1.bin": b"bluetooth",
+                    "BCM4387C2_1_PCIE_macOS_maldives_OS_USI_1.bin": b"bt mal"}
+            awf.rebuild_all_firmware(old / "asahi/all_firmware.tar.gz", old / "raw.tar.gz",
+                                     {awf.RAW_BT_PREFIX: same})
+            os.replace(old / "raw.tar.gz", old / "asahi/all_firmware.tar.gz")
+            before = awf.tree_hashes(old)
+            self.assertEqual(self.update(old, self.macos(tree, bt=same)), "identical")
+            self.assertEqual(awf.tree_hashes(old), before)
+
+    def test_a_link_to_another_boards_bluetooth_file_is_stored_as_a_copy(self):
+        tree = wifi_tree("old")
+        esp = make_esp(self.root, tree)
+        mac = self.macos(tree)
+        link = "BCM4387C2_2_PCIE_macOS_hokkaido_OS_MUR_2.bin"
+        other = next(k for k in self.BT if "maldives" in k)
+        mac.volume._add(f"{awf.BLUETOOTH}/{link}", ("link", other))
+        self.assertEqual(self.update(esp, mac), "updated")
+        self.assertEqual(self.manifest(esp)["brcm/brcmbt4387c2-apple,hokkaido-m.bin"],
+                         awf.sha256(b"bt mal"))
+        raw = awf.raw_tree(esp / "asahi" / "all_firmware.tar.gz", awf.RAW_BT_PREFIX)
+        self.assertEqual(raw[link], awf.sha256(b"bt mal"))
+        self.assertEqual(self.update(esp, mac), "identical")
 
     def test_refuses_macos_without_this_boards_bluetooth(self):
         tree = wifi_tree("old")

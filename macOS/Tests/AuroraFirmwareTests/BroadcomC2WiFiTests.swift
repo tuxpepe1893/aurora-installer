@@ -147,4 +147,21 @@ final class BroadcomC2WiFiTests: XCTestCase {
       BroadcomFirmware.missingBluetooth(
         outputs.filter { $0.key.hasSuffix(".bin") }, chip: "4388c2", board: "hostomel"), [])
   }
+
+  func testBluetoothInputsAreOneBoardsWithAliasesAsCopies() throws {
+    let own = "BCM4388C2_1_PCIE_macOS_Willamette_Garden_CLPC_OS_USI_1.bin"
+    let table = "BCM4388C2_P1v1_PCIE_macOS_Willamette_Garden_CLPC_OS_USI_K_R_1.ptb"
+    let other = "BCM4388C2_1_PCIE_macOS_Willamette_Hostomel_CLPC_OS_USI_1.ptb"
+    let inputs = [own: Data([1]), other: Data([2]), "Unrelated.bin": Data([3])]
+    let selected = try BroadcomFirmware.bluetoothInputs(
+      inputs, links: [table: other], board: "garden")
+    XCTAssertEqual(selected, [own: Data([1]), table: Data([2])])
+    XCTAssertEqual(
+      try BroadcomFirmware.bluetooth(selected),
+      [
+        "brcm/brcmbt4388c2-apple,garden-u.bin": Data([1]),
+        "brcm/brcmbt4388c2-apple,garden-u.ptb": Data([2]),
+      ])
+    XCTAssertEqual(try BroadcomFirmware.bluetoothInputs(inputs, board: "gard"), [:])
+  }
 }

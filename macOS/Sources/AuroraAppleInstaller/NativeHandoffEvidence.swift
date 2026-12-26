@@ -191,12 +191,15 @@
 
     /// `executeWindow` must match the layout the installer wrote: with a padded
     /// Stage 1 the confined Stage 2 goes to `m1n1/boot-ctxr.bin`.
-    func espLayout(members: Set<String>, firmware: String, executeWindow: Bool) throws
+    func espLayout(
+      members: Set<String>, firmware: String, overrideVersion: String? = nil, executeWindow: Bool
+    ) throws
       -> [String: String]
     {
       try NativeESPLayout.map(
         deviceIdentifier: plan.deviceIdentifier, members: members,
-        commonAllowed: qualifiedCommonFirmware.contains(firmware),
+        commonAllowed: NativeBootChain.admitsCommon(
+          qualifiedCommonFirmware, firmware: firmware, overrideVersion: overrideVersion),
         stage2: stage2Member, stage2Variants: stage2Variants, executeWindow: executeWindow)
     }
 

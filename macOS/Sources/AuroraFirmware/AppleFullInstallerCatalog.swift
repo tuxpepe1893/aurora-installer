@@ -13,6 +13,14 @@ public struct AppleFullInstaller: Equatable, Sendable {
   public let packageURL: URL
   public let packageBytes: Int
   public let postDate: Date
+
+  public init(version: String, build: String, packageURL: URL, packageBytes: Int, postDate: Date) {
+    self.version = version
+    self.build = build
+    self.packageURL = packageURL
+    self.packageBytes = packageBytes
+    self.postDate = postDate
+  }
 }
 
 /// Finds a full macOS installer by version or build in Apple's Software
@@ -21,6 +29,16 @@ public struct AppleFullInstaller: Equatable, Sendable {
 /// file are size-capped. The board must be in the product's own
 /// `supportedDeviceIDs` before its package is ever opened.
 public enum AppleFullInstallerCatalog {
+  /// Only a complete catalog search can establish that an installer is absent.
+  public struct NoMatch: LocalizedError, CustomStringConvertible {
+    let request: String
+    public init(_ request: String) { self.request = request }
+    public var description: String {
+      "Apple's software catalog has no full macOS installer \(request) for this Mac."
+    }
+    public var errorDescription: String? { description }
+  }
+
   /// Newest first. Apple names a merged catalog after every major it covers,
   /// and a newer one also lists the older installers; a name Apple doesn't
   /// serve yet answers 404 and the next one is tried.
@@ -178,8 +196,7 @@ public enum AppleFullInstallerCatalog {
             + "\(products.count) installers unreadable), so macOS \(wanted) may still exist. "
             + "Try again.")
       }
-      throw RestoreFailure(
-        "Apple's software catalog has no full macOS installer \(wanted) for this Mac.")
+      throw NoMatch(wanted)
     }
     return newest
   }

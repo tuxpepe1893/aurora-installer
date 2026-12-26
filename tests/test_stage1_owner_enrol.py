@@ -517,7 +517,33 @@ class JobPersistenceTests(unittest.TestCase):
         with patch("ctypes.CDLL") as libc, patch.object(os, "fsync", side_effect=sync):
             libc.return_value.syncfs.side_effect = syncfs
             self.assertEqual(self.publish(), self.path)
-        self.assertEqual(events, ["file", "volume", "directory"])
+        self.assertEqual(events, ["file"] + ["volume", "directory"] * 2)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux syncfs")
+    def test_old_job_keeps_its_clusters_until_the_new_entry_is_flushed(self):
+        # FAT frees them at the last close, in a write that can land first.
+        old = self.path.stat()
+        real_fsync = os.fsync
+        held = []
+
+        def holds_old():
+            for fd in os.listdir("/proc/self/fd"):
+                try:
+                    if os.path.samestat(os.fstat(int(fd)), old):
+                        return True
+                except OSError:
+                    pass  # The descriptor of the listing itself.
+            return False
+
+        def sync(fd):
+            real_fsync(fd)
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                held.append(holds_old())
+
+        with patch.object(os, "fsync", side_effect=sync):
+            self.publish()
+        self.assertEqual(held, [True, False])
+        self.assertFalse(holds_old())
 
     def test_file_sync_failure_keeps_original(self):
         with patch.object(os, "fsync", side_effect=OSError("storage full")):
@@ -557,6 +583,8 @@ class JobPersistenceTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "Linux syncfs")
     def test_compare_all_bytes_after_volume_flush(self):
+        self.path.unlink()  # A first job is flushed once.
+
         def changed(fd):
             self.assertTrue(os.path.samestat(os.fstat(fd), self.directory.stat()))
             self.assertEqual(self.path.read_bytes(), b"new job")

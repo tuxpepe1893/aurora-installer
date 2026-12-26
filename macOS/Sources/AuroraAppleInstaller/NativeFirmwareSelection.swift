@@ -142,11 +142,12 @@
         ? try policy.defaultMinimum(chip: chip, device: device)
         : try policy.hardwareMinimum(chip: chip, device: device)
       if let stubOverride, let raw = stubOverride.sourceURL {
-        // A Custom stub from Apple's catalog. Only a stub older than this
+        // A Custom stub from Apple's restore images or full-installer
+        // catalog. Only a stub older than this
         // chip's and board's minimum provably can't start this Mac; its
         // other floors aren't known before its manifest is read, so it is an
         // amber warning, never a refusal.
-        guard let url = AppleFullInstallerCatalog.packageURL(raw), !stubOverride.build.isEmpty
+        guard let url = StubOverrideChoice.customSourceURL(raw), !stubOverride.build.isEmpty
         else { throw NativeFirmwareSelectionError.invalidSource }
         guard try NativeInspectionPolicy.Version.atLeast(stubOverride.version, minimum) else {
           throw NativeFirmwareSelectionError.stubOverride(
@@ -158,7 +159,9 @@
             ? 5_999_951_872 : 2_499_805_184,
           expectedBuild: stubOverride.build,
           cautions: [
-            "\(stubOverride.title) is an unqualified build from Apple's catalog: its boot "
+            "\(stubOverride.title) is an unqualified build from Apple's "
+              + (AppleRestoreImageIndex.restoreImageURL(raw) != nil
+                ? "restore images" : "catalog") + ": its boot "
               + "firmware and Recovery floors are not checked before installing"
           ])
       }

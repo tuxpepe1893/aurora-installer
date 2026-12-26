@@ -26,6 +26,8 @@
       var wifiBoard: String?
       var systemFirmware: URL?
       var stubLacksBoard = false
+      /// More Bluetooth files of the Recovery image: name to contents.
+      var otherBluetooth: [String: Data] = [:]
       var base: NativeStubFileTests.ExecutionFixture { esp.images.base }
       init(
         machine: String = "j700", machO: Bool = false, secureStage1StandIn: Bool = false,
@@ -175,6 +177,10 @@
                   at: path.deletingLastPathComponent(), withIntermediateDirectories: true,
                   attributes: [.posixPermissions: 0o700])
                 try data.write(to: path)
+              }
+              for (name, data) in self.otherBluetooth {
+                try data.write(
+                  to: root.appendingPathComponent("usr/share/firmware/bluetooth/" + name))
               }
             }
             return NativeFirmwareMountedImage(
@@ -480,6 +486,24 @@
       XCTAssertTrue(fallback.contains { $0.hasSuffix("firmware/wifi/C-4388__s-C2/hostomel.trx") })
       XCTAssertFalse(fallback.contains { $0.contains("firmware/wifi/") && $0.contains("j314s") })
       XCTAssertTrue(fallback.contains { $0.contains("firmware/bluetooth/") })
+    }
+
+    func testBluetoothIsThisBoardsOnlyInThePackageAndTheFallbackArchive() async throws {
+      for (board, trimmed) in [("tokara", true), ("j314s", false)] {
+        let fixture = try await Fixture(machine: "j314s")
+        fixture.wifiBoard = board
+        fixture.otherBluetooth = [
+          "BCM4388C2_1_PCIE_macOS_Willamette_Garden_OS_USI_1.bin": Data("other board".utf8)
+        ]
+        _ = try await fixture.prepareVendor()
+        let (manifest, fallback) = try vendorOutputs(fixture)
+        XCTAssertTrue(manifest.contains("brcm/brcmbt4388b0-apple,tokara-a.bin"), board)
+        XCTAssertTrue(manifest.contains("brcm/brcmbt4388b0-apple,tokara-a.ptb"), board)
+        XCTAssertTrue(fallback.contains { $0.contains("firmware/bluetooth/BCM4388B0") }, board)
+        // An image without this board's Bluetooth keeps its whole set.
+        XCTAssertEqual(!manifest.contains("apple,garden"), trimmed, board)
+        XCTAssertEqual(!fallback.contains { $0.contains("_Garden_") }, trimmed, board)
+      }
     }
 
     func testRecoveryWiFiStaysForUncoveredStubsAndACoveredStubMustHaveTheBoard() async throws {

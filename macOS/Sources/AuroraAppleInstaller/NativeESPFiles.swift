@@ -34,7 +34,8 @@
 
     static func make(
       metadata: Data, archive: IPSWArchive, device: String, firmware: String,
-      executeWindow: Bool = false, legacyStage1: (@Sendable () throws -> Data)? = nil
+      overrideVersion: String? = nil, executeWindow: Bool = false,
+      legacyStage1: (@Sendable () throws -> Data)? = nil
     )
       async throws -> Self?
     {
@@ -48,7 +49,8 @@
       }
       let boot = try await NativeBootChain.admit(
         metadata: metadata, archive: archive,
-        deviceIdentifier: device, firmware: firmware, executeWindow: executeWindow,
+        deviceIdentifier: device, firmware: firmware, overrideVersion: overrideVersion,
+        executeWindow: executeWindow,
         allowsLegacyStage1: legacyStage1 != nil)
       let bytes: Data
       var machO: Data?
@@ -292,6 +294,7 @@
           metadata: metadata, archive: archive,
           device: package.deviceIdentifier,
           firmware: firmware.version.components(separatedBy: " ")[0],
+          overrideVersion: package.freshStubVersion,
           executeWindow: AuraStage1Format.usesExecuteWindow(chipID: facts.hardware.chipID))
       else { return nil }
       if let customURL = package.customStage1URL {

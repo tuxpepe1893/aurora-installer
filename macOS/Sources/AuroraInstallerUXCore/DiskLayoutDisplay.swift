@@ -177,6 +177,27 @@
       /// Shrink only: free space directly after the container. Planning
       /// cannot add it to the shrunk space; it stays a separate option.
       public let adjacentFreeBytes: UInt64?
+      /// Shrink only: true before the signed release is read, when room for
+      /// the image download and temporary files has not yet been subtracted.
+      public let isEstimate: Bool
+
+      public init(
+        kind: Kind,
+        target: InstallerPlanTarget,
+        title: String,
+        detail: String,
+        maximumBytes: UInt64,
+        adjacentFreeBytes: UInt64?,
+        isEstimate: Bool = false
+      ) {
+        self.kind = kind
+        self.target = target
+        self.title = title
+        self.detail = detail
+        self.maximumBytes = maximumBytes
+        self.adjacentFreeBytes = adjacentFreeBytes
+        self.isEstimate = isEstimate
+      }
 
       public var id: String {
         switch target {
@@ -186,8 +207,9 @@
       }
 
       public var sizeText: String {
-        kind == .shrink
-          ? "up to \(PlainLanguage.bytes(maximumBytes))" : PlainLanguage.bytes(maximumBytes)
+        guard kind == .shrink else { return PlainLanguage.bytes(maximumBytes) }
+        let size = "up to \(PlainLanguage.bytes(maximumBytes))"
+        return isEstimate ? "\(size) (estimate)" : size
       }
     }
 
@@ -261,6 +283,18 @@
     public var noRoomReason: String? {
       guard options.isEmpty else { return nil }
       let macOS = macOSRows
+      if macOS.count == 1, let free = freeBytes(of: macOS[0].id),
+        free >= Self.shrinkOfferedFreeBytes
+      {
+        return
+          "No free space is big enough, and \(macOS[0].name) can’t shrink enough after keeping room for updates, the download and temporary files. Erase a partition above, or free up more space in macOS."
+      }
+      if macOS.count > 1,
+        macOS.contains(where: { (freeBytes(of: $0.id) ?? 0) >= Self.shrinkOfferedFreeBytes })
+      {
+        return
+          "No free space is big enough, and no macOS can shrink enough after keeping room for updates, the download and temporary files. Erase a partition above, or free up more space in macOS."
+      }
       let space: String
       if macOS.count == 1, let free = freeBytes(of: macOS[0].id) {
         space = "\(macOS[0].name) has \(PlainLanguage.bytes(free)) free"
@@ -346,6 +380,7 @@
       freeSpaceOffsets: Set<UInt64>,
       shrinkableBytes: [String: UInt64],
       resettableSources: Set<String>,
+      includesDownloadReserve: Bool = false,
       icon: (NativeDiskLayout.Region) -> RowIcon
     ) {
       var segments = [Segment]()
@@ -389,8 +424,14 @@
             let following = index + 1 < regions.count ? regions[index + 1] : nil
             let adjacent = following?.kind == .free ? following?.lengthBytes : nil
             let maximum = min(free - Self.macOSKeepsFreeBytes, shrinkable)
-            var detail =
-              "\(region.name) has \(PlainLanguage.bytes(free)) free and keeps \(PlainLanguage.bytes(Self.macOSKeepsFreeBytes)) of it for updates. You choose the exact size next."
+            var detail: String
+            if includesDownloadReserve {
+              detail =
+                "\(region.name) has \(PlainLanguage.bytes(free)) free and keeps \(PlainLanguage.bytes(Self.macOSKeepsFreeBytes)) of it for updates, plus room for the download and temporary files. You choose the exact size next."
+            } else {
+              detail =
+                "\(region.name) has \(PlainLanguage.bytes(free)) free and keeps \(PlainLanguage.bytes(Self.macOSKeepsFreeBytes)) of it for updates. Estimate before room for the download and temporary files; the exact limit is checked next."
+            }
             if let adjacent {
               detail +=
                 " The \(PlainLanguage.bytes(adjacent)) free right after it can’t be added. It stays free."
@@ -399,7 +440,8 @@
               Option(
                 kind: .shrink, target: target,
                 title: macOSCount > 1 ? "Shrink \(region.name)" : "Shrink macOS",
-                detail: detail, maximumBytes: maximum, adjacentFreeBytes: adjacent))
+                detail: detail, maximumBytes: maximum, adjacentFreeBytes: adjacent,
+                isEstimate: !includesDownloadReserve))
           }
           rows.append(
             Row(

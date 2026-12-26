@@ -1662,6 +1662,17 @@ class ServerErrors(unittest.TestCase):
         with self.assertRaisesRegex(ar.Refusal, "Couldn't check the installer.*RemoteError"):
             ar.check_manifest(SMALL, "J314sAP")
 
+    def test_cut_off_catalog_is_a_refusal(self):
+        import http.client
+        from unittest import mock
+
+        reply = mock.MagicMock()
+        reply.__enter__.return_value.read.side_effect = http.client.IncompleteRead(b"part", 10)
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(ar.urllib.request, "urlopen", return_value=reply):
+            with self.assertRaisesRegex(ar.Refusal, r"(?s)Couldn't read Apple's Software Update catalog.*IncompleteRead"):
+                ar.load_catalog(refresh=True, cache=td)
+
 
 class Cli(unittest.TestCase):
     def test_dfu_help_and_size(self):

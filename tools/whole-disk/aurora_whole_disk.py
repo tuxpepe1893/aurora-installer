@@ -92,6 +92,7 @@ MOVE_NAMES = {"stub": "startup container", "esp": "EFI partition", "boot": "/boo
 CHUNK = 4 * MIB
 RUN_DIR = "/run/aurora-whole-disk"
 INITRAMFS_ATTEMPTED = "initramfs-attempted"
+RESTORE_DISCARD_ASYNC = "restore-discard-async"
 FALLBACK_BOOTS = 2
 ESP_PROBE_SECONDS = 8.0
 ESP_PROBE_INTERVAL = 0.1
@@ -1858,14 +1859,68 @@ def crypt_problem(root, crypt, part, hole):
     return None
 
 
+def root_has_async_discard(root):
+    """True when the file system mounted at `root` has Btrfs discard=async enabled."""
+    out = run(["findmnt", "-rn", "-o", "OPTIONS", "--mountpoint", root]).strip()
+    if not out:
+        raise Refusal(f"Couldn't read mount options for {root}; nothing was changed.")
+    return "discard=async" in out.splitlines()[-1].split(",")
+
+
+def _discard_marker(run_dir):
+    return os.path.join(run_dir, RESTORE_DISCARD_ASYNC) if run_dir else None
+
+
+def _write_discard_marker(run_dir):
+    marker = _discard_marker(run_dir)
+    if not marker:
+        return
+    os.makedirs(run_dir, mode=0o700, exist_ok=True)
+    fd = os.open(marker, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC,
+                 0o600)
+    os.close(fd)
+
+
+def _clear_discard_marker(run_dir):
+    marker = _discard_marker(run_dir)
+    if marker:
+        with contextlib.suppress(OSError):
+            os.unlink(marker)
+
+
+def _has_discard_marker(run_dir):
+    marker = _discard_marker(run_dir)
+    if not marker:
+        return False
+    try:
+        return stat.S_ISREG(os.lstat(marker).st_mode)
+    except OSError:
+        return False
+
+
+def _restore_async_discard(root, run_dir=None):
+    try:
+        run(["mount", "-o", "remount,discard=async", root])
+    except (Refusal, OSError) as e:
+        print(f"Couldn't restore discard=async on {root}: {e}", file=sys.stderr)
+    else:
+        _clear_discard_marker(run_dir)
+
+
 @contextlib.contextmanager
-def frozen(root):
+def frozen(root, run_dir=None):
     """The file system at `root` frozen (FIFREEZE): all of it is on the disk
-    and nothing more is written until it is thawed. Thaws on the way out
-    unless the caller is about to write the GPT, after which even a failed
-    write or readback may have switched the root and requires a restart."""
+    and nothing more is written until it is thawed. Disables Btrfs async
+    discard (discard=async) first, because btrfs_freeze() does not stop
+    btrfs_discard_workfn() and queued discards can still mutate the block
+    device beneath a frozen encrypted root. Thaws and restores discard=async
+    on the way out unless the caller is about to write the GPT, after which
+    even a failed write or readback may have switched the root and requires a
+    restart."""
     fd = os.open(root, os.O_RDONLY | os.O_CLOEXEC)
     mask = None
+    paused_discard = False
+    is_frozen = False
 
     def stop(signum, frame):
         raise SystemExit(1)
@@ -1878,16 +1933,35 @@ def frozen(root):
     before = signal.signal(signal.SIGTERM, stop)
     try:
         try:
-            fcntl.ioctl(fd, FIFREEZE, 0)
-        except OSError as e:
-            raise Refusal(f"Couldn't freeze the root file system ({e}); nothing was changed.")
-        try:
+            if root_has_async_discard(root):
+                _write_discard_marker(run_dir)
+                try:
+                    run(["mount", "-o", "remount,nodiscard", root])
+                except (Refusal, OSError) as e:
+                    _clear_discard_marker(run_dir)
+                    raise Refusal(f"Couldn't disable async discard on {root} before freezing "
+                                  f"({e}); nothing was changed.") from e
+                paused_discard = True
+                if root_has_async_discard(root):
+                    paused_discard = False
+                    _clear_discard_marker(run_dir)
+                    raise Refusal(f"Async discard is still active on {root} after remounting "
+                                  "nodiscard; nothing was changed.")
+            try:
+                fcntl.ioctl(fd, FIFREEZE, 0)
+                is_frozen = True
+            except OSError as e:
+                raise Refusal(f"Couldn't freeze the root file system ({e}); nothing was changed.")
             yield switching
         finally:
-            if mask is None:
-                thaw(fd)
-            else:
+            if mask is not None:
                 restart_now()
+            else:
+                can_remount = True
+                if is_frozen:
+                    can_remount = bool(thaw(fd))
+                if paused_discard and can_remount:
+                    _restore_async_discard(root, run_dir)
     finally:
         signal.signal(signal.SIGTERM, before)
         os.close(fd)
@@ -1896,11 +1970,14 @@ def frozen(root):
 
 
 def thaw(fd):
+    """Thaws `fd`. Returns True if thawed, False if it wasn't frozen (EINVAL),
+    or None if FITHAW failed with another error (the file system may still be
+    frozen)."""
     try:
         fcntl.ioctl(fd, FITHAW, 0)
         return True
-    except OSError:
-        return False  # wasn't frozen
+    except OSError as e:
+        return False if e.errno == errno.EINVAL else None
 
 
 def restart_now():
@@ -1953,7 +2030,7 @@ def crypt_move(a, disk, gpt, plan, crypt, note):
                       "after; restart.")
     note("moving-root")
     PROGRESS.say(a.progress_from, f"Moving {PRODUCT} into the space macOS had. {KEEP_ON}.")
-    with frozen(a.root) as switching:
+    with frozen(a.root, getattr(a, "run_dir", None)) as switching:
         devices = btrfs_devs(a.root)
         crypt_copy_space(crypt, part, new["size"], devices)
         need = crypt_need(crypt, devices[0]["size"], part["size"])
@@ -3213,10 +3290,14 @@ def cmd_thaw(a):
         return 3
     fd = os.open(a.root, os.O_RDONLY | os.O_CLOEXEC)
     try:
-        if thaw(fd):
+        thawed = thaw(fd)
+        if thawed:
             print("Thawed the root file system.")
     finally:
         os.close(fd)
+    run_dir = getattr(a, "run_dir", None)
+    if thawed is not None and _has_discard_marker(run_dir):
+        _restore_async_discard(a.root, run_dir)
     return 0
 
 

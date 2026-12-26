@@ -463,7 +463,10 @@
         } else if let model = host.unsupportedModel {
           phase = .unsupported(PlainLanguage.unsupportedModel(model).on(host))
         } else {
-          let blockedModel = environment.installationBlocked
+          // A host-state block such as external storage supplies a specific
+          // blockingReason; only a model-level block without a reason uses the
+          // unsupported-model copy.
+          let blockedModel = environment.installationBlocked && host.blockingReason == nil
           phase = .unsupported(
             FailureDisplay(
               headline: blockedModel

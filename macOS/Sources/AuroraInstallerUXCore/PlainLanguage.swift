@@ -1454,10 +1454,10 @@
           )
         case .hostBlocked(let reason):
           return FailureDisplay(
-            headline: "This Mac isn’t supported yet",
+            headline: notReadyHeadline,
             plainDetail: reason,
             technicalDetail: technical,
-            isBlockedModel: true
+            isBlockedModel: false
           )
         case .unsupportedDevice(let identifier):
           return unsupportedModel(deviceIdentifier: identifier, technicalDetail: technical)

@@ -1,4 +1,5 @@
 #if os(macOS)
+  import AuroraFirmware
   import Foundation
   import XCTest
 
@@ -353,6 +354,137 @@
           error as? NativeFirmwareSelectionError,
           .stubOverride(.belowMinimum(requested: tooOld.title, minimum: "15.1")))
       }
+    }
+
+    /// Ryan's 12-17 J616s report: Custom "15.1" found nothing, because only
+    /// the full-installer catalog was asked, and it starts at 15.7.9 there.
+    func testACustomJ616sStubReachesItsLaunchBuildThroughApplesRestoreImages() async throws {
+      func noCatalog(_: String, _: String) async throws -> AppleFullInstaller {
+        XCTFail("A restore image was listed; the catalog must not be asked")
+        throw CancellationError()
+      }
+      let images = AppleRestoreImageIndex.images
+      let launch = try await NativeStubOverride.customChoice(
+        "15.1", deviceClass: "j616sap", images: images, catalog: noCatalog)
+      XCTAssertEqual(launch.version, "15.1")
+      XCTAssertEqual(launch.build, "24B2083")
+      let url = try XCTUnwrap(launch.sourceURL)
+      XCTAssertTrue(url.hasPrefix("https://updates.cdn-apple.com/"), url)
+      XCTAssertTrue(url.hasSuffix("/UniversalMac_15.1_24B2083_Restore.ipsw"), url)
+      XCTAssertTrue(launch.isWellFormed)
+      XCTAssertTrue(launch.isCustom)
+      // The build names the same image; a version takes its newest build.
+      let byBuild = try await NativeStubOverride.customChoice(
+        "24b2083", deviceClass: "j616sap", images: images, catalog: noCatalog)
+      XCTAssertEqual(byBuild, launch)
+      let fifteenTwo = try await NativeStubOverride.customChoice(
+        "15.2", deviceClass: "j616sap", images: images, catalog: noCatalog)
+      XCTAssertEqual(fifteenTwo.build, "24C101")
+
+      // The engine reads it as a restore image and checks its build.
+      let policy = try NativeInspectionPolicy.sealed()
+      let hardware = NativeInspectionHardware(
+        chipID: 0x6040, bootVersion: "mBoot-20457.41.3", macOSVersion: "27.2",
+        recoveryVersion: "26.2.123.0.0,0")
+      let picked = try NativeFirmwareSelection.choose(
+        deviceIdentifier: "apple,j616s",
+        facts: .init(deviceIdentifier: "apple,j616s", hardware: hardware),
+        metadata: try metadata(supported: nil), policy: policy, stubOverride: launch)
+      XCTAssertEqual(picked.version, "15.1")
+      XCTAssertEqual(picked.expectedBuild, "24B2083")
+      XCTAssertEqual(picked.stubBytes, 2_499_805_184)
+      XCTAssertEqual(NativeRestoreSourceLayout(sourceURL: picked.sourceURL), .restoreImage)
+      XCTAssertEqual(picked.cautions.count, 1)
+      XCTAssertTrue(picked.cautions[0].contains("restore images"), picked.cautions[0])
+      XCTAssertThrowsError(try picked.requirePinnedManifest(Data(), buildNumber: "24B2082"))
+
+      // Only restore images on Apple's CDN are a source.
+      for bad in [
+        "http://updates.cdn-apple.com/2024FallFCS/x/UniversalMac_15.1_24B2083_Restore.ipsw",
+        "https://example.com/2024FallFCS/x/UniversalMac_15.1_24B2083_Restore.ipsw",
+        "https://updates.cdn-apple.com/2024FallFCS/x/UniversalMac_15.1_24B2083_Restore.zip",
+        "https://updates.cdn-apple.com/2024FallFCS/x/UniversalMac_15.1_24B2083_Restore.ipsw?a=1",
+        "https://updates.cdn-apple.com:8443/x/UniversalMac_15.1_24B2083_Restore.ipsw",
+      ] {
+        let choice = StubOverrideChoice(version: "15.1", build: "24B2083", sourceURL: bad)
+        XCTAssertFalse(choice.isWellFormed, bad)
+      }
+    }
+
+    func testACustomStubNobodyServesListsTheNearestVersionsForThisMac() async throws {
+      let images = [
+        AppleRestoreImage(
+          version: "15.1", build: "24B2083", released: "2024-10-31",
+          url: "https://updates.cdn-apple.com/a/UniversalMac_15.1_24B2083_Restore.ipsw",
+          boards: ["j616sap"]),
+        AppleRestoreImage(
+          version: "15.2", build: "24C2101", released: "2024-12-11",
+          url: "https://updates.cdn-apple.com/b/UniversalMac_15.2_24C2101_Restore.ipsw",
+          boards: ["j616sap"]),
+        AppleRestoreImage(
+          version: "15.2", build: "24C101", released: "2024-12-12",
+          url: "https://updates.cdn-apple.com/c/UniversalMac_15.2_24C101_Restore.ipsw",
+          boards: ["j616sap"]),
+        AppleRestoreImage(
+          version: "14.6", build: "23G80", released: "2024-07-29",
+          url: "https://updates.cdn-apple.com/d/UniversalMac_14.6_23G80_Restore.ipsw",
+          boards: ["j413ap"]),
+      ]
+      var asked = [String]()
+      do {
+        _ = try await NativeStubOverride.customChoice(
+          "14.6", deviceClass: "j616sap", images: images,
+          catalog: { request, board in
+            asked.append(request + " " + board)
+            throw AppleFullInstallerCatalog.NoMatch("14.6")
+          })
+        XCTFail("A stub nobody serves for this Mac was accepted")
+      } catch let failure as RestoreFailure {
+        XCTAssertEqual(asked, ["14.6 j616sap"])
+        XCTAssertEqual(
+          failure.message,
+          "Apple has no macOS 14.6 for this Mac, as a restore image or a full installer."
+            + " Versions this Mac can use include 15.1 (24B2083), 15.2 (24C101).")
+      }
+      for message in [
+        "Apple's software catalog could not be checked completely.",
+        "Apple's software catalog did not answer within 120 seconds. Try again.",
+      ] {
+        do {
+          _ = try await NativeStubOverride.customChoice(
+            "14.6", deviceClass: "j616sap", images: images,
+            catalog: { _, _ in throw RestoreFailure(message) })
+          XCTFail("An unreadable catalog was taken as a no")
+        } catch let failure as RestoreFailure {
+          XCTAssertEqual(failure.message, message)
+        }
+      }
+      do {
+        _ = try await NativeStubOverride.customChoice(
+          "14.6", deviceClass: "j616sap", images: images,
+          catalog: { _, _ in throw URLError(.notConnectedToInternet) })
+        XCTFail("An offline lookup returned a choice")
+      } catch let failure as URLError {
+        XCTAssertEqual(failure.code, .notConnectedToInternet)
+      }
+      // A version the list doesn't have still reaches the full-installer catalog.
+      let fromCatalog = try await NativeStubOverride.customChoice(
+        "15.7.9", deviceClass: "j616sap", images: images,
+        catalog: { _, _ in
+          AppleFullInstaller(
+            version: "15.7.9", build: "24G830",
+            packageURL: URL(
+              string: "https://swcdn.apple.com/content/downloads/00/00/x/y/InstallAssistant.pkg")!,
+            packageBytes: 1, postDate: Date())
+        })
+      XCTAssertEqual(fromCatalog.build, "24G830")
+      XCTAssertTrue(fromCatalog.isWellFormed)
+      XCTAssertEqual(
+        AppleRestoreImageIndex.nearest("15.1.1", deviceClass: "j616sap", images: images),
+        ["15.1 (24B2083)", "15.2 (24C101)"])
+      XCTAssertEqual(
+        AppleRestoreImageIndex.nearest("not-a-version", deviceClass: "J616SAP", images: images),
+        ["15.2 (24C101)", "15.1 (24B2083)"])
     }
 
     func testOverridesAllowDownToLaunchBuildAcrossGenerationsAndRefuseBelow() throws {

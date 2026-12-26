@@ -85,13 +85,15 @@
     /// doesn't say; the payload is checked again once it is here. Only an
     /// execute-window chip needs a confined Stage 2.
     static func machORefusal(
-      metadata: Data, deviceIdentifier: String, firmware: String, executeWindow: Bool = true
+      metadata: Data, deviceIdentifier: String, firmware: String, overrideVersion: String? = nil,
+      executeWindow: Bool = true
     ) throws
       -> NativeBootChainError?
     {
       let template = try NativePayloadPreflight.target(metadata)
       let board = String(deviceIdentifier.dropFirst(6))
-      guard try qualifiedFirmware(template: template, board: board + "ap").contains(firmware)
+      let qualified = try qualifiedFirmware(template: template, board: board + "ap")
+      guard admitsCommon(qualified, firmware: firmware, overrideVersion: overrideVersion)
       else { return .missingMachOStage1 }
       guard let declared = try machODeclaration(template: template) else { return nil }
       guard declared.stage1 else { return .missingMachOStage1 }
@@ -112,7 +114,8 @@
     /// existed.
     static func admit(
       metadata: Data, archive: IPSWArchive, deviceIdentifier: String, firmware: String,
-      executeWindow: Bool = false, requireConfinedStage2: Bool = true,
+      overrideVersion: String? = nil, executeWindow: Bool = false,
+      requireConfinedStage2: Bool = true,
       allowsLegacyStage1: Bool = false
     ) async throws -> NativeBootChainAdmission {
       let template = try NativePayloadPreflight.target(metadata)
@@ -143,7 +146,9 @@
         throw NativePayloadPreflightError.invalidMetadata
       }
       let qualified = try qualifiedFirmware(template: template, board: board)
-      let common = members[commonStage1] != nil && qualified.contains(firmware)
+      let common =
+        members[commonStage1] != nil
+        && admitsCommon(qualified, firmware: firmware, overrideVersion: overrideVersion)
       // The board-specific raw Stage 1s (stage1-j700.bin, stage1-j613.bin) have
       // no boot object, so they are never installed. Only a reset that keeps an
       // installation's existing legacy Stage 1, enrolling nothing, goes on without one.
@@ -202,6 +207,18 @@
       return NativeBootChainAdmission(
         stage1Member: stage1, stage1MachOMember: stage1MachO, executeWindow: executeWindow,
         expandedStage1Bytes: expandedStage1, windowMilliseconds: window, espLayout: layout)
+    }
+
+    /// A fresh developer pick may use a different version on a board the
+    /// payload supports. Bind that exception to the selected version, including
+    /// when Recovery handoff reads the installed ProductVersion back.
+    static func admitsCommon(_ qualified: [String], firmware: String, overrideVersion: String?)
+      -> Bool
+    {
+      if let overrideVersion {
+        return firmware == overrideVersion && qualified.contains { !$0.isEmpty }
+      }
+      return qualified.contains(firmware)
     }
 
     static func qualifiedFirmware(template: [String: Any], board: String) throws -> [String] {

@@ -1398,6 +1398,17 @@
       XCTAssertEqual(failure.headline, PlainLanguage.blockedHeadline)
     }
 
+    func testHostBlockedUsesNotReadyHeadlineWithoutClaimingUnsupportedModel() {
+      let reason = "Start this installer from macOS on your Mac’s internal storage."
+      let failure = PlainLanguage.failure(
+        for: InstallerAssetPreparationError.hostBlocked(reason)
+      )
+
+      XCTAssertFalse(failure.isBlockedModel)
+      XCTAssertEqual(failure.headline, PlainLanguage.notReadyHeadline)
+      XCTAssertEqual(failure.plainDetail, reason)
+    }
+
     func testDigestShorteningKeepsBothEnds() {
       let digest = "sha256:" + String(repeating: "a", count: 56) + "beefcafe"
 

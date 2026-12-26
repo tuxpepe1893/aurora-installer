@@ -24,8 +24,8 @@ differs from the ESP's package it puts it in:
   vendorfw/                  the converted files replace the old set; every
                              other file stays, by path, hash and mode
 
-Broadcom Wi-Fi is this Mac's board only, in both places, as the installer
-writes it: macOS ships every board's files.
+Broadcom Wi-Fi and Bluetooth are this Mac's board only, in both places, as the
+installer writes them: macOS ships every board's files.
 
 Both are backed up to /var/lib/aurora-rollback/ first. The new firmware is
 used from the next boot; nothing is reloaded at runtime. The boot after a
@@ -319,12 +319,16 @@ def converted(raw_dir):
     return dict(sorted(WiFiFWCollection(str(raw_dir)).files()))
 
 
-def board_tree(tree, board):
-    """The board's own files of a raw Wi-Fi tree, a link as a copy of the file
-    it names (that can be another board's): the set the installer puts in
+def wifi_board_tree(tree, board):
+    """The board's own files of a raw Wi-Fi tree: the set the installer puts in
     all_firmware (board_files in macOS/scripts/radio_firmware_recipes.py)."""
     own = re.compile(rf"(?:P-)?{re.escape(board)}[-_.].*")
+    return own_tree(tree, lambda rel: own.fullmatch(rel.rsplit("/", 1)[-1]))
 
+
+def own_tree(tree, own):
+    """The files of a raw tree that own(rel) accepts, a link as a copy of the
+    file it names (that can be another board's)."""
     def read(rel):
         for _ in range(8):
             v = tree.get(rel)
@@ -332,7 +336,7 @@ def board_tree(tree, board):
                 return v
             rel = os.path.normpath(os.path.join(os.path.dirname(rel), v[1]))
         return None
-    files = {rel: read(rel) for rel in tree if own.fullmatch(rel.rsplit("/", 1)[-1])}
+    files = {rel: read(rel) for rel in tree if own(rel)}
     # A link to a file the image lacks carries no firmware.
     return {rel: v for rel, v in files.items() if v is not None}
 
@@ -487,7 +491,7 @@ class BroadcomWiFi(Part):
         return re.match(rf"{re.escape(PKG_PREFIX)}[^,]*,{re.escape(self.board)}[-.]", name) is not None
 
     def stage(self, macos, src, dest, want):
-        return board_tree(super().stage(macos, src, dest, want), self.board)
+        return wifi_board_tree(super().stage(macos, src, dest, want), self.board)
 
     def convert(self, staged):
         return {k: v for k, v in converted(staged[WIFI]).items() if self.follows(k)}
@@ -517,8 +521,19 @@ class BroadcomBluetooth(Part):
     def owns(self, name):
         return name.startswith(BT_PREFIX)
 
+    def follows(self, name):
+        # As for Wi-Fi: hci_bcm4377 asks only for names with this board.
+        return bool(bt_board_names([name], self.board))
+
+    def stage(self, macos, src, dest, want):
+        tree = super().stage(macos, src, dest, want)
+        own = {f.name for chip, pair in BluetoothFWCollection(str(dest)).fwfiles.items()
+               if chip.board_type == f"apple,{self.board}" for f in pair if f}
+        return own_tree(tree, own.__contains__)
+
     def convert(self, staged):
-        return dict(sorted(BluetoothFWCollection(str(staged[BLUETOOTH])).files()))
+        files = BluetoothFWCollection(str(staged[BLUETOOTH])).files()
+        return {k: v for k, v in sorted(files) if self.follows(k)}
 
     def missing(self, new, current):
         # Every name this board loads today (firmware and PTB, per vendor).

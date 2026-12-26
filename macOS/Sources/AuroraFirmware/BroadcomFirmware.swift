@@ -232,44 +232,62 @@ public enum BroadcomFirmware {
     return complete ? [] : [stem + "-u.bin", stem + "-u.ptb"]
   }
 
+  /// This board's own Bluetooth inputs, an alias as a copy of the file it
+  /// names. The driver asks only for names with its board, so the other
+  /// boards' files are never loaded.
+  public static func bluetoothInputs(
+    _ inputs: [String: Data], links: [String: String] = [:], board: String
+  ) throws -> [String: Data] {
+    try validate(inputs, links: links)
+    let all = inputs.merging(links.mapValues { inputs[$0]! }) { file, _ in file }
+    return all.filter { bluetoothName($0.key)?.board == board }
+  }
+
+  /// The board and the package name of a raw Bluetooth file, or nil when no
+  /// driver uses it.
+  private static func bluetoothName(_ path: String) -> (board: String, name: String)? {
+    let vendors = ["AMKOR": "a", "MUR": "m", "USI": "u", "GEN": ""]
+    let filename = URL(fileURLWithPath: path).lastPathComponent
+    guard let dot = filename.lastIndex(of: ".") else { return nil }
+    let ext = String(filename[filename.index(after: dot)...])
+    let stem = String(filename[..<dot])
+    guard ["bin", "ptb"].contains(ext), !stem.contains("_DEV") else { return nil }
+    let parts = stem.split(separator: "_", omittingEmptySubsequences: false).map(String.init)
+    guard let first = parts.first,
+      first.lowercased().range(
+        of: #"\Abcm43[0-9]{2}[a-z][0-9]\z"#,
+        options: .regularExpression) != nil, let pcie = parts.firstIndex(of: "PCIE")
+    else { return nil }
+    var index = pcie + 1
+    if index < parts.count, parts[index] == "macOS" { index += 1 }
+    if index < parts.count, parts[index] == "Willamette" { index += 1 }
+    guard index < parts.count else { return nil }
+    var board = parts[index]
+    while let last = board.last, "ES2".contains(last) { board.removeLast() }
+    let matches = Set(parts.compactMap { vendors[$0] })
+    guard matches.count == 1, let vendor = matches.first else { return nil }
+    let chip = String(first.lowercased().dropFirst(3))
+    let name =
+      "brcm/brcmbt" + chip + "-apple," + board.lowercased()
+      + (vendor.isEmpty ? "" : "-" + vendor) + "." + ext
+    return (board.lowercased(), name)
+  }
+
   public static func bluetooth(
     _ inputs: [String: Data], links: [String: String] = [:]
   ) throws -> [String: Data] {
     try validate(inputs, links: links)
-    let vendors = ["AMKOR": "a", "MUR": "m", "USI": "u", "GEN": ""]
     var result = [String: Data]()
     var selected = Set<String>()
     for path in (Array(inputs.keys) + Array(links.keys)).sorted() {
       try Task.checkCancellation()
-      let filename = URL(fileURLWithPath: path).lastPathComponent
-      guard let dot = filename.lastIndex(of: ".") else { continue }
-      let ext = String(filename[filename.index(after: dot)...])
-      let stem = String(filename[..<dot])
-      guard ["bin", "ptb"].contains(ext), !stem.contains("_DEV") else { continue }
-      let parts = stem.split(separator: "_", omittingEmptySubsequences: false).map(String.init)
-      guard let first = parts.first,
-        first.lowercased().range(
-          of: #"\Abcm43[0-9]{2}[a-z][0-9]\z"#,
-          options: .regularExpression) != nil, let pcie = parts.firstIndex(of: "PCIE")
-      else { continue }
-      var index = pcie + 1
-      if index < parts.count, parts[index] == "macOS" { index += 1 }
-      if index < parts.count, parts[index] == "Willamette" { index += 1 }
-      guard index < parts.count else { continue }
-      var board = parts[index]
-      while let last = board.last, "ES2".contains(last) { board.removeLast() }
-      let matches = Set(parts.compactMap { vendors[$0] })
-      guard matches.count == 1, let vendor = matches.first else { continue }
-      let chip = String(first.lowercased().dropFirst(3))
-      let name =
-        "brcm/brcmbt" + chip + "-apple," + board.lowercased()
-        + (vendor.isEmpty ? "" : "-" + vendor) + "." + ext
+      guard let name = bluetoothName(path)?.name else { continue }
       let input = inputs[links[path] ?? path]!
       try require(
         safeRelative(name) && (result[name] == nil || result[name] == input),
         "Conflicting Bluetooth firmware output.")
       // A .ptb without the corresponding .bin is not a usable selection.
-      if ext == "bin" { selected.insert(String(name.dropLast(4))) }
+      if name.hasSuffix(".bin") { selected.insert(String(name.dropLast(4))) }
       result[name] = input
     }
     return result.filter {

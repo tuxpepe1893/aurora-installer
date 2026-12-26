@@ -558,10 +558,25 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       )
     }
 
+    let reservedBytes = knownPlanningReserveBytes()
     return display(
       host: host, engine: engine, engineFailure: engineFailure,
       unsupportedModel: unsupportedModel, knownInstallations: knownInstallations,
-      diskLayout: diskLayout.flatMap { Self.layoutDisplay($0, inventory: engine?.inventory) })
+      diskLayout: diskLayout.flatMap {
+        Self.layoutDisplay(
+          $0, inventory: engine?.inventory,
+          reservedBytes: reservedBytes ?? 0,
+          includesDownloadReserve: reservedBytes != nil)
+      },
+      reservedBytes: reservedBytes ?? 0)
+  }
+
+  /// The download and temporary-file reserve from a release already read in
+  /// this session, or nil before the signed catalog has been fetched.
+  private func knownPlanningReserveBytes() -> UInt64? {
+    guard let assets = lock.withLock({ reusableAssets }) else { return nil }
+    return assets.planningReserveBytes(
+      payloadBytesOnDisk: prefetch.bytesOnDisk(for: assets.payload))
   }
 
   /// The signed catalog's model list for the unsupported-Mac message. Any
@@ -1751,7 +1766,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     engineFailure: String?,
     unsupportedModel: UnsupportedModelDisplay?,
     knownInstallations: [NativeKnownInstallation],
-    diskLayout: DiskLayoutDisplay?
+    diskLayout: DiskLayoutDisplay?,
+    reservedBytes: UInt64 = 0
   ) -> HostDisplay {
     let blocked: Bool
     if case .blocked = host.eligibility {
@@ -1761,7 +1777,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
 
     let existing = Self.existingInstalls(in: engine, knownInstallations: knownInstallations)
-    let space = existing.isEmpty ? Self.spaceCheck(engine: engine, host: host) : nil
+    let space =
+      existing.isEmpty
+      ? Self.spaceCheck(engine: engine, host: host, reservedBytes: reservedBytes) : nil
     let chipAndFreeSpace =
       "\(host.identity.chip) · \(PlainLanguage.bytes(host.storage.containerFreeBytes)) free"
     var chipAndSpace = chipAndFreeSpace
@@ -1787,14 +1805,20 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   /// inventory: which free extents and containers it admits, and which
   /// installations it can reset in place.
   static func layoutDisplay(
-    _ layout: NativeDiskLayout, inventory: ValidatedEngineInventory?
+    _ layout: NativeDiskLayout, inventory: ValidatedEngineInventory?,
+    reservedBytes: UInt64 = 0,
+    includesDownloadReserve: Bool = false
   ) -> DiskLayoutDisplay? {
     guard let inventory else { return nil }
     var shrinkable = [String: UInt64]()
-    for candidate in inventory.candidates
-    where candidate.kind == "resize" && candidate.lengthBytes > candidate.minimumContainerBytes {
-      shrinkable[candidate.sourceIdentifier] =
-        candidate.lengthBytes - candidate.minimumContainerBytes
+    for candidate in inventory.candidates where candidate.kind == "resize" {
+      if let recommendation = try? InstallerAllocationRecommendation(
+        inventory: inventory,
+        reservedBytes: reservedBytes,
+        target: .shrink(sourceIdentifier: candidate.sourceIdentifier)
+      ) {
+        shrinkable[candidate.sourceIdentifier] = recommendation.maximumBytes
+      }
     }
     return DiskLayoutDisplay(
       layout: layout,
@@ -1802,6 +1826,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       shrinkableBytes: shrinkable,
       resettableSources: Set(
         inventory.candidates.filter { $0.kind == "reinstall" }.map(\.sourceIdentifier)),
+      includesDownloadReserve: includesDownloadReserve,
       icon: { region in
         region.systemVolumeUUID.flatMap(VolumeIconLocator.iconFile(forVolumeUUID:))
           .map { .volumeIcon($0) } ?? (region.kind == .linux ? .linuxDrive : .internalDrive)
@@ -1823,7 +1848,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   /// can only be more generous than the check after the download.
   private static func spaceCheck(
     engine: ValidatedEngineTranscript?,
-    host: AppleSiliconHostInspection
+    host: AppleSiliconHostInspection,
+    reservedBytes: UInt64 = 0
   ) -> SpaceCheck? {
     guard engine?.support == .supported, let inventory = engine?.inventory else {
       return nil
@@ -1831,6 +1857,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     do {
       let recommendation = try InstallerAllocationRecommendation(
         inventory: inventory,
+        reservedBytes: reservedBytes,
         snapshotConstraint: { APFSSnapshotInspector().constraint(in: host.storage) }
       )
       return .fits(maximumBytes: recommendation.maximumBytes)

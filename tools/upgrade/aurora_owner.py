@@ -820,6 +820,7 @@ def _publish_stage1_job(directory: Path, data: bytes, dfd: int) -> Path:
         except (ImportError, AttributeError, OSError) as exc:
             raise OwnerError("Cannot flush the EFI partition on this system. No job was written.") from exc
 
+    previous = None
     dest = directory / "stage1-job.json"
     tmp = f".{dest.name}.tmp.{secrets.token_hex(8)}"
     replaced = False
@@ -828,6 +829,13 @@ def _publish_stage1_job(directory: Path, data: bytes, dfd: int) -> Path:
         # after the prior-job check could publish on a replacement volume.
         if not os.path.samestat(os.fstat(dfd), directory.stat()):
             raise OSError("the destination directory changed")
+        if sys.platform == "linux":
+            # FAT frees the old job's clusters once nothing holds the file. Hold
+            # it until the new entry is on disk: the two writes have no order.
+            try:
+                previous = os.open(dest.name, os.O_PATH | os.O_NOFOLLOW, dir_fd=dfd)
+            except FileNotFoundError:
+                pass
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=dfd)
         try:
             with os.fdopen(fd, "wb") as fh:
@@ -842,10 +850,18 @@ def _publish_stage1_job(directory: Path, data: bytes, dfd: int) -> Path:
 
         # Flush the whole filesystem first. On Linux FAT, a reset after
         # directory fsync alone can leave a readable job on a free cluster.
-        if sys.platform == "linux" and syncfs(dfd) != 0:
-            code = ctypes.get_errno()
-            raise OSError(code, os.strerror(code))
-        os.fsync(dfd)
+        # Only the directory fsync also flushes the disk's own cache there.
+        def flush():
+            if sys.platform == "linux" and syncfs(dfd) != 0:
+                code = ctypes.get_errno()
+                raise OSError(code, os.strerror(code))
+            os.fsync(dfd)
+
+        flush()
+        if previous is not None:
+            held, previous = previous, None
+            os.close(held)
+            flush()
         if not os.path.samestat(os.fstat(dfd), directory.stat()):
             raise OSError("the destination directory changed")
         with dest.open("rb") as fh:
@@ -862,6 +878,9 @@ def _publish_stage1_job(directory: Path, data: bytes, dfd: int) -> Path:
                 f"Stay in Linux and check the EFI partition before retrying. {exc}"
             ) from exc
         raise OwnerError(f"Cannot save the job at {dest}. Check the EFI partition and retry. {exc}") from exc
+    finally:
+        if previous is not None:
+            os.close(previous)
     return dest
 
 
