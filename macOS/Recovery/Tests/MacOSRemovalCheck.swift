@@ -1109,6 +1109,11 @@ import Foundation
     precondition(
       clean["one_shot_initramfs"] == nil && clean["initramfsFallback"] == nil
         && clean["unknown"] == nil)
+    let cleanSingle = MacOSRemoval.linuxRecord(stale, bootMode: .singleBoot)
+    precondition(
+      cleanSingle["boot_mode"] as? String == "single_boot"
+        && cleanSingle["one_shot_initramfs"] as? Bool == true
+        && cleanSingle["initramfsFallback"] == nil && cleanSingle["unknown"] == nil)
 
     // Single Boot must recompute eligibility and preserve only the original claim fields.
     var retry = roundTrip

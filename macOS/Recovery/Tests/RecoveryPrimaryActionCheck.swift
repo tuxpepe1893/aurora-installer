@@ -55,6 +55,15 @@
     complete = Inputs(stage: .complete, removalIncomplete: true, offersAccount: true)
     precondition(
       resolve(complete) == .init(title: "Create Recovery Account", isEnabled: true, wait: nil))
+    complete = Inputs(stage: .complete, accountAlreadyStarted: true, offersAccount: true)
+    precondition(resolve(complete).title == "Finish Recovery Account")
+    complete.removalIncomplete = true
+    precondition(
+      resolve(complete) == .init(title: "Finish Recovery Account", isEnabled: true, wait: nil))
+    complete.removingMacOS = true
+    precondition(
+      resolve(complete)
+        == .init(title: "Finish Recovery Account", isEnabled: false, wait: .removingMacOS))
 
     // Every wait has something to tell VoiceOver.
     for wait in [RecoveryWait.verifying, .preparing, .creatingAccount, .restarting, .removingMacOS]

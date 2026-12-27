@@ -76,7 +76,9 @@ struct RecoveryPrimaryAction: Equatable {
     case .complete:
       let restartBlocked = !inputs.offersAccount && inputs.removalIncomplete
       return RecoveryPrimaryAction(
-        title: inputs.offersAccount ? "Create Recovery Account" : "Restart",
+        title: inputs.offersAccount
+          ? (inputs.accountAlreadyStarted ? "Finish Recovery Account" : "Create Recovery Account")
+          : "Restart",
         isEnabled: wait == nil && !restartBlocked, wait: wait)
     }
   }
