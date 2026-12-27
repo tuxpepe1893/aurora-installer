@@ -1067,6 +1067,42 @@ def leftovers(esp):
     ) if os.path.lexists(p)]
 
 
+def check_idle(esp):
+    """Never guess a missing transaction from loose ESP files. Older versions
+    left duplicate .new copies; preserve these privately before reclaiming space."""
+    if any(os.path.lexists(esp / (rel + ".old")) for rel in SLOTS):
+        raise Transient("unclaimed .old firmware; inspect the previous transaction")
+    paths = leftovers(esp)
+    if paths:
+        raw = esp_all_firmware(esp)
+        staged = snapshot(esp, ".new")
+        vendor = esp / "vendorfw.new"
+        if (set(paths) != {vendor, raw.with_name(raw.name + ".new")}
+                or not raw.is_file() or staged[str(raw.relative_to(esp))] != file_sha256(raw)
+                or not esp_archive(esp) or fingerprint(vendor / "firmware.cpio") != esp_archive(esp)
+                or fingerprint(vendor / "manifest.txt") != fingerprint(esp / VENDOR / "manifest.txt")):
+            raise Transient("unrecognized firmware staging files; preserve them for review")
+        # A partial legacy vendor copy may have an unfinished tar, but it
+        # must not contain foreign files or a different set of extras.
+        if (not (vendor / "firmware.tar").is_file()
+                or package_extras(vendor) != package_extras(esp / VENDOR)):
+            raise Transient("unrecognized vendor staging files; preserve them for review")
+
+
+def preserve_legacy(esp, root):
+    check_idle(esp)
+    paths = leftovers(esp)
+    saved = pathlib.Path(tempfile.mkdtemp(prefix="interrupted-", dir=root))
+    for path in paths:
+        copy_verified(path, saved / path.name)
+        if fingerprint(path, path == paths[0]) != fingerprint(saved / path.name, path == paths[0]):
+            raise Transient("incomplete copy of previous firmware staging files")
+    sync_dir(root)
+    for path in paths:
+        remove(path)
+        sync_dir(path.parent)
+
+
 def free_space(esp):
     """Free bytes on the ESP, counting the space leftovers hold."""
     st = os.statvfs(esp)
@@ -1193,25 +1229,240 @@ def exchange(a, b):
     raise OSError(e, os.strerror(e), str(a))
 
 
+# Only private state authorizes recovery. The ESP supplies bytes, never paths
+# or a decision about which generation to trust. Include the inactive raw
+# location and unchanged files too, even for a vendor-only update.
+VENDOR = "vendorfw"
+SLOTS = (*ESP_ALL_FIRMWARE_RELS, VENDOR)
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def move(src, dst):
+    os.rename(src, dst)
+    sync_dir(dst.parent)
+
+
+def fingerprint(path, directory=False, depth=0):
+    """One bounded identity per slot, including empty directories and extras."""
+    if depth > 64:
+        raise Transient(f"unexpected nesting under {path}")
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if not directory and stat.S_ISREG(mode):
+        return file_sha256(path)
+    if not directory or not stat.S_ISDIR(mode):
+        raise Transient(f"unexpected file type at {path}; check the firmware transaction")
+    h = hashlib.sha256()
+    for child in sorted(path.iterdir()):
+        is_dir = stat.S_ISDIR(child.lstat().st_mode)
+        digest = fingerprint(child, is_dir, depth + 1)
+        if digest is None:
+            raise Transient(f"{child} disappeared during the firmware check")
+        h.update(os.fsencode(child.name) + b"\0" + bytes([is_dir]) + bytes.fromhex(digest))
+    return h.hexdigest()
+
+
+def snapshot(esp, suffix=""):
+    for rel in ESP_ALL_FIRMWARE_RELS:
+        parent = (esp / rel).parent
+        if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+            raise Transient(f"unexpected raw firmware directory {parent}")
+    return {rel: fingerprint(esp / (rel + suffix), rel == VENDOR) for rel in SLOTS}
+
+
+def seal(record):
+    # Detect a damaged record. Trust comes from the private state directory.
+    return sha256(json.dumps(record, sort_keys=True).encode())
+
+
+def check_entry(esp, entry):
+    if not isinstance(entry, dict) or entry.get("schema") != 1 or entry.get("check") != seal(
+            {k: v for k, v in entry.items() if k != "check"}):
+        raise Unbound("incomplete or legacy rebind record; preserve the backup and inspect both archives")
+    valid_paths = [[VENDOR]] + [[rel, VENDOR] for rel in ESP_ALL_FIRMWARE_RELS]
+    if (entry.get("paths") not in valid_paths
+            or not {"previous", "digest", "cpio", "pin"} <= entry.keys()
+            or not isinstance(entry.get("done"), dict)
+            or not isinstance(entry.get("backup"), str)
+            or not isinstance(entry.get("saved"), str)
+            or any(not isinstance(entry.get(k), dict) or set(entry[k]) != set(SLOTS)
+                   for k in ("before", "after"))):
+        raise Unbound("invalid firmware transaction")
+    done = entry["done"]
+    if done.get("result") == "updated" or done.get("pending") is not None:
+        check_pending(done.get("pending"))
+    if entry.get("esp") != str(esp.resolve()):
+        raise Unbound("the pending firmware change belongs to another ESP")
+    backup = pathlib.Path(entry["backup"])
+    if not private_backup(backup) or fingerprint(backup, True) != entry["saved"]:
+        raise Unbound("firmware recovery backup changed or is missing; leaving the ESP alone")
+
+
+def private_backup(path):
+    if (not path.is_absolute() or not path.name.startswith(BACKUP_PREFIX)
+            or path.resolve() != path or not path.is_dir()):
+        return False
+    for directory in (path, path.parent):
+        info = directory.stat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            return False
+    return True
+
+
+def helper_required(entry):
+    # Older journals cannot distinguish an optional helper from one without a pin.
+    return entry.get("helper_required") is not False or entry["pin"] is not None
+
+
+def checked_pin(esp, entry, out, run):
+    sb = secure_boot(esp, out, run, required=helper_required(entry))
+    return read_pin(sb[1]) if sb else None
+
+
+def check_generation(esp, entry, made, out=print, run=subprocess.run):
+    check_entry(esp, entry)
+    expected = entry["after" if made else "before"]
+    if snapshot(esp) != expected:
+        raise Unbound("the ESP firmware is not the one this tool built or checked; keep the backup")
+    digest = entry["digest" if made else "previous"]
+    check_vendorfw(esp / VENDOR, "sha256:" + (digest or entry["cpio"]))
+    pin = checked_pin(esp, entry, out, run)
+    if pin != entry["pin"] and not (made and entry["pin"] and digest and pin == "sha256:" + digest):
+        raise Unbound("the secure boot pin changed during firmware recovery")
+    return digest
+
+
+def transaction(esp, pairs, backup, digest, done, pin, helper_required):
+    if not private_backup(backup):
+        raise Transient("untrusted firmware backup directory")
+    before = snapshot(esp)
+    after = dict(before)
+    for src, cur in pairs:
+        rel = str(cur.relative_to(esp))
+        if rel not in SLOTS or before[rel] is None:
+            raise Transient(f"missing or unexpected firmware destination {cur}")
+        after[rel] = fingerprint(src, rel == VENDOR)
+        if after[rel] is None:
+            raise Transient(f"missing staged firmware {src}")
+    paths = [str(cur.relative_to(esp)) for _, cur in pairs]
+    previous = esp_archive(esp)
+    if not previous:
+        raise Transient("missing previous firmware.cpio")
+    check_vendorfw(esp / VENDOR, pin if pin is not None else "sha256:" + previous)
+    cpio = file_sha256(pairs[-1][0] / "firmware.cpio")
+    check_vendorfw(pairs[-1][0], "sha256:" + (digest or cpio))
+    check_idle(esp)
+    # A trusted backup must describe the very same pair, including a raw
+    # archive that did not change. Never infer a vendor-only rollback from a
+    # missing raw backup made by this version.
+    if done.get("result") == "updated":
+        for _, cur in pairs:
+            if fingerprint(backup / cur.name, cur.name == VENDOR) != before[str(cur.relative_to(esp))]:
+                raise Transient("the ESP changed while backing up firmware")
+        done["rollback"] = {"backup": str(backup), "before": before, "after": after, "paths": paths}
+    fsync_tree(backup)
+    sync_dir(backup.parent)
+    entry = dict(schema=1, esp=str(esp.resolve()), before=before, after=after,
+                 backup=str(backup), saved=fingerprint(backup, True), pin=pin,
+                 helper_required=helper_required,
+                 previous=previous, digest=digest, cpio=cpio, done=done,
+                 paths=paths)
+    entry["check"] = seal(entry)
+    return entry
+
+
+def reconcile(esp, entry, out, run=subprocess.run, *, recover=False):
+    """Validate every slot before touching any. Roll forward only from a
+    complete staged pair. A cut before the first rename leaves the old pair."""
+    check_entry(esp, entry)
+    live, new, old = (snapshot(esp, suffix) for suffix in ("", ".new", ".old"))
+    before, after = entry["before"], entry["after"]
+    made = live != before or live == after
+    if live not in (before, after):
+        # Neither a missing sibling nor a reversed pair is a valid prefix
+        # of the raw-first commit. Both generations must still be present.
+        seen_old = False
+        for rel in entry["paths"]:
+            a, b = before[rel], after[rel]
+            if a == b:
+                continue
+            if seen_old and live[rel] != a:
+                raise Unbound("firmware swap order is inconsistent")
+            seen_old = live[rel] != b
+            if new[rel] is None and old[rel] is None:
+                raise Unbound(f"missing recovery copy for {rel}")
+    if (not recover or entry.get("published")) and live != after:
+        raise Unbound("the ESP firmware is not the one this tool built or checked")
+    target, other = (after, before) if made else (before, after)
+    repairs, cleanup = [], []
+    for rel in SLOTS:
+        cur = esp / rel
+        staged, saved = esp / (rel + ".new"), esp / (rel + ".old")
+        a, b = before[rel], after[rel]
+        layout = live[rel], new[rel], old[rel]
+        if layout == (target[rel], None, None):
+            continue
+        if rel not in entry["paths"]:
+            raise Unbound(f"unexpected firmware change at {cur}")
+        if layout == (target[rel], other[rel], None):
+            cleanup.append(staged)
+        elif made and layout == (b, None, a):
+            cleanup.append(saved)
+        elif made and layout == (None, b, a):
+            repairs.append((staged, cur))
+            cleanup.append(saved)
+        elif made and layout == (a, b, None):
+            repairs.extend([(cur, saved), (staged, cur)])
+            cleanup.append(saved)
+        else:
+            raise Unbound(f"missing, mixed or unrelated firmware at {cur}; preserve the recovery copies")
+    if repairs:
+        if checked_pin(esp, entry, out, run) != entry["pin"]:
+            raise Unbound("the secure boot pin changed before firmware recovery")
+        for src, dst in repairs:
+            move(src, dst)
+    digest = check_generation(esp, entry, made, out, run)
+    # A process may have died between rename and the corresponding sync.
+    if recover:
+        for rel in entry["paths"]:
+            sync_dir((esp / rel).parent)
+    for path in cleanup:
+        remove(path)
+        sync_dir(path.parent)
+    return made, digest
+
+
 def swap_in(new, cur, swap=exchange):
     """Put new at cur; the old content ends at new. Returns an undo."""
-    if swap(new, cur):
-        return lambda: swap(new, cur) or (_ for _ in ()).throw(OSError("could not swap back"))
     old = pathlib.Path(str(cur) + ".old")
     if os.path.lexists(old):
         raise Transient(f"{old} is in the way; move it aside first")
-    os.rename(cur, old)
-    try:
-        os.rename(new, cur)
-    except BaseException:
-        os.rename(old, cur)
-        raise
-    os.rename(old, new)
+    if swap(new, cur):
+        sync_dir(cur.parent)
+    else:
+        move(cur, old)
+        try:
+            move(new, cur)
+        except OSError:
+            # A failed directory sync may follow a successful rename.
+            if not os.path.lexists(cur):
+                move(old, cur)
+            raise
+        move(old, new)
 
     def undo():
-        os.rename(cur, old)
-        os.rename(new, cur)
-        os.rename(old, new)
+        move(cur, old)
+        move(new, cur)
+        move(old, new)
     return undo
 
 
@@ -1225,6 +1476,11 @@ def fsync_tree(path):
             os.fsync(fd)
         finally:
             os.close(fd)
+
+    if path.is_dir():
+        for directory, _, _ in os.walk(path, topdown=False):
+            sync_dir(directory)
+    sync_dir(path.parent)
 
 
 def tree_hashes(path):
@@ -1266,50 +1522,79 @@ def tree_size(path):
     return sum(os.path.getsize(os.path.join(p, n)) for p, _, ns in os.walk(path) for n in ns)
 
 
-def commit(esp, pairs, backup, swap=exchange):
-    """pairs: [(staged source, ESP path)]. Copies each to <path>.new on the
-    ESP, then swaps them in; on any failure the ESP is left as it was."""
+def commit(esp, pairs, backup, swap=exchange, *, entry=None):
+    """The Fedora refresh helper also calls this for one vendor-only swap."""
+    esp = pathlib.Path(esp)
     staging = [(src, pathlib.Path(str(cur) + ".new"), cur) for src, cur in pairs]
+    if entry is None and len(pairs) != 1:
+        raise Transient("a paired firmware change requires a durable intent")
+    if any(os.path.lexists(esp / (rel + suffix)) for suffix in (".old", ".new") for rel in SLOTS):
+        raise Transient("unexpected firmware staging files; check the previous transaction")
+    if entry is None:
+        src, new, cur = staging[0]
+        if os.path.lexists(new) or os.path.lexists(str(cur) + ".old"):
+            raise Transient("unexpected staging files for the single firmware swap")
+        original = fingerprint(cur, src.is_dir())
     undo = []
     try:
         for src, new, _ in staging:
-            remove(new)
             copy_verified(src, new)
-        os.sync()
+        if entry is not None:
+            check_generation(esp, entry, False)
+            for _, new, cur in staging:
+                rel = str(cur.relative_to(esp))
+                if fingerprint(new, rel == VENDOR) != entry["after"][rel]:
+                    raise Transient(f"staged firmware changed at {new}")
         for _, new, cur in staging:
             undo.append(swap_in(new, cur, swap))
-    except BaseException as e:
-        failed = []
-        for u in reversed(undo):
-            try:
-                u()
-            except Exception as ue:
-                failed.append(ue)
-        if failed:
-            raise Transient(f"the swap failed ({e}) and could not be undone ({failed[0]}); "
-                            f"restore from {backup}") from e
-        for _, new, _ in staging:
-            with contextlib.suppress(OSError):
+    except Exception as e:
+        # Do not blindly undo a rename that may have succeeded before an
+        # error. Only unwind whole, recognized swaps, in reverse order.
+        if entry is not None:
+            live = snapshot(esp)
+            expected = dict(entry["before"])
+            for rel in entry["paths"][:len(undo)]:
+                expected[rel] = entry["after"][rel]
+            staged = snapshot(esp, ".new")
+            if live != expected or any(snapshot(esp, ".old").values()) or any(
+                    staged[rel] != entry["before" if i < len(undo) else "after"][rel]
+                    for i, rel in enumerate(entry["paths"])):
+                raise Transient(f"interrupted firmware swap ({e}); preserve {backup}") from e
+            for restore in reversed(undo):
+                restore()
+            check_generation(esp, entry, False)
+            for _, new, _ in staging:
                 remove(new)
-        raise Transient(f"the swap failed and was undone, the ESP is unchanged: {e}") from e
-    for _, new, _ in staging:
-        try:
-            remove(new)
-        except OSError as e:
-            log.warning(f"Could not remove the old copy at {new}: {e}")
-    os.sync()
+                sync_dir(new.parent)
+            raise Transient(f"the swap failed and was undone, the ESP is unchanged: {e}") from e
+        raise Transient(f"interrupted firmware swap ({e}); preserve {backup}") from e
+    if entry is not None:
+        reconcile(esp, entry, print)
+    else:
+        src, new, cur = staging[0]
+        if (fingerprint(cur, src.is_dir()) != fingerprint(src, src.is_dir())
+                or fingerprint(new, src.is_dir()) != original):
+            raise Transient(f"the published package changed; preserve {backup}")
+        remove(new)
+        sync_dir(cur.parent)
 
 
-def secure_boot(esp, out=print, run=subprocess.run):
+# ---------------------------------------------------------------- secure boot
+
+def secure_boot(esp, out=print, run=subprocess.run, *, required=False):
     """(aurora-secboot, its status) when it is set up for this ESP, else None."""
     tool = shutil.which(SECBOOT)
     if not tool:
+        if required:
+            raise Unbound("aurora-secboot unavailable; keeping the pending rebind")
         return None
     try:
         st = json.loads(run([tool, "status", "--json"], check=True, capture_output=True,
                             text=True).stdout)
     except (OSError, subprocess.CalledProcessError, ValueError) as e:
         raise Transient(f"aurora-secboot status failed ({e})") from e
+    if required and (not isinstance(st, dict) or type(st.get("config_present")) is not bool):
+        raise Unbound("aurora-secboot configuration status unknown")
     if not st.get("config_present"):
         return None
     try:
@@ -1317,6 +1602,8 @@ def secure_boot(esp, out=print, run=subprocess.run):
     except (KeyError, OSError):
         same = False
     if not same:
+        if required:
+            raise Unbound("aurora-secboot did not confirm the pending ESP")
         log.warning(f"aurora-secboot uses another ESP ({st.get('esp')}); its vendor firmware pin is "
                     "left alone")
         out(f"aurora-secboot uses another ESP ({st.get('esp')}); its vendor firmware pin is left alone")
@@ -1409,7 +1696,7 @@ def check_vendorfw(vendorfw, pin):
     return sha256(data)
 
 
-def rebind_secure_boot(esp, digest, out=print, run=subprocess.run):
+def rebind_secure_boot(esp, digest, out=print, run=subprocess.run, *, required=False):
     """Make aurora-secboot's pin and UKIs name the archive this tool put on
     the ESP: digest is its firmware.cpio's, as built or checked here, or
     None for one nothing checked.
@@ -1423,7 +1710,7 @@ def rebind_secure_boot(esp, digest, out=print, run=subprocess.run):
     kernel-install does; otherwise the next signed boot refuses the radio
     firmware and the boot check puts the previous files back."""
     try:
-        sb = secure_boot(esp, out, run)
+        sb = secure_boot(esp, out, run, required=required)
     except Transient as e:
         raise Unbound(f"{e}; signed boots refuse the ESP's new vendor firmware until its pin and "
                       f"UKIs follow it") from e
@@ -1451,6 +1738,7 @@ def rebind_secure_boot(esp, digest, out=print, run=subprocess.run):
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(partial, pin)
+            sync_dir(pin.parent)
         except OSError as e:
             raise Unbound(f"could not pin the ESP's new vendor firmware in {pin} ({e}); signed boots "
                           f"refuse it until the pin and UKIs follow it") from e
@@ -1463,17 +1751,8 @@ def rebind_secure_boot(esp, digest, out=print, run=subprocess.run):
                           f"vendor firmware until 'aurora-secboot hook add {kver}' succeeds")
 
 
-# A change of the ESP's archive and the pin and UKIs that must follow it are
-# several writes, and any of them can fail or be cut off by a power loss. The
-# state's "rebind" entry names the archive (its digest, or null for one
-# nothing checked) that the pin and every UKI must name, and the archive the
-# ESP held before ("previous"). It is written before the ESP changes
-# (intend_rebind), so a failed or cut-off swap or state write still leaves
-# it, and removed only once the pin and every UKI name the archive the ESP
-# holds. Until then every boot and update finishes it first (resume_rebind),
-# binding whichever of the two archives the ESP actually holds. A signed boot
-# with a stale UKI still boots: its initrd only refuses the archive, so the
-# radios stay down until the rebind is finished or the boot check reverts.
+# Keep the transaction until the complete generation is durable and the
+# pin and UKIs have followed it. The hook may need to run again on restart.
 
 def esp_archive(esp):
     """The digest of the ESP's vendorfw/firmware.cpio, or None."""
@@ -1483,15 +1762,33 @@ def esp_archive(esp):
         return None
 
 
-def intend_rebind(esp, digest, state_dir=None, done=None):
-    """Record, before the ESP changes, that the pin and UKIs must follow the
-    archive with this digest (or the one the ESP holds now, if the change
-    does not happen). done: the state fields the change records once the
-    ESP holds it (None removes a field), so a run that finds the change made
-    but not recorded can record it (resume_rebind)."""
-    st = read_state(state_dir)
-    st["rebind"] = {"digest": digest, "previous": esp_archive(esp), "done": done or {}}
-    write_state(st, state_dir)
+def publish(esp, pairs, backup, swap, entry, state_dir, out):
+    state = read_state(state_dir)
+    done = entry["done"]
+    if "rebind" in state:
+        # A hand revert can supersede a failed hook only on a complete pair.
+        if done["result"] != "reverted by hand":
+            raise Unbound("finish the pending firmware change first")
+        reconcile(esp, state["rebind"], out)
+    check_entry(esp, entry)
+    state["rebind"] = entry
+    write_state(state, state_dir)
+    if leftovers(esp):
+        preserve_legacy(esp, backup.parent)
+    commit(esp, pairs, backup, swap, entry=entry)
+    check_generation(esp, entry, True, out)
+    if read_state(state_dir) != state:
+        raise Unbound("firmware intent changed during publication")
+    # A subsequent failed hook must never turn into an apparent cancellation.
+    completed = {k: v for k, v in entry.items() if k != "check"}
+    completed["published"] = True
+    completed["check"] = seal(completed)
+    if done["result"] == "updated":
+        state = {}
+    write_state(dict(apply_fields(state, done), rebind=completed), state_dir)
+    if done["result"] == "updated":
+        prune_backups(backup.parent, current=backup)
+    bind(esp, entry["digest"], state_dir, out)
 
 
 def apply_fields(state, fields):
@@ -1506,39 +1803,47 @@ def apply_fields(state, fields):
 def bind(esp, digest, state_dir=None, out=print, run=subprocess.run):
     """rebind_secure_boot, then clear the "rebind" entry that the caller
     wrote with its change. On failure the entry stays for the next run."""
-    rebind_secure_boot(esp, digest, out, run)
     st = read_state(state_dir)
-    if "rebind" in st:
-        del st["rebind"]
-        write_state(st, state_dir)
+    entry = st.get("rebind")
+    if check_generation(esp, entry, True, out, run) != digest:
+        raise Unbound("requested pin differs from the firmware transaction")
+    rebind_secure_boot(esp, digest, out, run, required=helper_required(entry))
+    check_generation(esp, entry, True, out, run)
+    if read_state(state_dir) != st:
+        raise Unbound("firmware state changed during binding")
+    del st["rebind"]
+    write_state(st, state_dir)
 
 
 def resume_rebind(esp, state, state_dir=None, out=print, run=subprocess.run):
     """Finish an interrupted or failed rebind before anything else. A boot
     check still pending starts again at the next boot, since this boot may
     have used a UKI that named the previous archive. Returns the state."""
-    entry = state.get("rebind")
-    if not isinstance(entry, dict):
+    esp = pathlib.Path(esp)
+    if state != read_state(state_dir):
+        raise Unbound("firmware state changed before recovery")
+    if "rebind" not in state:
+        check_idle(esp)
         return state
-    out("Finishing the secure boot pin and UKIs of the last radio firmware change")
-    digest = entry.get("digest")
-    # The change may not have happened (a failed swap): then the ESP still
-    # holds the previous archive, and that is the one to bind.
-    on_esp = esp_archive(esp)
-    made = not (on_esp is not None and on_esp != digest and on_esp == entry.get("previous"))
-    if not made:
-        digest = on_esp
-    rebind_secure_boot(esp, digest, out, run)
+    entry = state["rebind"]
+    out("Finishing the last radio firmware change")
+    made, digest = reconcile(esp, entry, out, run, recover=True)
+    if read_state(state_dir) != state:
+        raise Unbound("firmware state changed before binding")
+    rebind_secure_boot(esp, digest, out, run, required=helper_required(entry))
+    check_generation(esp, entry, made, out, run)
     state = read_state(state_dir)
-    # The change made it to the ESP: make sure the state records it, even
-    # if the write that should have recorded it never happened.
-    if made and isinstance(entry.get("done"), dict):
+    if state.get("rebind") != entry:
+        raise Unbound("firmware state changed during recovery")
+    if made:
+        if entry["done"].get("result") == "updated":
+            state = {}
         apply_fields(state, entry["done"])
     # One write: clearing the retry record and restarting the boot check
     # must land together, or an interruption between two writes would let
     # this boot (which may have used the stale UKI) pass the check.
     if state.get("pending"):
-        state["pending"]["boot_id"] = boot_id()
+        mark_staged(state["pending"])
     state.pop("rebind", None)
     write_state(state, state_dir)
     return state
@@ -1546,37 +1851,65 @@ def resume_rebind(esp, state, state_dir=None, out=print, run=subprocess.run):
 
 # ---------------------------------------------------------------- state
 
+def unique_fields(items):
+    fields = dict(items)
+    if len(fields) != len(items):
+        raise ValueError("duplicate firmware state field")
+    return fields
+
+
 def read_state(state_dir=None):
     state_dir = state_dir or STATE_DIR
-    with contextlib.suppress(OSError, ValueError):
-        return json.loads((pathlib.Path(state_dir) / "state.json").read_text())
-    return {}
+    path = pathlib.Path(state_dir) / "state.json"
+    try:
+        for item in (path.parent, path):
+            info = item.lstat()
+            if (info.st_uid != os.getuid() or info.st_mode & 0o022
+                    or not (stat.S_ISREG if item == path else stat.S_ISDIR)(info.st_mode)):
+                raise Unbound("unexpected ownership, permissions or type in firmware state")
+        with path.open("rb") as f:
+            data = f.read(STATE_LIMIT + 1)
+        if len(data) <= STATE_LIMIT:
+            state = json.loads(data, object_pairs_hook=unique_fields)
+            if isinstance(state, dict):
+                if "pending" in state:
+                    check_pending(state["pending"])
+                return state
+    except FileNotFoundError:
+        return {}
+    except (ValueError, RecursionError, OSError) as e:
+        raise Unbound(f"cannot read firmware state: {e}") from e
+    raise Unbound("malformed or oversized firmware state")
+
+
+STATE_LIMIT = 1 << 20
 
 
 def write_state(state, state_dir=None):
     d = pathlib.Path(state_dir or STATE_DIR)
     d.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp = d / "state.json.tmp"
     # Durable before it counts: the record of a change to the ESP must
     # survive a power loss that the ESP change itself survives.
-    with open(tmp, "w") as f:
-        f.write(json.dumps(state, indent=1, sort_keys=True) + "\n")
+    data = json.dumps(state, indent=1, sort_keys=True) + "\n"
+    if len(data) > STATE_LIMIT:
+        raise Unbound("firmware state is too large")
+    with tempfile.NamedTemporaryFile(mode="w", dir=d, delete=False) as f:
+        tmp = f.name
+        f.write(data)
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, d / "state.json")
-    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    sync_dir(d)
+    sync_dir(d.parent)
 
 
-def prune_backups(backup_root, keep=KEEP_BACKUPS):
+def prune_backups(backup_root, keep=KEEP_BACKUPS, current=None):
     with contextlib.suppress(OSError):
         olds = sorted(p for p in pathlib.Path(backup_root).iterdir()
                       if p.name.startswith(BACKUP_PREFIX) and p.is_dir())
         for p in olds[:-keep] if keep else olds:
-            shutil.rmtree(p, ignore_errors=True)
+            if p != current:
+                shutil.rmtree(p, ignore_errors=True)
 
 
 # ---------------------------------------------------------------- update
@@ -1611,6 +1944,9 @@ def has_dir(vol, path):
 def update(esp, macos=None, board=None, dry_run=False, backup_root=None,
            state_dir=None, out=print, swap=exchange, probe=None, log_text=None):
     """Returns "identical", "dry-run" or "updated", or raises Refused/NotNow."""
+    check_idle(pathlib.Path(esp))
+    if "rebind" in read_state(state_dir):
+        raise Unbound("finish the pending firmware change first")
     backup_root = pathlib.Path(backup_root or BACKUP_ROOT)
     p = plan(esp, macos, board, out)
     esp, vendorfw, all_fw, macos = p["esp"], p["vendorfw"], p["all_fw"], p["macos"]
@@ -1659,14 +1995,6 @@ def update(esp, macos=None, board=None, dry_run=False, backup_root=None,
         if same and raw_same:
             out(f"The ESP already holds macOS {macos.build}'s radio firmware. Nothing to do.")
             return "identical"
-
-        # A copy an earlier run left behind holds space this change needs;
-        # commit would replace it anyway. (A dry run leaves it and counts it
-        # as free.)
-        if not dry_run:
-            for stale in leftovers(esp):
-                out(f"Removing {stale}, left by an earlier run that did not finish")
-                remove(stale)
 
         # The ESP must take a second vendorfw (and all_firmware, when its raw
         # trees change) beside the current one before the swap. Refuse before
@@ -1730,12 +2058,10 @@ def update(esp, macos=None, board=None, dry_run=False, backup_root=None,
                   "volume": macos.volume.name, "result": "updated", "tool": tool_digest(),
                   "parts": [part.key for part in parts],
                   "pending": {"backup": str(backup), "expect": expect, "probes": required,
-                              "parts": [part.key for part in parts], "boot_id": boot_id()}}
-        intend_rebind(esp, built, state_dir, done=record)
-        commit(esp, pairs, backup, swap)
-        write_state(dict(record, rebind=read_state(state_dir).get("rebind")), state_dir)
-        prune_backups(backup_root)
-        bind(esp, built, state_dir, out)
+                              "parts": [part.key for part in parts]}}
+        mark_staged(record["pending"])
+        entry = transaction(esp, pairs, backup, built, record, pin, sb is not None)
+        publish(esp, pairs, backup, swap, entry, state_dir, out)
         out(f"Done: macOS {macos.build}'s radio firmware is on the ESP and loads at the next boot. "
             f"The previous files are in {backup}.")
         return "updated"
@@ -1744,8 +2070,11 @@ def update(esp, macos=None, board=None, dry_run=False, backup_root=None,
 # ---------------------------------------------------------------- verify / revert
 
 def boot_id():
-    with contextlib.suppress(OSError):
-        return pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    with contextlib.suppress(OSError, ValueError):
+        raw = pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        ident = uuidlib.UUID(raw)
+        if ident.version == 4 and str(ident) == raw.lower():
+            return str(ident)
     return None
 
 
@@ -1832,8 +2161,42 @@ def failure(text, keys):
     return None
 
 
+def check_pending(pending):
+    def text(value):
+        return isinstance(value, str) and bool(value.strip()) and "\x00" not in value
+
+    if not isinstance(pending, dict) or not text(pending.get("backup")):
+        raise Unbound("invalid pending firmware record")
+    expect = pending.get("expect")
+    if isinstance(expect, str) and text(pending.get("name")):  # older single-file record
+        expect = {pending["name"]: expect}
+    parts = pending.get("parts", ["wifi"])
+    probes = pending.get("probes", ["brcmfmac"])
+    count = pending.get("unlinked", 0)
+    if (not isinstance(expect, dict) or not expect
+            or any(not text(k) or not text(v) or not re.fullmatch(r"[0-9a-f]{64}", v)
+                   for k, v in expect.items())
+            or not isinstance(parts, list) or not parts or not all(map(text, parts))
+            or not isinstance(probes, list) or not all(map(text, probes))
+            or type(count) is not int or not 0 <= count < LINK_BOOTS
+            or (pending.get("boot_id") is not None and not text(pending["boot_id"]))
+            or type(pending.get("await_boot", False)) is not bool):
+        raise Unbound("invalid pending firmware check; preserving the backup")
+
+
+def mark_staged(pending):
+    pending["boot_id"] = boot_id()
+    if pending["boot_id"] is None:
+        pending["await_boot"] = True
+    else:
+        pending.pop("await_boot", None)
+
+
 def staged_this_boot(pending):
-    return bool(pending.get("boot_id")) and pending["boot_id"] == boot_id()
+    current = boot_id()
+    if pending.get("await_boot") and not (current and pending.get("boot_id")):
+        return True
+    return bool(current) and pending.get("boot_id") == current
 
 
 def verify(state, esp, out=print, log_text=None, wait=VERIFY_WAIT, sleep=time.sleep,
@@ -1841,10 +2204,21 @@ def verify(state, esp, out=print, log_text=None, wait=VERIFY_WAIT, sleep=time.sl
     """The first boot after a change: did the drivers come up with the new
     firmware? "ok", "reverted" or "waiting" (still the boot that changed it,
     or only Wi-Fi has not associated yet: LINK_BOOTS boots have to agree)."""
-    pend = state.get("pending") or {}
-    if not pend:
+    if "pending" not in state:
         return "ok"
-    if staged_this_boot(pend):
+    pend = state["pending"]
+    check_pending(pend)
+    current = boot_id()
+    # The first readable ID may still belong to the publication boot.
+    # Record it without charging a retry and wait for a distinct boot.
+    if pend.get("await_boot") and not (current and pend.get("boot_id")):
+        if current:
+            pend["boot_id"] = current
+            write_state(state, state_dir)
+        out("Boot ID unavailable at publication or verification; keeping firmware pending "
+            "until a different boot can be confirmed.")
+        return "waiting"
+    if current and pend.get("boot_id") == current:
         return "waiting"
     probe = probe or radio_probe
     expect = pend.get("expect") or {}
@@ -1875,31 +2249,182 @@ def verify(state, esp, out=print, log_text=None, wait=VERIFY_WAIT, sleep=time.sl
         return "ok"
     unlinked = pend.get("unlinked", 0) + 1
     if got == expect and not bad and all(x.startswith("link:") for x in down) \
-            and not CONNECT_FAILED.search(text) and unlinked < LINK_BOOTS:
-        # boot_id: this boot is counted; a second run in it changes nothing.
-        pend.update(unlinked=unlinked, boot_id=boot_id())
-        write_state(state, state_dir)
-        out(f"The drivers came up with macOS {state.get('build')}'s firmware, but Wi-Fi has not "
-            f"connected (start {unlinked} of {LINK_BOOTS}). Keeping it; the next start checks again.")
-        return "waiting"
+            and not CONNECT_FAILED.search(text):
+        if not current:
+            out("Wi-Fi has not connected. Boot ID unavailable; leaving the retry count unchanged.")
+            return "waiting"
+        if unlinked < LINK_BOOTS:
+            pend.pop("await_boot", None)
+            pend.update(unlinked=unlinked, boot_id=current)
+            write_state(state, state_dir)
+            out(f"The drivers came up with macOS {state.get('build')}'s firmware, but Wi-Fi has not "
+                f"connected (start {unlinked} of {LINK_BOOTS}). Keeping it; the next start checks again.")
+            return "waiting"
     why = (f"the kernel reported '{bad}'" if bad else
            "the unpacked firmware is not the one put on the ESP" if got != expect else
            f"{', '.join(down)} did not come up within {wait} s")
     out(f"The new radio firmware did not come up ({why}); putting the previous files back.")
     done = {"pending": None, "result": "reverted", "refused_build": state.get("build"),
             "refused_version": state.get("version")}
-    restored = revert(esp, pathlib.Path(pend["backup"]), out=out, swap=swap,
-                      intend=lambda d: intend_rebind(esp, d, state_dir, done=done))
-    state["rebind"] = read_state(state_dir).get("rebind")
-    apply_fields(state, done)
-    write_state(state, state_dir)
-    bind(esp, restored, state_dir, out)
+    revert(esp, pathlib.Path(pend["backup"]), out=out, swap=swap, state_dir=state_dir, done=done)
     return "reverted"
 
 
-def revert(esp, backup=None, out=print, swap=exchange, backup_root=None, intend=None):
+def backup_field(path):
+    # Both the raw path and the saved pin are short ASCII lines.
+    if not path.is_file():
+        raise Refused(f"invalid firmware backup metadata at {path}")
+    try:
+        with path.open("rb") as f:
+            line = f.read(129)
+        if len(line) > 128:
+            raise Refused(f"oversized firmware backup metadata at {path}")
+        return line.decode("ascii").strip()
+    except UnicodeError as e:
+        raise Refused(f"invalid firmware backup metadata at {path}") from e
+
+
+def legacy_remainder(raw, prefixes):
+    """Bound converter input and hash the members rebuild_all_firmware preserves."""
+    digest = hashlib.sha256()
+    budget = STAGE_BUDGET
+    with tarfile.open(raw, "r:gz") as archive:
+        for item in archive:
+            name = item.name.removeprefix("./")
+            if name.startswith(prefixes) or name.rstrip("/") + "/" in prefixes:
+                if item.isdir():
+                    continue
+                if any(c in ("", ".", "..") for c in name.split("/")):
+                    raise Refused("ambiguous legacy raw firmware path")
+                if item.issym() and not item.linkname.startswith("/") and ".." not in item.linkname.split("/"):
+                    continue
+                src = link_target(archive, item)
+                if src is None or src.size > budget:
+                    raise Refused("invalid or oversized legacy raw firmware")
+                budget -= src.size
+                continue
+            # Members outside the replaced trees must still agree in order,
+            # name, mode, link target and contents.
+            digest.update(json.dumps([name, item.type.hex(), item.mode, item.linkname, item.size]).encode())
+            if item.isfile():
+                with archive.extractfile(item) as f:
+                    digest.update(hashlib.file_digest(f, "sha256").digest())
+        # tar iteration can stop before gzip verifies the trailer.
+        for block in iter(lambda: archive.fileobj.read(65536), b""):
+            if block.strip(b"\0"):
+                raise Refused("unexpected data after the legacy firmware archive")
+    return digest.digest()
+
+
+def legacy_generation(vendor, raw, parts):
+    """Check actual package bytes and convert the entire historical radio set.
+
+    Older releases wrote every board, newer ones only the selected board.
+    Filtering to today's board could overlook a substituted archive or an
+    addition from a subsequent Fedora refresh.
+    """
+    manifest = parse_manifest((vendor / "manifest.txt").read_text("ascii"))
+    files = {k: (mode, sha256(data)) for k, (mode, data) in tar_files(vendor / "firmware.tar").items()}
+    if {k: digest for k, (_, digest) in files.items()} != manifest:
+        raise Refused("legacy firmware package disagrees with its manifest")
+    other = dict(files)
+    converters = {
+        "wifi": (RAW_PREFIX, WiFiFWCollection, lambda k: k.startswith(PKG_PREFIX)),
+        "bluetooth": (RAW_BT_PREFIX, BluetoothFWCollection, lambda k: k.startswith(BT_PREFIX)),
+        "centauri": (CentauriN1.PREFIX, centauri.CentauriFWCollection, centauri.owned),
+    }
+    if raw is not None and any(part not in converters for part in parts):
+        raise Refused("no converter for the legacy raw firmware")
+    rest = legacy_remainder(raw, tuple(converters[k][0] for k in parts)) if raw else None
+    for part in parts:
+        if part == "mt7932" and raw is None:
+            other = {k: v for k, v in other.items() if not mt7932.owned(k)}
+            continue
+        if part not in converters:
+            raise Refused("unknown legacy firmware part")
+        prefix, collection, owns = converters[part]
+        expected = {k: v for k, v in manifest.items() if owns(k)}
+        other = {k: v for k, v in other.items() if not owns(k)}
+        if raw is None:
+            continue
+        with tempfile.TemporaryDirectory(prefix="aurora-rollback-") as tmp:
+            raw_extract(raw, prefix, tmp)
+            got = {k: v.sha for k, v in collection(tmp).files()}
+        if not expected or got != expected:
+            raise Refused(f"legacy raw firmware does not match vendorfw for {part}")
+    return manifest, (other, package_extras(vendor), rest)
+
+
+def check_rollback(state, entry):
+    """A missing archive and marker are not evidence of a vendor-only update."""
+    backup, paths = entry["backup"], entry["paths"]
+    pending = state.get("pending") or {}
+    if not isinstance(pending, dict) or (pending and pending.get("backup") != backup):
+        raise Refused("the selected backup does not belong to the pending firmware change")
+    live, saved = entry["before"], entry["after"]
+    if "rollback" in state:
+        expected = {"backup": backup, "before": saved, "after": live}
+        receipt = state["rollback"]
+        if receipt == dict(expected, paths=paths):
+            return
+        # The first paired receipts recorded both slots but omitted the path list.
+        changed = [rel for rel in ESP_ALL_FIRMWARE_RELS if live[rel] != saved[rel]]
+        if receipt == expected and paths == changed + [VENDOR]:
+            return
+        raise Unbound("the backup or current firmware no longer matches the recorded pair")
+
+    # A legacy backup lacks hashes. Require a known update and independently
+    # verify both generations before allowing the older files to replace live ones.
+    if pending and live == saved:
+        raise Refused("the legacy backup duplicates the live generation")
+    parts = pending.get("parts")
+    if not pending and entry["done"].get("result") == "reverted by hand" and len(paths) == 2:
+        # Standalone Wi-Fi backups predate pending state and the path marker.
+        parts = ["wifi"]
+    elif (not isinstance(parts, list) or not parts or parts != state.get("parts")
+          or len(parts) > len(PART_TYPES) or not all(isinstance(k, str) for k in parts)
+          or len(set(parts)) != len(parts)):
+        raise Refused("unknown legacy firmware update; preserve the backup")
+    if len(paths) == 1 and any(live[rel] is not None for rel in ESP_ALL_FIRMWARE_RELS):
+        if parts != [MediaTekMT7932.key]:
+            raise Refused("cannot establish a vendor-only rollback with live raw firmware; "
+                          "preserve the backup and check the missing raw archive and path")
+    esp, backup = pathlib.Path(entry["esp"]), pathlib.Path(backup)
+    raw = esp / paths[0] if len(paths) == 2 else None
+    if raw and parts == [MediaTekMT7932.key]:
+        raise Refused("inconsistent vendor-only MT7932 rollback")
+    try:
+        current, live_other = legacy_generation(esp / VENDOR, raw, parts)
+        previous, saved_other = legacy_generation(backup / VENDOR, backup / raw.name if raw else None, parts)
+    except Refused:
+        raise
+    except Exception as e:
+        raise Refused(f"cannot validate the legacy firmware pair: {e}") from e
+    expect = pending.get("expect")
+    if pending and (not isinstance(expect, dict) or not expect
+                    or any(current.get(k) != v for k, v in expect.items())):
+        raise Refused("live firmware disagrees with the pending update")
+    # A vendor-only MT7932 update also creates aliases of the versioned images.
+    added = current.keys() - previous.keys()
+    if parts == [MediaTekMT7932.key]:
+        if not all(mt7932.owned(k) for k in expect):
+            raise Refused("inconsistent vendor-only MT7932 rollback")
+        for alias, prefix in ((mt7932.ALIAS_B0, "mediatek/MT7932B0_"),
+                              (mt7932.ALIAS_B1, "mediatek/MT7932B1_"),
+                              (mt7932.ALIAS_PTX, "mediatek/MT7932_PTB_")):
+            if any(k.startswith(prefix) and v == current.get(alias) for k, v in current.items()):
+                added.discard(alias)
+    if live_other != saved_other or (not raw and added):
+        raise Refused("legacy rollback would change unrelated firmware or lose added files")
+
+
+def revert(esp, backup=None, out=print, swap=exchange, backup_root=None, state_dir=None, done=None):
     """Put a backup's files back; returns the restored archive's checked
-    digest, or None. intend(digest) runs before the ESP changes."""
+    digest, or None. An isolated backup root may also host standalone state."""
+    if done is None:
+        done = {"pending": None, "result": "reverted by hand"}
+        if state_dir is None and backup_root is not None:
+            state_dir = backup_root
     backup_root = backup_root or BACKUP_ROOT
     esp = pathlib.Path(esp)
     if backup is None:
@@ -1909,28 +2434,42 @@ def revert(esp, backup=None, out=print, swap=exchange, backup_root=None, intend=
         if not olds:
             raise Refused(f"no radio firmware backup in {backup_root}")
         backup = olds[-1]
+    backup = pathlib.Path(backup)
+    if not private_backup(backup):
+        raise Refused("invalid radio firmware backup")
+    raw = backup / "all_firmware.tar.gz"
+    marker = backup / ALL_FIRMWARE_PATH_FILE
+    for child in backup.iterdir():
+        if child.name not in (raw.name, marker.name, VENDOR, SECBOOT_PIN):
+            raise Refused(f"unexpected firmware backup entry {child}")
+    fingerprint(backup, True)
     pairs = []
-    if (backup / "all_firmware.tar.gz").is_file():
-        dst = None
-        if (backup / ALL_FIRMWARE_PATH_FILE).is_file():
-            rel = (backup / ALL_FIRMWARE_PATH_FILE).read_text().strip()
-            if rel in ESP_ALL_FIRMWARE_RELS:
-                dst = esp / rel
-        if dst is None:
-            dst = esp_all_firmware(esp)
-        pairs.append((backup / "all_firmware.tar.gz", dst))
+    if raw.exists() and not raw.is_file():
+        raise Refused("invalid raw firmware backup")
+    if marker.exists() and not raw.is_file():
+        raise Refused("the backup is missing its raw firmware archive")
+    if raw.is_file():
+        dst = esp_all_firmware(esp)
+        if marker.exists():
+            if backup_field(marker) != str(dst.relative_to(esp)):
+                raise Refused("raw firmware backup path does not match the active archive")
+        elif sum((esp / rel).is_file() for rel in ESP_ALL_FIRMWARE_RELS) != 1:
+            raise Refused("ambiguous raw firmware backup path")
+        pairs.append((raw, dst))
     if not (backup / "vendorfw" / "manifest.txt").is_file():
         raise Refused(f"{backup} holds no vendorfw")
     # The secure boot pin the backup was checked against when it was made:
     # restore only what still matches it. A backup without one is restored
     # but not pinned (rebind_secure_boot).
     restored = None
-    if (backup / SECBOOT_PIN).is_file():
-        restored = check_vendorfw(backup / "vendorfw", (backup / SECBOOT_PIN).read_text().strip())
+    if (backup / SECBOOT_PIN).exists():
+        restored = check_vendorfw(backup / "vendorfw", backup_field(backup / SECBOOT_PIN))
     pairs.append((backup / "vendorfw", esp / "vendorfw"))
-    if intend:
-        intend(restored)
-    commit(esp, pairs, backup, swap)
+    sb = secure_boot(esp, out)
+    pin = read_pin(sb[1]) if sb else None
+    entry = transaction(esp, pairs, backup, restored, done, pin, sb is not None)
+    check_rollback(read_state(state_dir), entry)
+    publish(esp, pairs, backup, swap, entry, state_dir, out)
     out(f"Restored the ESP's radio firmware files from {backup}; they load at the next boot.")
     return restored
 
@@ -2063,13 +2602,15 @@ def main(argv=None):
                 st = read_state()
                 done = {"result": "reverted by hand", "pending": None,
                         "refused_build": st.get("build"), "refused_version": st.get("version")}
-                restored = revert(esp, intend=lambda d: intend_rebind(esp, d, done=done))
-                write_state(apply_fields(read_state(), done))
-                bind(esp, restored)
+                revert(esp, done=done)
                 return 0
             state = read_state()
             if a.cmd in ("boot", "update"):
+                recovering = "rebind" in state
                 state = resume_rebind(esp, state)
+                if a.cmd == "boot" and recovering and state.get("pending"):
+                    print("Firmware recovery finished; checking the drivers on a later boot.")
+                    return 0
             waited = False
             if a.cmd == "boot":
                 # Preserve the full association window before a rollback.
