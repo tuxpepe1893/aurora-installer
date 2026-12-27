@@ -110,16 +110,31 @@ struct InstallerPage<Content: View, Note: View, Actions: View>: View {
     }
   }
 
+  /// The scroll bar sits in the page's margin, and the content keeps the
+  /// column's width with or without it. With the bar inside the column, a Mac
+  /// that always shows scroll bars (one with a mouse) laid the chooser out
+  /// forever at some window heights: beside the bar its pictures got smaller
+  /// and everything fit, so the bar left, and then it didn't fit again.
   private var scrolling: some View {
-    ScrollView(.vertical) {
-      content()
-        .padding(.top, Space.m)
-        .padding(.bottom, Space.l)
-        .frame(maxWidth: .infinity, alignment: .leading)
+    GeometryReader { column in
+      ScrollView(.vertical) {
+        content()
+          .padding(.top, Space.m)
+          .padding(.bottom, Space.l)
+          .frame(width: column.size.width, alignment: .leading)
+          // Without a permanent bar the scroll view is wider than the content.
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+      .scrollBounceBehavior(.basedOnSize)
+      .scrollIndicators(.automatic)
+      .frame(width: column.size.width + Self.scrollBarWidth, height: column.size.height)
     }
-    .scrollBounceBehavior(.basedOnSize)
-    .scrollIndicators(.automatic)
     .frame(maxWidth: .infinity, maxHeight: .infinity)
+  }
+
+  /// The widest scroll bar macOS draws beside content.
+  private static var scrollBarWidth: CGFloat {
+    NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
   }
 
   private var footer: some View {

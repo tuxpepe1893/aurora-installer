@@ -25,6 +25,9 @@
       let window: NSWindow
       let view: NSView
       var frames: [String: CGRect] = [:]
+      /// The frames after further layout, unlike `frames`.
+      var latestFrames: [String: CGRect] { box.frames }
+      private let box = FrameBox()
       var bounds: CGRect { view.bounds }
 
       init(
@@ -37,7 +40,7 @@
           backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: .aqua)
-        let box = FrameBox()
+        let box = self.box
         let hosting = NSHostingView(
           rootView: AuroraWelcomeView(
             selection: .constant(selection), device: .simulation,
@@ -104,6 +107,34 @@
           }
           // Every row stays within the window's edges.
           XCTAssertLessThanOrEqual(choices.maxX, size.width, label)
+        }
+      }
+    }
+
+    /// A scroll bar must not change the content's width: the desktop pictures
+    /// follow the width, so the page would switch between fitting and not
+    /// fitting without end (macOS then shows a beachball). Nor may the content
+    /// leave the title's left edge when the bar takes no room.
+    func testTheScrollBarNeverMovesOrNarrowsTheContent() throws {
+      func scrollViews(_ view: NSView) -> [NSScrollView] {
+        (view as? NSScrollView).map { [$0] } ?? view.subviews.flatMap(scrollViews)
+      }
+      for style in [NSScroller.Style.legacy, .overlay] {
+        for height in stride(from: CGFloat(600), through: 720, by: 3) {
+          let label = "\(style == .legacy ? "permanent" : "automatic") at \(height)"
+          let hosted = host(
+            CGSize(width: 840, height: height), DistributionRegistry.all, flavour: .aurora)
+          defer { hosted.window.close() }
+          let scrolls = scrollViews(hosted.view)
+          XCTAssertFalse(scrolls.isEmpty, label)
+          for scroll in scrolls { scroll.scrollerStyle = style }
+          for _ in 0..<5 {
+            hosted.view.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+          }
+          let choices = try XCTUnwrap(hosted.latestFrames["choices"], label)
+          XCTAssertEqual(choices.width, 840 - 2 * 40, accuracy: 0.5, label)
+          XCTAssertEqual(choices.minX, 40, accuracy: 0.5, label)
         }
       }
     }

@@ -211,22 +211,16 @@
    "verdict": "FAIL"
   },
   "j713/fresh/arch": {
-   "failing": [
-    "supported"
-   ],
-   "verdict": "FAIL"
+   "failing": [],
+   "verdict": "UNTESTED-ON-HW"
   },
   "j713/fresh/fedora": {
-   "failing": [
-    "supported"
-   ],
-   "verdict": "FAIL"
+   "failing": [],
+   "verdict": "UNTESTED-ON-HW"
   },
   "j713/fresh/nixos": {
-   "failing": [
-    "supported"
-   ],
-   "verdict": "FAIL"
+   "failing": [],
+   "verdict": "UNTESTED-ON-HW"
   },
   "j713/side-by-side/arch": {
    "failing": [
