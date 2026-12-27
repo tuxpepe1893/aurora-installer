@@ -241,6 +241,14 @@ class Stage2Tests(unittest.TestCase):
         older = older[:36] + bytes(4) + older[40:]
         self.assertEqual(conformance.stage2_contents(aura + older), conformance.stage2_contents(aura + tree))
 
+    def test_stage2_preserves_the_full_uboot_build_label(self):
+        for label in ('2026.07-aurora-src.20261223153824-ge42101402032',
+                      '2026.07-aurora-src.20261223153824-g123456789abc+RC_1'):
+            with self.subTest(label=label):
+                image = bytes(0x38) + b'ARM\x64U-Boot ' + label.encode() + b'\0'
+                contents = conformance.stage2_contents(b'STACKBOT' + gzip.compress(image))
+                self.assertEqual(contents['u_boot'], label)
+
     def test_reads_device_trees_uboot_and_version(self):
         uboot = bytearray(0x100)
         uboot[0x38:0x3c] = b'ARM\x64'

@@ -397,7 +397,7 @@ def stage2_contents(data):
             if blob[:4] == b'\xd0\x0d\xfe\xed':
                 trees.append(fdt_root(blob[:fdt_size(blob, 0)]))
             elif blob[0x38:0x3c] == b'ARM\x64':
-                found = re.search(rb'U-Boot (20[0-9.]+[-+a-z0-9]*)', blob)
+                found = re.search(rb'U-Boot (20[0-9.]+[-+A-Za-z0-9._]*)', blob)
                 uboot = found.group(1).decode() if found else 'unlabelled'
             position += used
         elif data[position:position + 4] == b'\xd0\x0d\xfe\xed':
