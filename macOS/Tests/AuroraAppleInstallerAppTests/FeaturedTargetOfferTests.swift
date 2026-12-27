@@ -63,7 +63,6 @@
       let link = try XCTUnwrap(InstallerFlavour.aurora.externalTargets.first)
       let listed = [
         nil, "Apple M1", "Apple M1 Ultra", "Apple M2", "Apple M2 Max", "Apple M3", "Apple M3 Max",
-        "Apple A18 Pro",
       ]
       for chip in listed {
         XCTAssertEqual(link.note(chip: chip), "Opens omarchy.org", chip ?? "unknown")
@@ -81,6 +80,11 @@
           chip)
       }
       XCTAssertEqual(link.explanation(chip: "Apple M2"), "Opens omarchy.org")
+      XCTAssertEqual(link.note(chip: "Apple A18 Pro"), "Please wait on this Mac")
+      XCTAssertEqual(
+        link.explanation(chip: "Apple A18 Pro"),
+        "Omarchy from omarchy.org can stop at the logo on this Mac. Please wait until it has the fix."
+      )
       for chip in ["Apple M3 Ultra", "Apple M10", "Apple M40"] {
         XCTAssertEqual(link.note(chip: chip), "May not list this Mac yet", chip)
       }

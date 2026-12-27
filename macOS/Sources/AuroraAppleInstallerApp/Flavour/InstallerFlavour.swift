@@ -133,11 +133,15 @@ struct ExternalTarget: Sendable, Identifiable {
   let edgeChips: [String]
   /// Chips the edge version is getting, but doesn't list yet.
   let comingChips: [String]
+  /// Chips the page lists, but whose Macs can fail to start until the system
+  /// has taken a fix.
+  let waitingChips: [String]
   var id: String { target.targetID }
 
   /// Their list changes without this app, so an unknown Mac is only told that
   /// it may be missing.
   func note(chip: String?) -> String {
+    if let chip, Self.names(waitingChips, chip) { return "Please wait on this Mac" }
     guard let chip, !Self.names(listedChips, chip) || unlistedChips.contains(chip) else {
       return "Opens \(site)"
     }
@@ -147,6 +151,10 @@ struct ExternalTarget: Sendable, Identifiable {
 
   /// The note as a full sentence, for the tooltip and VoiceOver.
   func explanation(chip: String?) -> String {
+    if let chip, Self.names(waitingChips, chip) {
+      return "\(target.shortTitle) from \(site) can stop at the logo on this Mac. "
+        + "Please wait until it has the fix."
+    }
     if let chip, Self.names(edgeChips, chip) {
       return "On this Mac, choose \(target.shortTitle)’s edge version"
     }
@@ -380,7 +388,8 @@ extension InstallerFlavour {
         target: .omarchy, page: url("https://omarchy.org/#install"), site: "omarchy.org",
         listedChips: ["Apple M1", "Apple M2", "Apple M3", "Apple A18 Pro"],
         unlistedChips: ["Apple M3 Ultra"],
-        edgeChips: ["Apple M4"], comingChips: ["Apple M5", "Apple M6"])
+        edgeChips: ["Apple M4"], comingChips: ["Apple M5", "Apple M6"],
+        waitingChips: ["Apple A18 Pro"])
     ],
     steps: [.choose, .space, .review, .install, .restart, .done],
     stepBar: [
