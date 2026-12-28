@@ -358,6 +358,7 @@ class UpdateTest(Case):
                 self.update(esp, self.macos(wifi_tree("new")))
         # The estimate is the size of the current package at least.
         self.assertGreaterEqual(refused.exception.need, awf.tree_size(esp / "vendorfw"))
+        self.assertIn(f"{refused.exception.need:,} bytes", str(refused.exception))
         self.assertEqual(awf.tree_hashes(esp), before)
         self.assertFalse(self.backups.exists())
 
@@ -1207,6 +1208,24 @@ class MainTest(Case):
             self.assertEqual(self.run_main("boot"), 0)
         self.assertTrue(reads, "a state without a tool digest skipped the check")
         self.assertEqual(awf.read_state().get("tool"), awf.tool_digest())
+
+    def test_check_requires_the_same_staging_space_as_update(self):
+        before = awf.tree_hashes(self.esp)
+        used = awf.tree_size(self.esp)
+        # The early vendorfw estimate fits. The rebuilt files and the
+        # 4 MiB reserve together do not.
+        with Disk(self.esp, used + (4 << 20)).patch():
+            with self.assertRaises(awf.NoSpace) as refused:
+                self.update(self.esp, self.mac)
+        exact = refused.exception.need
+        self.assertGreater(exact, 4 << 20)
+        with Disk(self.esp, used + exact - 1).patch():
+            self.assertEqual(self.run_main("check"), 1)
+        with Disk(self.esp, used + exact).patch():
+            self.assertEqual(self.run_main("check"), 0)
+        self.assertEqual(awf.tree_hashes(self.esp), before)
+        self.assertFalse(self.backups.exists())
+        self.assertFalse(self.state.exists())
 
     def test_a_refusal_is_remembered_until_its_inputs_change(self):
         full = types.SimpleNamespace(f_bavail=0, f_frsize=4096)
