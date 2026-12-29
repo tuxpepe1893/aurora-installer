@@ -425,6 +425,68 @@
       XCTAssertEqual(try Data(contentsOf: canonical), data)
     }
 
+    func testReopeningCreditsTheCompletePartButKeepsRoomForAssembly() async throws {
+      let mib = 1 << 20
+      let payloadData = Data(repeating: 0x25, count: 2 * mib)
+      let (artifact, chunks) = try pinnedParts(payloadData)
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "prefetch-reopen-\(UUID().uuidString)", isDirectory: true)
+      defer { try? FileManager.default.removeItem(at: root) }
+      let directory = root.appendingPathComponent(
+        PayloadPrefetchOrchestrator.workDirectoryName(for: artifact.expectedDigest))
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+      try chunks[0].write(to: directory.appendingPathComponent(artifact.parts[0].fileName))
+      let payload = StagedInstallerArtifact(
+        artifact: artifact, fileURL: root.appendingPathComponent(artifact.fileName),
+        reusedExistingFile: false)
+      let freeSpace = MutableFreeSpace(bytes: UInt64(3 * mib - 1))
+      let orchestrator = PayloadPrefetchOrchestrator(
+        makeNetwork: { MockNetworkPath(Self.unmetered) },
+        makeKeepAwake: { MockKeepAwake() },
+        makeFreeSpace: { _ in freeSpace },
+        matchesPinned: { VerifiedArtifactStager().matches($0, at: $1) },
+        requiredFreeBytes: { VerifiedArtifactStager.requiredFreeBytes(forPayloadSize: $0) },
+        stage: { item, work, progress in
+          // Supply the missing part locally. Run the real checks and assembly.
+          let kept = work.appendingPathComponent(item.parts[0].fileName)
+          guard try Data(contentsOf: kept) == chunks[0] else {
+            throw ArtifactStageError.destinationConflict(kept.lastPathComponent)
+          }
+          try chunks[1].write(to: work.appendingPathComponent(item.parts[1].fileName))
+          return try await VerifiedArtifactStager().stage(item, in: work, progress: progress)
+        })
+      orchestrator.begin(payload: payload)
+      do {
+        try await orchestrator.waitUntilVerified { _ in }
+        XCTFail("A byte short of room for assembly")
+      } catch let error as PayloadPrefetchError {
+        let expected = PayloadPrefetchError.insufficientSpace(
+          requiredBytes: UInt64(3 * mib), availableBytes: freeSpace.bytes)
+        XCTAssertEqual(error, .failed(PayloadPrefetchFailure.reason(for: expected)))
+      }
+      freeSpace.bytes += 1
+      orchestrator.begin(payload: payload)
+      try await orchestrator.waitUntilVerified { _ in }
+      XCTAssertEqual(try Data(contentsOf: payload.fileURL), payloadData)
+    }
+
+    func testSavedPartBytesIgnoreOtherFilesAndLinks() throws {
+      let (artifact, chunks) = try pinnedParts(Data("abcdefgh".utf8))
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "saved-parts-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: root) }
+      let first = root.appendingPathComponent(artifact.parts[0].fileName)
+      let second = root.appendingPathComponent(artifact.parts[1].fileName)
+      let unrelated = root.appendingPathComponent(".pending-old")
+      try chunks[1].write(to: unrelated)
+      try FileManager.default.createSymbolicLink(at: second, withDestinationURL: unrelated)
+      try chunks[0].dropLast().write(to: first)
+      XCTAssertEqual(PayloadPrefetchOrchestrator.savedPartBytes(for: artifact, in: root), 0)
+      try chunks[0].write(to: first)
+      XCTAssertEqual(PayloadPrefetchOrchestrator.savedPartBytes(for: artifact, in: root), 4)
+    }
+
     func testVerifiedPartsOutliveQuittingAndTheNextLaunchContinues() async throws {
       let (artifact, chunks) = try pinnedParts(Data("two-part payload bytes".utf8))
       let root = FileManager.default.temporaryDirectory.appendingPathComponent(

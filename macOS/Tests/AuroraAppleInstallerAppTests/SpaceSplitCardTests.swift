@@ -166,15 +166,12 @@
           macOSBytes: 256_000_000_000))
     }
 
-    private static func countCheckboxes(in view: NSView) -> Int {
-      var count = 0
-      if let button = view as? NSButton,
-        button.accessibilityRole() == .checkBox || button.cell?.accessibilityRole() == .checkBox
-      {
-        count += 1
-      }
-      for sub in view.subviews {
-        count += countCheckboxes(in: sub)
+    // SwiftUI can expose a checkbox as an accessibility element without
+    // putting an NSButton in the hosting view's subviews.
+    private static func countCheckboxes(in element: AnyObject) -> Int {
+      var count = element.accessibilityRole?() == .checkBox ? 1 : 0
+      for child in element.accessibilityChildren?() ?? [] {
+        count += countCheckboxes(in: child as AnyObject)
       }
       return count
     }
@@ -184,7 +181,7 @@
         contentRect: CGRect(x: 0, y: 0, width: 840, height: 680), styleMask: [.borderless],
         backing: .buffered, defer: false)
       window.isReleasedWhenClosed = false
-      let host = NSHostingView(rootView: content)
+      let host = NSHostingView(rootView: content.environment(\.accessibilityEnabled, true))
       host.sizingOptions = []
       host.frame = CGRect(x: 0, y: 0, width: 840, height: 680)
       window.contentView = host
@@ -200,7 +197,7 @@
     }
 
     func testSpacePageRendersNoConfirmationCheckboxesInEitherFlavour() {
-      // Prove the AppKit walker actually detects SwiftUI checkboxes.
+      // Prove the accessibility walker actually detects SwiftUI checkboxes.
       let controlCount = Self.hostAndCountCheckboxes(
         Toggle("Confirm", isOn: .constant(false))
           .toggleStyle(.checkbox)
