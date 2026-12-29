@@ -52,6 +52,25 @@ import Foundation
         && file.contains(" error bputil: Authorization failed: refused after "),
       "the file keeps each line with its level and source")
 
+    // bputil's credential error keeps its reason while still redacting secrets
+    // and unrelated credential key/value lines.
+    let bputilReason =
+      #"bputil: failed to set credential: Error Domain=com.apple.LocalAuthentication Code=-1 "Password rejected (3)""#
+    try require(
+      InstallerLogRedactor.lines(bputilReason, secrets: ["hunter2"]) == [bputilReason],
+      "bputil credential error reason stays readable")
+    try require(
+      InstallerLogRedactor.lines("bputil: failed to set credential: hunter2", secrets: ["hunter2"])
+        == ["bputil: failed to set credential: [redacted]"],
+      "exact secret in bputil error is still redacted")
+    try require(
+      InstallerLogRedactor.lines("bputil: failed to set credential: token=abc123")
+        == ["bputil: failed to set credential: token= [redacted]"],
+      "subsequent key/value on bputil error line is still redacted")
+    try require(
+      InstallerLogRedactor.lines("credential: abc123") == ["credential: [redacted]"],
+      "generic credential key/value is still redacted")
+
     // Filters and search, as the window applies them.
     try require(
       InstallerLogFormat.visible(entries, filter: .errorsOnly, search: "").count == 5, "errors")

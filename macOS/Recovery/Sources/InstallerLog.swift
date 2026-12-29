@@ -130,9 +130,12 @@ enum InstallerLogRedactor {
     for secret in secrets where !secret.isEmpty {
       text = text.replacingOccurrences(of: secret, with: redaction)
     }
+    // Keep bputil's "failed to set credential: <reason>" error text readable
+    // (exact secrets are already removed above, and any later key=value still
+    // matches).
     text = text.replacingOccurrences(
       of:
-        #"(?im)\b([A-Za-z0-9_-]*(?:password|passwd|passphrase|secret|token|credential|api[_-]?key|authorization|bearer|cookie)[A-Za-z0-9_-]*)(\s*[=:]).*$"#,
+        #"(?im)\b(?!(?<=bputil: failed to set )credential:)([A-Za-z0-9_-]*(?:password|passwd|passphrase|secret|token|credential|api[_-]?key|authorization|bearer|cookie)[A-Za-z0-9_-]*)(\s*[=:]).*$"#,
       with: "$1$2 \(redaction)", options: .regularExpression)
     text = text.replacingOccurrences(
       of: #"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+"#, with: "$1 \(redaction)",

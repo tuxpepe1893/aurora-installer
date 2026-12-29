@@ -42,6 +42,29 @@
       XCTAssertTrue(redacted.contains("machine owner password is invalid"))
     }
 
+    func testBputilCredentialErrorPreservesReasonWhileRedactingSecrets() {
+      let reason =
+        #"bputil: failed to set credential: Error Domain=com.apple.LocalAuthentication Code=-1 "Password rejected (3)""#
+      let raw = Data(
+        """
+        \(reason)
+        bputil: failed to set credential: correct horse
+        bputil: failed to set credential: token=secret-tok
+        credential: topsecret
+
+        """.utf8)
+      let redacted = EngineStandardErrorRedactor.redact(
+        raw, truncated: false, secrets: [password])
+      XCTAssertTrue(redacted.contains(reason), redacted)
+      XCTAssertTrue(redacted.contains("bputil: failed to set credential: [redacted]"), redacted)
+      XCTAssertTrue(
+        redacted.contains("bputil: failed to set credential: token= [redacted]"), redacted)
+      XCTAssertTrue(redacted.contains("credential: [redacted]"), redacted)
+      XCTAssertFalse(redacted.contains("correct horse"), redacted)
+      XCTAssertFalse(redacted.contains("secret-tok"), redacted)
+      XCTAssertFalse(redacted.contains("topsecret"), redacted)
+    }
+
     func testPasswordSplitByTerminalEscapesIsStillRemoved() {
       let raw = Data("x correct\u{1B}[0m horse y\n".utf8)
       let redacted = EngineStandardErrorRedactor.redact(

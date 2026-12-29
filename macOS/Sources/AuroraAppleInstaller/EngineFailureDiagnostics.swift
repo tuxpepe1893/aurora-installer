@@ -211,9 +211,12 @@
       // A credential-named key followed by `=` or `:` loses everything after
       // the separator to the end of the line, so multiword values
       // (`Authorization: Bearer x`) and escaped quotes cannot leave a tail.
+      // Preserve bputil's "failed to set credential: <reason>" error prefix so
+      // diagnostics keep the rejection reason; exact secrets are already
+      // removed above and any later key=value on the line still matches.
       text = text.replacingOccurrences(
         of:
-          #"(?im)\b([A-Za-z0-9_-]*(?:password|passwd|passphrase|secret|token|credential|api[_-]?key|authorization|bearer|cookie)[A-Za-z0-9_-]*)(\s*[=:]).*$"#,
+          #"(?im)\b(?!(?<=bputil: failed to set )credential:)([A-Za-z0-9_-]*(?:password|passwd|passphrase|secret|token|credential|api[_-]?key|authorization|bearer|cookie)[A-Za-z0-9_-]*)(\s*[=:]).*$"#,
         with: "$1$2 \(redaction)",
         options: .regularExpression
       )
