@@ -51,6 +51,19 @@ def image(path):
 
 
 class DeviceTests(unittest.TestCase):
+    def test_boot_notes_match_install_scope(self):
+        selection = {"board": "j313", "profile": "fedora-kde", "channel": "rc"}
+        air = media.boot_notes(selection).decode("ascii")
+        self.assertIn("J313 / fedora-kde / rc", air)
+        self.assertIn("run aurora_usb", air)
+        self.assertIn("32 GiB", air)
+        self.assertIn("Enter alone cancels", air)
+        self.assertNotIn("\n", air.replace("\r\n", ""))
+        other = media.boot_notes(dict(selection, board="j715")).decode("ascii")
+        self.assertIn("verification only", other)
+        self.assertNotIn("INSTALL", other)
+        self.assertNotIn("grubaa64.efi", other)
+
     def test_protected_targets(self):
         flash._guard(rows(), NAME, SIZE, set())
         for idx, change in ((0, {"path": "/dev/nvme0n1"}), (0, {"tran": "nvme"}), (0, {"rm": False}),
@@ -106,7 +119,15 @@ class FileTests(unittest.TestCase):
                     disk = base / f"disk-{extra}"
                     with disk.open("x+b") as out:
                         out.truncate(SIZE + extra)
-                        actual = flash._transfer(source, out.fileno(), SIZE + extra, lambda: None, lambda: None)
+                        progress = Mock()
+                        actual = flash._transfer(source, out.fileno(), SIZE + extra, lambda: None,
+                                                 lambda: None, progress)
+                        total = SIZE + min(extra, flash.BACKUP)
+                        events = [call.args for call in progress.call_args_list]
+                        completions = [step for step, done, length in events if done == length]
+                        self.assertEqual(completions, ["Writing", "Reading back"])
+                        self.assertEqual(events[-1], ("Reading back", total, total))
+                        self.assertTrue(all(0 < done <= length == total for _, done, length in events))
                         self.assertEqual(len(actual), 64)
                         if not extra:
                             self.assertEqual(actual, expected)

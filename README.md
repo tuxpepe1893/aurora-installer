@@ -10,7 +10,7 @@ The app and privileged helper use a built-in Swift engine for disk planning, par
 
 ## Experimental Linux installer and USB creator
 
-[Linux preview](tools/linux-installer/README.md) is an early, separate prototype for making USB media on Linux and installing Aurora Fedora Remix alongside an existing Linux system. It requires an Apple-authorized boot path on the target. Start with the read-only preview. Disk writes are for disposable lab systems only.
+The [Linux USB creator](tools/linux-installer/README.md) has two experimental paths. On an M1 MacBook Air with working paired Aurora Recovery, the [Apple Startup Options installer](tools/linux-installer/PICKER.md) can check the Mac and review a **destructive replacement** of Linux with Aurora Fedora Remix KDE. The separate EFI installer can add a second Linux system in unused space. Both depend on an existing Apple-authorized startup. Start with the read-only checks. Disk writes are for disposable lab systems only.
 
 ## Screenshots
 

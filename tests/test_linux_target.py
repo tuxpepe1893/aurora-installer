@@ -195,6 +195,16 @@ class TargetTests(unittest.TestCase):
 
 
 class LinuxMenuTests(unittest.TestCase):
+    def test_export_kernel_choices_are_exclusive(self):
+        parser = cli.arguments()
+        command = ["export-runtime", "--output", "runtime.zip", "--kernel-dir", "kit/7.4.0-aurora27"]
+        args = parser.parse_args(command)
+        with patch.object(live, "export_runtime", return_value=MANIFEST) as export:
+            self.assertEqual(cli.execute(args), {"runtime_sha256": MANIFEST})
+            export.assert_called_once_with(Path("runtime.zip"), None, Path("kit/7.4.0-aurora27"))
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parser.parse_args(command + ["--kernel-release", "7.4.0-aurora28"])
+
     def menu(self, board, inputs):
         with patch.object(cli, "host_board", return_value=board), patch("builtins.input", side_effect=inputs):
             with contextlib.redirect_stdout(io.StringIO()):
@@ -216,6 +226,16 @@ class LinuxMenuTests(unittest.TestCase):
         self.assertEqual((args.action, args.profile, args.model), ("build", "fedora-kde", "j313"))
         self.assertEqual(args.runtime_sha256, MANIFEST)
         self.assertIsNone(self.menu(None, ["1", "1", "1", "2", ""]))
+
+    def test_picker_is_explicit_and_j313_kde_only(self):
+        choices = ["1", "1", "1", "3", "reset.img", "runtime.zip", MANIFEST]
+        for board in (None, "j715", "j313"):
+            self.assertIsNone(self.menu(board, choices + [""]))
+            args = cli.arguments().parse_args(self.menu(board, choices + ["BUILD"]))
+            self.assertEqual((args.action, str(args.output), str(args.runtime), args.runtime_sha256),
+                             ("picker-build", "reset.img", "runtime.zip", MANIFEST))
+        self.assertIsNone(self.menu(None, ["1", "2", "1", "3", ""]))
+        self.assertIsNone(self.menu(None, ["1", "1", "2", "3", ""]))
 
     def test_apple_linux_creator_can_use_a_trusted_runtime(self):
         answers = ["1", "1", "1", "2", "installer.img"]

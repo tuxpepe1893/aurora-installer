@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 The Aurora Silicon Contributors
 """Opt-in ARM64 Fedora deployment. See linux_installer_guest/README.md."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
 import re
@@ -44,6 +44,23 @@ def pin(value):
 
 
 class HarnessTests(unittest.TestCase):
+    def test_efi_handoff_never_injects_a_kernel_or_mounts_the_installer(self):
+        with (tempfile.TemporaryDirectory() as folder, patch.object(drive, "DISK", Path(folder) / "target"),
+              patch.object(drive, "model", create=True) as model,
+              patch.object(drive, "firmware", return_value=["-drive", "if=pflash"]),
+              patch.object(drive, "handoff", return_value=["-dtb", "test.dtb"]) as handoff):
+            drive.DISK.touch()
+            model.uid.return_value = "synthetic"
+            case = {"picker": True, "rekey": False, "facts": {"primary": "synthetic"}}
+            args = drive.installed_efi(case)
+            handoff.assert_called_once()
+            self.assertIn("if=pflash", args)
+            self.assertTrue(any("drive=target," in a and "bootindex=1" in a for a in args))
+            self.assertFalse(set(args) & {"-kernel", "-initrd", "-append"})
+            self.assertFalse(any("drive=installer" in a for a in args))
+            with self.assertRaises(AssertionError):
+                drive.installed_efi(dict(case, picker=False))
+
     @unittest.skipUnless(hasattr(os, "O_PATH"), "Linux file descriptor binding")
     def test_files_only(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -77,6 +94,28 @@ class HarnessTests(unittest.TestCase):
         self.assertFalse(wizard.completed(deferred))
         self.assertTrue(wizard.completed(deferred + b"rebuilt the initrd with this installation's IDs"))
 
+    def test_welcome_needs_the_complete_branded_screen(self):
+        frame = b"P6\n1280 800\n255\n" + bytes(1280 * 800 * 3)
+        captions = [b"Welcome to Plasma Desktop", b"Begin Setup", b"Aurora Fedora Remix"]
+        with patch.object(wizard, "_caption", side_effect=captions):
+            self.assertFalse(wizard.welcome(frame[:-1]))
+            self.assertFalse(wizard.welcome(frame.replace(b"1280 800", b"800 1280", 1)))
+            self.assertTrue(wizard.welcome(frame))
+        for i in range(3):
+            with patch.object(wizard, "_caption", side_effect=captions[:i] + [b""]):
+                self.assertFalse(wizard.welcome(frame))
+
+    def test_no_desktop_capture_before_verified_graphical_setup(self):
+        screen = wizard.Plasma(None)
+        ready = (b"conversion finished\nfirst-boot mode: account\n"
+                 b"Finished plasma-setup.service\n")
+        with patch.object(wizard, "_request") as request:
+            self.assertFalse(screen.exercise("firstboot", ready, None))
+            self.assertFalse(screen.exercise("firstboot", wizard.PRIMARY + b"conversion finished", None))
+            with self.assertRaises(RuntimeError):
+                screen.exercise("firstboot", wizard.PRIMARY + ready.replace(b"account", b"text"), None)
+            request.assert_not_called()
+
     def test_no_input_at_login(self):
         setup = wizard.Wizard(None, False)
         for activity in (b"login:", b"Switching root.", b"first-boot mode: text"):
@@ -108,12 +147,49 @@ class HarnessTests(unittest.TestCase):
         self.assertFalse(drive.booted(second, True))
         self.assertTrue(drive.booted(first + second, True))
         self.assertTrue(drive.booted(second, False))
+        primary = second.replace(b"Aurora secondary boot verified", wizard.PRIMARY)
+        self.assertTrue(drive.booted(first + primary, True, primary=True))
+        self.assertFalse(drive.booted(first + primary, True))
+        self.assertFalse(drive.booted(first + second, True, primary=True))
+        self.assertFalse(drive.booted(first + second + primary, True, primary=True))
         with self.assertRaises(RuntimeError):
             drive.booted(first + second, False)
 
 
 @unittest.skipUnless(os.environ.get("AURORA_DEPLOY_QEMU") == "1", "opt-in Fedora ARM64 deployment")
 class DeployGuestTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("AURORA_DEPLOY_PICKER"), "opt-in Recovery replay files")
+    def test_picker(self):
+        self.exercise("picker")
+
+    @unittest.skipUnless(os.environ.get("AURORA_DEPLOY_PICKER")
+                         and os.environ.get("AURORA_DEPLOY_REKEY_QEMU") == "1",
+                         "opt-in Recovery replay and rekey")
+    def test_picker_rekey(self):
+        self.exercise("picker_rekey")
+
+    @unittest.skipUnless(os.environ.get("AURORA_DEPLOY_PICKER")
+                         and os.environ.get("AURORA_DEPLOY_SIGNING_QEMU") == "1",
+                         "opt-in disposable signing rehearsal in RAM")
+    def test_picker_signing(self):
+        self.exercise("picker_signing")
+
+    @unittest.skipUnless(os.environ.get("AURORA_DEPLOY_PICKER")
+                         and os.environ.get("AURORA_DEPLOY_EFI_QEMU") == "1",
+                         "opt-in boot of the installed EFI loader with EDK2")
+    def test_picker_efi(self):
+        self.exercise("picker_efi")
+
+    @unittest.skipUnless(os.environ.get("AURORA_DEPLOY_PICKER")
+                         and os.environ.get("AURORA_DEPLOY_DESKTOP_QEMU") == "1",
+                         "opt-in rendered KDE welcome screen")
+    def test_picker_desktop(self):
+        self.exercise("picker_desktop")
+
+    @unittest.skipUnless(os.environ.get("AURORA_DEPLOY_IMAGE_SHA256"), "opt-in pinned USB boot")
+    def test_usb(self):
+        self.exercise("usb")
+
     def test_direct(self):
         self.exercise("direct")
 
@@ -131,9 +207,8 @@ class DeployGuestTests(unittest.TestCase):
         self.assertTrue(scratch.is_dir())
         self.assertEqual(scratch.stat().st_uid, os.geteuid())
         self.assertFalse(scratch.stat().st_mode & 0o077, "use a private scratch directory")
-        self.assertGreater(shutil.disk_usage(scratch).free, 30 << 30, "need 30 GiB in scratch")
-        manifest_pin = pin(os.environ["AURORA_DEPLOY_MANIFEST_SHA256"])
-        runtime_pin = pin(os.environ["AURORA_DEPLOY_RUNTIME_SHA256"])
+        if mode != "usb":
+            self.assertGreater(shutil.disk_usage(scratch).free, 30 << 30, "need 30 GiB in scratch")
         # A new mount, network, user and PID namespace for each case. No host
         # disk nodes, system configuration, home directory or network mounts.
         command = ["/usr/bin/bwrap", "--die-with-parent", "--unshare-all", "--new-session",
@@ -151,16 +226,32 @@ class DeployGuestTests(unittest.TestCase):
         if (os.uname().machine == "aarch64" and os.access("/dev/kvm", os.R_OK | os.W_OK)
                 and os.environ.get("AURORA_DEPLOY_TCG") != "1"):
             command.extend(["--dev-bind", "/dev/kvm", "/dev/kvm"])
-        with (regular(os.environ["AURORA_DEPLOY_IMAGE"]) as media,
-              regular(os.environ["AURORA_DEPLOY_RUNTIME"]) as runtime,
-              tempfile.TemporaryDirectory(dir=scratch) as work):
-            command.extend(["--ro-bind", ROOT, "/src", "--dir", "/in",
-                            "--ro-bind-fd", str(media), "/in/media.img",
-                            "--ro-bind-fd", str(runtime), "/in/runtime.zip",
-                            "--bind", work, "/lab", "--chdir", "/lab",
+        with ExitStack() as stack:
+            work = stack.enter_context(tempfile.TemporaryDirectory(dir=scratch))
+            files = []
+            command.extend(["--ro-bind", ROOT, "/src", "--dir", "/in"])
+
+            def bind(path, name):
+                fd = stack.enter_context(regular(path))
+                files.append(fd)
+                command.extend(["--ro-bind-fd", str(fd), "/in/" + name])
+
+            picker = mode in drive.PICKER_CASES
+            if picker:
+                for name in ("esp.img", "boot.img", "root.img", "marker.cpio"):
+                    bind(Path(os.environ["AURORA_DEPLOY_PICKER"]) / name, name)
+            else:
+                bind(os.environ["AURORA_DEPLOY_IMAGE"], "media.img")
+            if mode == "usb":
+                pins = [pin(os.environ["AURORA_DEPLOY_IMAGE_SHA256"])]
+            else:
+                runtime = pin(os.environ["AURORA_DEPLOY_RUNTIME_SHA256"])
+                bind(os.environ["AURORA_DEPLOY_RUNTIME"], "runtime.zip")
+                pins = ["" if picker else pin(os.environ["AURORA_DEPLOY_MANIFEST_SHA256"]), runtime]
+            command.extend(["--bind", work, "/lab", "--chdir", "/lab",
                             "/usr/bin/python3", "-IB", "/src/tests/linux_installer_guest/drive.py",
-                            mode, manifest_pin, runtime_pin])
-            result = subprocess.run(command, stdin=subprocess.DEVNULL, pass_fds=(media, runtime))
+                            mode, *pins])
+            result = subprocess.run(command, stdin=subprocess.DEVNULL, pass_fds=files)
             self.assertEqual(result.returncode, 0, "isolated deployment failed")
 
 

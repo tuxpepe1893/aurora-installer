@@ -1,5 +1,14 @@
 # Make Aurora USB media on Linux
 
+**Choose how you want the Mac to start the installer before creating media.** Both paths are experimental and require working internal Apple startup and recovery volumes.
+
+| Goal | Image to build | What happens on the Mac |
+| --- | --- | --- |
+| Replace Aurora or Omarchy on an M1 MacBook Air with Fedora KDE | [Apple Startup Options and paired Recovery](PICKER.md) with `picker-build` | Hold power, choose **Install Aurora Fedora**, then **Check Only**. A separate destructive review allows reuse of the existing Linux partitions without free space between partitions. |
+| Add another Linux installation using a boot manager | EFI media with `build` as described below | Start the existing U-Boot volume and load the USB. Installation needs an unused gap. |
+
+## EFI media and side-by-side installation
+
 **Very early work in progress. Use disposable test systems only.** This experiment is for an Apple silicon Mac that already starts Linux through an Apple-authorized U-Boot installation. A Linux PC can prepare the USB. The target can start it without a working desktop if its existing startup chain still accepts the EFI image. The Mac's internal Apple startup volumes and authorization must still work.
 
 The USB contains an unsigned ARM64 unified kernel image. It cannot initialize a blank Mac from Apple Startup Options. Keep security enforcement enabled where it is already configured. Such a Mac is outside this installation test. The [native macOS installer](../../README.md) remains the supported starting point. This experiment leaves [macOS removal](https://github.com/aurora-silicon/aurora-installer/issues/423) disabled.
@@ -34,6 +43,37 @@ On a trusted ARM64 Fedora Aurora builder with the selected kernel, its modules, 
 ```sh
 ./aurora-linux export-runtime --output "$HOME/aurora-runtime.zip"
 ```
+
+### Use a packaged kernel without changing the builder's boot files
+
+If the running system uses a board-specific trial kernel, export the runtime with the generic Aurora kernel and matching modules. The [Fedora kernel package](https://github.com/aurora-silicon/fedora-aurora/blob/main/packages/kernel-aurora/kernel-aurora.spec) uses a shared release name such as `7.4.0-aurora27`. Older `.aurora.aarch64` releases are also recognized.
+
+On Fedora Aurora ARM64 with the trusted Aurora repository and signing key already installed, download both RPMs into a new private directory. Check the signatures against the Aurora key before extracting anything. Reject an unsigned package, missing key or failed verification.
+
+```bash
+(
+  set -euo pipefail
+  umask 077
+  kit=$(mktemp -d "$HOME/aurora-kernel.XXXXXXXX")
+  key=$(gpg --batch --with-colons --show-keys /etc/pki/rpm-gpg/RPM-GPG-KEY-aurora |
+    awk -F: '$1 == "fpr" {print tolower($10)}')
+  [[ "$key" =~ ^[0-9a-f]{40}$ ]]
+  dnf download --repo=aurora --destdir="$kit" kernel-aurora-core kernel-aurora-modules-extra
+  for package in "$kit"/*.rpm; do
+    report=$(LC_ALL=C rpmkeys --checksig --verbose "$package")
+    printf '%s\n' "$report"
+    grep -Fq "signature, key fingerprint: $key: OK" <<< "$report"
+    (cd "$kit" && rpm2cpio "$package" | cpio -idm --no-absolute-filenames './usr/lib/modules/*')
+  done
+  kernels=("$kit"/usr/lib/modules/*)
+  (( ${#kernels[@]} == 1 ))
+  ./aurora-linux export-runtime --kernel-dir "${kernels[0]}" --output "$HOME/aurora-runtime.zip"
+)
+```
+
+The export uses the same directory for `vmlinuz` and the module dependency tree. It checks the ARM64 EFI header and kernel release. These checks do not authenticate the package. Keep the returned runtime digest separately.
+
+### Create the image
 
 On the creator, put the runtime in the indicated location and set `RUNTIME_SHA` to the digest from the trusted builder. Never accept a replacement digest from an untrusted download. The creator checks the archive and digest before downloading Fedora and verifies a private copy again before extracting it.
 
@@ -82,6 +122,23 @@ sudo ./aurora-linux flash-plan --image "$HOME/aurora-j313.img" \
 ```
 
 `flash-plan` reviews only. **The separate privileged `flash` command destroys the destination partition table and data.** It requires the same arguments, the reviewed `--plan-sha256` value and local typed confirmation. It checks the device again, handles the backup GPT on larger media and verifies the write. This is not a secure erase. Stop if the identity changes or validation fails.
+
+After reviewing the device, set `PLAN_SHA` to the returned `plan_sha256` and run the following command in a terminal.
+
+```sh
+sudo ./aurora-linux flash --image "$HOME/aurora-j313.img" \
+  --image-sha256 "$IMAGE_SHA" --device "$DISPOSABLE_USB" --plan-sha256 "$PLAN_SHA"
+```
+
+Wait for `verified` to be true before removing the drive. On a larger stick the protective MBR and both GPT headers change. The returned `written_sha256` covers all written bytes including the relocated backup GPT and can differ from `image_sha256`. Unwritten space is excluded.
+
+## Start the USB on a J313 M1 MacBook Air
+
+The FAT partition also carries `README.TXT`. Connect AC power and use a direct USB adapter with no other USB storage attached. Start the normal Linux startup volume and interrupt U-Boot with the built-in keyboard. At the [Aurora U-Boot prompt](https://github.com/aurora-silicon/u-boot/blob/main/doc/board/apple/m1.rst#boot-command), enter `run aurora_usb`. The firmware loads `/EFI/BOOT/BOOTAA64.EFI` from the stick. If the command is unavailable or the current policy refuses the image, stop and keep the existing startup configuration.
+
+The live environment mounts the data partition read-only and verifies the release before looking for a target. On another board, including the generic ARM64 virtual machine, it exits without offering disk changes. The J313 needs an unambiguous firmware handoff from an existing non-enforcing Aurora U-Boot setup, no running boot trial, a supported primary Linux layout and both Recovery paths. On this path the installer takes the target's own `vendorfw/firmware.cpio` from its primary EFI partition. A generic U-Boot installation can lack the required handoff.
+
+For a boot check, wait for `Offline media verified for j313 / fedora-kde.` and the Fedora size prompt. Press Enter without a size to cancel, then type `poweroff`. For an installation, keep AC connected and charge to at least 30%. Enter a size to review the plan. Only the matching `INSTALL` confirmation starts the write. After success, type `poweroff`, disconnect the USB, then select the new ESP's `/EFI/fedora/grubaa64.efi` through your boot manager. The original OS stays the default.
 
 ## Review the target
 

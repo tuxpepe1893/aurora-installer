@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 The Aurora Silicon Contributors
-"""Drive the ordinary Aurora text wizard on one private guest's virtual keyboard."""
+"""Check Plasma welcome or drive the text wizard inside one disposable guest."""
 import json
+import os
+from pathlib import Path
 import re
 import secrets
 import socket
@@ -9,22 +11,76 @@ import subprocess
 import time
 
 
-def press(path, *keys, hold=40):
-    """QEMU's send-key reaches tty1. Never forward host keyboard events."""
+def _request(path, action, params):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as monitor:
         monitor.settimeout(10)
         monitor.connect(str(path))
         with monitor.makefile("rwb", buffering=0) as stream:
             assert "QMP" in json.loads(stream.readline())
-            events = [{"type": "qcode", "data": key} for key in keys]
-            for name, args in (("qmp_capabilities", {}), ("send-key", {"keys": events, "hold-time": hold})):
+            for name, args in (("qmp_capabilities", {}), (action, params)):
                 monitor.sendall(json.dumps({"execute": name, "arguments": args}).encode() + b"\n")
                 while True:
                     response = json.loads(stream.readline())
                     if "return" in response:
                         break
                     if "error" in response:
-                        raise RuntimeError("virtual keyboard failed")
+                        raise RuntimeError("guest monitor command failed")
+
+
+def press(path, *keys, hold=40):
+    """QEMU's send-key reaches tty1. Never forward host keyboard events."""
+    events = [{"type": "qcode", "data": key} for key in keys]
+    _request(path, "send-key", {"keys": events, "hold-time": hold})
+
+
+def _caption(pixels, x, y, width, height):
+    """Extract white lettering from the fixed 1280x800 Fedora KDE welcome page."""
+    data = bytearray(f"P5\n{width * 3} {height * 3}\n255\n".encode())
+    for row in range(y, y + height):
+        line = bytearray()
+        for col in range(x, x + width):
+            offset = (row * 1280 + col) * 3
+            line.extend((b"\0" if min(pixels[offset:offset + 3]) > 230 else b"\xff") * 3)
+        data.extend(line * 3)
+    result = subprocess.run(["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "6"],
+                            input=data, capture_output=True, check=True, timeout=15,
+                            env=dict(os.environ, OMP_THREAD_LIMIT="1"))
+    return b" ".join(result.stdout.split())
+
+
+def welcome(frame):
+    header = b"P6\n1280 800\n255\n"
+    if not frame.startswith(header) or len(frame) != len(header) + 1280 * 800 * 3:
+        return False
+    pixels = frame[len(header):]
+    return (b"Welcome to Plasma Desktop" in _caption(pixels, 480, 295, 320, 80)
+            and b"Begin Setup" in _caption(pixels, 565, 369, 150, 50)
+            and b"Aurora Fedora Remix" in _caption(pixels, 518, 730, 244, 48))
+
+
+class Plasma:
+    """Only observe the initial guest screen. Never type or export a frame."""
+    def __init__(self, qmp):
+        self.qmp = qmp
+        self.next_check = 0
+
+    def exercise(self, stage, log, proc):
+        assert stage == "firstboot"
+        if not bound(log, True) or b"conversion finished" not in log:
+            return False
+        if b"first-boot mode: text" in log:
+            raise RuntimeError("expected graphical setup")
+        if b"first-boot mode: account" not in log or b"Finished plasma-setup.service" not in log:
+            return False
+        if time.monotonic() < self.next_check:
+            return False
+        self.next_check = time.monotonic() + 5
+        frame = Path("/tmp/welcome.ppm")
+        try:
+            _request(self.qmp, "screendump", {"filename": str(frame)})
+            return frame.stat().st_size < 4 << 20 and welcome(frame.read_bytes())
+        finally:
+            frame.unlink(missing_ok=True)
 
 
 def completed(log):
@@ -39,9 +95,19 @@ def completed(log):
     return True
 
 
+PRIMARY = b"aurora.picker_fixture=dec01222-abcd-4fff-beef-000000000006"
+
+
+def bound(log, primary):
+    if primary:
+        return PRIMARY in log and b"Aurora secondary boot verified" not in log
+    return b"Aurora secondary boot verified" in log and PRIMARY not in log
+
+
 class Wizard:
     """A single throwaway guest, without a password argument or persisted state."""
-    def __init__(self, qmp, slow):
+    def __init__(self, qmp, slow, primary=False):
+        self.primary = primary
         self.qmp = qmp
         self.delay = 20 if slow else 5
         self.user = "test" + secrets.token_hex(4)
@@ -59,7 +125,7 @@ class Wizard:
         press(self.qmp, "ret")
 
     def exercise(self, stage, log, proc):
-        if b"Aurora secondary boot verified" not in log:
+        if not bound(log, self.primary):
             return False
         if stage == "firstboot" and b"conversion finished" not in log:
             return False

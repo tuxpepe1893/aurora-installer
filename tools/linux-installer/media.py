@@ -23,6 +23,9 @@ VENDOR = ("vendorfw/firmware.cpio", "vendorfw/firmware.tar", "vendorfw/manifest.
           "vendorfw/u-boot/asmedia/asm2214a-apple.bin")
 ESP = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
 LINUX = "0fc63daf-8483-4772-8e79-3d69d8477de4"
+PICKER_TYPE = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"
+PICKER_NAME = "Install Aurora Fedora"
+PICKER_LABEL = "AURORA_KDE"
 CHUNK = 4 * MIB
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C",
        "MTOOLSRC": "/dev/null", "HOME": "/nonexistent"}
@@ -145,6 +148,43 @@ def layout(fat, data, partuuid):
             f'uuid={partuuid}, name="AURORA_MEDIA"\n').encode()
 
 
+def boot_notes(doc):
+    """Plain text for the FAT partition. No host paths, identifiers or credentials."""
+    lines = [
+        f"Aurora Linux installer   {doc['board'].upper()} / {doc['profile']} / {doc['channel']}",
+        "",
+        "Use an existing Apple-authorized Linux startup with compatible U-Boot.",
+        "This unsigned installer cannot start directly from Apple Startup Options.",
+        "Keep your current boot security settings and both Apple Recovery paths.",
+        "Verify backups and independent Recovery access before changing storage.",
+        "",
+        "1. Connect AC power. Disconnect other USB drives. Use a direct USB adapter.",
+        "2. Start your normal Linux startup volume and interrupt U-Boot with a key.",
+        "3. At a compatible Aurora U-Boot prompt, enter: run aurora_usb",
+        "   The removable EFI loader is /EFI/BOOT/BOOTAA64.EFI.",
+        "4. Wait for offline verification. The installer checks the Mac and disk.",
+    ]
+    if doc["board"] == "j313":
+        lines.extend([
+            "",
+            "M1 MacBook Air only. This adds Fedora alongside Linux.",
+            "It requires an existing primary ESP, Boot, Root and at least 32 GiB",
+            "of unallocated space immediately before System Recovery.",
+            "Free space inside a filesystem does not count. No automatic shrink.",
+            "Enter a size in GiB to review. Enter alone cancels. Check the plan.",
+            "Only a matching typed INSTALL confirmation permits disk writes.",
+            "",
+            "After success, power off and disconnect the USB. The original OS",
+            "stays the default. Use your boot manager to select the new Fedora",
+            "ESP's /EFI/fedora/grubaa64.efi. The new ESP includes the entry in",
+            "aurora/secondary-limine.conf for Limine or secondary-grub.cfg for GRUB.",
+            "Complete first boot and save the disk recovery key privately.",
+        ])
+    else:
+        lines.append("This target supports media verification only. No install is offered.")
+    return ("\r\n".join(lines) + "\r\n").encode("ascii")
+
+
 def create_image(output, source, expected, kernel_release=None, runtime=None, runtime_sha256=None):
     import live
     import recovery
@@ -172,6 +212,11 @@ def create_image(output, source, expected, kernel_release=None, runtime=None, ru
         run("mkfs.fat", "-F", "32", "-n", "AURORA_EFI", fat)
         run("mmd", "-i", fat, "::/EFI", "::/EFI/BOOT")
         run("mcopy", "-i", fat, uki, "::/EFI/BOOT/BOOTAA64.EFI")
+        notes = work / "README.TXT"
+        notes.write_bytes(boot_notes(doc))
+        run("mcopy", "-i", fat, notes, "::/README.TXT")
+        require(run("mcopy", "-i", fat, "::/README.TXT", "-") == notes.read_bytes(),
+                "USB startup instructions did not verify")
         verifier_file = work / "check-recovery.sh"
         verifier_file.write_bytes(verifier)
         run("mcopy", "-i", fat, verifier_file, "::/check-recovery.sh")

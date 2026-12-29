@@ -64,6 +64,9 @@ def _table(fd, size):
 def _image_layout(fd, size):
     mbr, table = _table(fd, size)
     a, b = map(wd.entry_info, table["entries"][:2])
+    if a["name"] == media.PICKER_NAME:
+        _picker_layout(fd, size, table, a)
+        return mbr, table
     require(not any(table["primary"]["array"][256:]) and a["name"] == "AURORA_EFI"
             and a["type"].lower() == media.ESP and b["name"] == "AURORA_MEDIA"
             and b["type"].lower() == media.LINUX and a["first"] == 2048
@@ -78,6 +81,32 @@ def _image_layout(fd, size):
             and fat[71:82].rstrip() == b"AURORA_EFI" and ext[56:58] == b"\x53\xef"
             and ext[120:136].rstrip(b"\0") == b"AURORA_MEDIA", "unexpected installer filesystems")
     return mbr, table
+
+
+def _picker_layout(fd, size, table, part):
+    """Startup Options needs a normal, visible FAT32 volume, with no bootable EFI partition."""
+    sectors = part["last"] - part["first"] + 1
+    require(not any(table["primary"]["array"][128:]) and part["attrs"] == 0
+            and part["type"].lower() == media.PICKER_TYPE and part["first"] == 2048
+            and sectors * SECTOR + 2 * MIB == size and 128 * MIB <= sectors * SECTOR <= 24 * GIB
+            and catalog.canonical_uuid(part["uuid"].lower()), "incorrect picker USB geometry")
+    fat = _read(fd, MIB, SECTOR)
+    require(fat[510:] == b"\x55\xaa" and fat[82:90] == b"FAT32   "
+            and fat[71:82].rstrip() == media.PICKER_LABEL.encode("ascii")
+            and struct.unpack_from("<H", fat, 11)[0] == SECTOR
+            and struct.unpack_from("<II", fat, 28) == (2048, sectors)
+            and fat[16] == 2 and fat[13] in (1, 2, 4, 8, 16, 32, 64, 128)
+            and struct.unpack_from("<I", fat, 44)[0] == 2
+            and struct.unpack_from("<H", fat, 50)[0] == 6
+            and fat == _read(fd, MIB + 6 * SECTOR, SECTOR), "unexpected picker FAT32 volume")
+    reserved = struct.unpack_from("<H", fat, 14)[0]
+    table_size = struct.unpack_from("<I", fat, 36)[0]
+    root = reserved + 2 * table_size
+    require(reserved >= 8 and table_size > 0 and root + 8 <= sectors,
+            "invalid picker directory location")
+    records = _read(fd, MIB + root * SECTOR, 4096)
+    require(b"IAPHYS~1   " in records and b"INSTAL~1APP" in records and b"IMAGES     " in records,
+            "missing picker marker, application or payload directory")
 
 
 @contextlib.contextmanager
@@ -125,11 +154,13 @@ def _metadata(source, capacity):
     return prefix, tail
 
 
-def _transfer(source, fd, size, check, flush):
+def _transfer(source, fd, size, check, flush, progress=None):
     """Verify every source chunk again before writing and all adjusted bytes afterwards."""
     prefix, tail = _metadata(source, size)
     require(os.fstat(source["fd"]).st_ctime_ns == source["ctime"], "source changed before writing")
     expected = hashlib.sha256()
+    stop = min(source["size"], size - BACKUP)
+    total = stop + BACKUP
     for pos, want in zip(range(0, source["size"], CHUNK), source["chunks"], strict=True):
         data = _read(source["fd"], pos, min(CHUNK, source["size"] - pos))
         require(_digest(data) == want, "source image changed during transfer")
@@ -141,16 +172,22 @@ def _transfer(source, fd, size, check, flush):
         check()
         require(os.pwrite(fd, data, pos) == len(data), "short USB write")
         expected.update(data)
+        if progress:
+            progress("Writing", pos + len(data), total)
     check()
     require(os.pwrite(fd, tail, size - BACKUP) == len(tail), "short backup GPT write")
     expected.update(tail)
     os.fsync(fd)
     flush()
+    if progress:
+        progress("Writing", total, total)
     digest = hashlib.sha256()
-    stop = min(source["size"], size - BACKUP)
     for pos in range(0, stop, CHUNK):
         check()
-        digest.update(_read(fd, pos, min(CHUNK, stop - pos)))
+        data = _read(fd, pos, min(CHUNK, stop - pos))
+        digest.update(data)
+        if progress:
+            progress("Reading back", pos + len(data), total)
     digest.update(_read(fd, size - BACKUP, BACKUP))
     require(digest.digest() == expected.digest(), "full USB digest readback failed")
     mbr, table = _table(fd, size)
@@ -158,6 +195,8 @@ def _transfer(source, fd, size, check, flush):
             and table["entries"] == source["table"]["entries"]
             and table["backup"]["raw"] == tail[-SECTOR:], "relocated USB GPT did not verify")
     check()
+    if progress:
+        progress("Reading back", total, total)
     return digest.hexdigest()
 
 
@@ -280,9 +319,18 @@ def write(image, device, image_sha256, plan_sha256):
                     and not any(fcntl.ioctl(fd, BLKROGET, bytes(4)))
                     and _probe(path, source["size"]) == desc,
                     "USB geometry or inventory changed while waiting for confirmation")
+            last = None
+
+            def progress(stage, done, total):
+                nonlocal last
+                value = (stage, done * 20 // total)
+                if value != last:
+                    print(f"{stage} USB image {value[1] * 5}%", file=sys.stderr, flush=True)
+                    last = value
+
             try:
                 measured = _transfer(source, fd, desc["size"], check,
-                                     lambda: fcntl.ioctl(fd, BLKFLSBUF))
+                                     lambda: fcntl.ioctl(fd, BLKFLSBUF), progress)
                 fcntl.ioctl(fd, BLKRRPART)
                 check()
             except BaseException:

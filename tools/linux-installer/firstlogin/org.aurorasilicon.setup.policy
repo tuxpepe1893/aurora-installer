@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<policyconfig>
+  <action id="org.aurorasilicon.setup.check">
+    <description>Check Aurora disk protection</description>
+    <message>Authenticate to check the installed system's disk encryption and startup status.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/aurora/check-protection</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">check</annotate>
+  </action>
+  <action id="org.aurorasilicon.setup.audit">
+    <description>Prepare owner-signed Aurora startup files</description>
+    <message>Authenticate to generate local signing keys and prepare a startup audit on the encrypted disk. This will not enable enforcement or change Apple boot policy.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/aurora/check-protection</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">audit</annotate>
+  </action>
+</policyconfig>

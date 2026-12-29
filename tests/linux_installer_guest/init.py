@@ -34,7 +34,7 @@ def ram():
         run("mount", "-t", fs, "-o", opts, fs, path)
     command = Path("/proc/cmdline").read_text().split()
     stage, = (arg.split("=")[1] for arg in command if arg.startswith("aurora_guest_deploy="))
-    assert stage in ("direct", "interrupted", "resume", "evidence")
+    assert stage in ("direct", "interrupted", "resume", "evidence", "seed", "signing")
     assert not any(p.name != "lo" for p in Path("/sys/class/net").iterdir())
     assert b"linux,dummy-virt" in Path("/sys/firmware/devicetree/base/compatible").read_bytes()
     for name in ("pts", "mapper", "shm"):
@@ -46,17 +46,18 @@ def ram():
     case = json.loads(Path("/case.json").read_bytes())
     for name in case["drivers"]:
         subprocess.run(["modprobe", "-q", name], stdin=subprocess.DEVNULL, timeout=15)
-    readonly = stage == "evidence"
+    readonly = stage in ("evidence", "signing")
+    single = readonly or stage == "seed"
     for _ in range(60):
-        if Path("/dev/vda7").exists() and (readonly or Path("/dev/vdb2").exists()):
+        if Path("/dev/vda7").exists() and (single or Path("/dev/vdb2").exists()):
             break
         time.sleep(.1)
     disks = {p.name for p in Path("/sys/block").iterdir() if not p.name.startswith(("ram", "loop"))}
-    assert disks == ({"vda"} if readonly else {"vda", "vdb"})
+    assert disks == ({"vda"} if single else {"vda", "vdb"})
     assert Path("/sys/block/vda/serial").read_text().strip() == "AURORA-KDE-TEST-A"
     assert Path("/sys/block/vda/ro").read_text().strip() == str(int(readonly))
     assert Path("/sys/block/vda/queue/logical_block_size").read_text().strip() == "4096"
-    if not readonly:
+    if not single:
         assert Path("/sys/block/vdb/serial").read_text().strip() == "AURORA-KDE-TEST-B"
         assert Path("/sys/block/vdb/ro").read_text().strip() == "1"
     return case, stage
@@ -69,7 +70,7 @@ def geometry(case, state):
     assert case["gpt"] == [hashlib.sha256(raw).hexdigest() for raw in table["entries"][:7]]
     assert target.wd.kernel_parts("/dev/vda") == {
         str(r["number"]): (r["start"], r["end"] - r["start"]) for r in rows}
-    if state == "seed":
+    if state == "seed" or case["picker"]:
         assert rows == case["rows"] and len(rows) == 7
     else:
         assert len(rows) == 10 and [p["number"] for p in rows[-4:]] == [8, 9, 10, 7]
@@ -174,14 +175,22 @@ def install(case, stage):
 
 def evidence(case, rows):
     """Read-only post-boot cross-check. Do not open the encrypted root."""
-    root = target.attributes(Path("/dev/vda10"))
+    esp_node, boot_node, root_node = [Path(f"/dev/vda{row['number']}") for row in rows[-4:-1]]
+    root = target.attributes(root_node)
     assert root["TYPE"] == "crypto_LUKS" and root["PART_ENTRY_UUID"].lower() == rows[-2]["uuid"]
-    with target.mounted(Path("/dev/vda8"), "vfat", "ro") as esp:
-        boot_files(esp, rows)
+    with target.mounted(esp_node, "vfat", "ro") as esp:
+        if case["picker"]:
+            assert (esp / "vendorfw/firmware.cpio").read_bytes() == Path("/marker.cpio").read_bytes()
+            assert (esp / "EFI/BOOT/BOOTAA64.EFI").is_file() and (esp / "m1n1/boot.bin").is_file()
+            assert (esp / "EFI/fedora/grubaa64.efi").is_file()
+            assert not (esp / "aurora/secondary-grub.cfg").exists()
+            assert b"encrypt=1" in (esp / "omarchy/install.conf").read_bytes().splitlines()
+        else:
+            boot_files(esp, rows)
         ids = dict(line.split("=", 1) for line in (esp / "aurora/install-ids").read_text().splitlines())
         assert ids["boot_partuuid"] == rows[-3]["uuid"] and ids["root_partuuid"] == rows[-2]["uuid"]
-        assert ids["esp_serial"] == target.attributes(Path("/dev/vda8"))["UUID"]
-    with target.mounted(Path("/dev/vda9"), "ext4", "ro,noload") as boot:
+        assert ids["esp_serial"] == target.attributes(esp_node)["UUID"]
+    with target.mounted(boot_node, "ext4", "ro,noload") as boot:
         state = (boot / "omarchy/encrypt.state").read_text()
         fields = dict(line.split("=", 1) for line in state.splitlines())
         phase = "finished" if case["rekey"] else "configured"
@@ -191,25 +200,68 @@ def evidence(case, rows):
             assert not os.path.lexists(boot / "omarchy/luks-key")
             # Only the replacement slots should remain. No raw header or keys
             # are ever sent to the host or exposed on the console.
-            metadata = subprocess.check_output(["cryptsetup", "luksDump", "--dump-json-metadata", "/dev/vda10"])
+            metadata = subprocess.check_output(["cryptsetup", "luksDump", "--dump-json-metadata", root_node])
             slots = json.loads(metadata)["keyslots"]
             assert len(slots) == 2 and "1" in slots and "0" not in slots
-        assert ids["boot_uuid"] == target.attributes(Path("/dev/vda9"))["UUID"]
+        assert ids["boot_uuid"] == target.attributes(boot_node)["UUID"]
         assert (boot / ("grub2/aurora-boot-" + ids["boot_uuid"])).is_file()
         entry, = (boot / "loader/entries").glob("*.conf")
         options, = (line.split()[1:] for line in entry.read_text().splitlines() if line.startswith("options "))
-        for arg in (*security.KERNEL_ARGS, "root=UUID=" + ids["root_uuid"], "aurora.vendorfw=sha256:" + case["vendor"]):
-            assert options.count(arg) == 1
+        assert options.count("root=UUID=" + ids["root_uuid"]) == 1
+        if case["picker"]:
+            assert not set(options) & set(security.KERNEL_ARGS)
+            assert not any(a.startswith(("aurora.vendorfw=", "apple_sep.os_uuid_")) for a in options)
+            print("PASS GUEST PRIMARY EFI", flush=True)
+        else:
+            for arg in (*security.KERNEL_ARGS, "aurora.vendorfw=sha256:" + case["vendor"]):
+                assert options.count(arg) == 1
+
+
+def signing(rows):
+    """Run the shipping signer with test keys only in disposable RAM. Disk is read-only."""
+    assert [r["number"] for r in rows[3:6]] == [4, 5, 6]
+    assert Path("/sys/block/vda/ro").read_text().strip() == "1"
+    root = Path("/tmp/fedora")
+    root.mkdir()
+    run("mount", "-i", "-t", "btrfs", "-o", "ro,rescue=nologreplay,subvol=root", "/dev/vda6", root)
+    run("mount", "-t", "ext4", "-o", "ro,noload", "/dev/vda5", root / "boot")
+    run("mount", "-t", "vfat", "-o", "ro", "/dev/vda4", root / "boot/efi")
+    links = Path("/dev/disk/by-partuuid")
+    links.mkdir(parents=True, exist_ok=True)
+    (links / rows[3]["uuid"]).symlink_to("/dev/vda4")
+    for name in ("proc", "dev"):
+        run("mount", "--bind", "/" + name, root / name)
+    for name in ("run", "sys", "tmp", "var/lib/aurora"):
+        run("mount", "-t", "tmpfs", "-o", "size=3G,nosuid,nodev", "tmpfs", root / name)
+    dt = root / "sys/firmware/devicetree/base"
+    (dt / "chosen").mkdir(parents=True)
+    (dt / "compatible").write_bytes(b"apple,j313\0apple,t8103\0")
+    (dt / "chosen/aurora,efi-system-partition").write_bytes(rows[3]["uuid"].encode() + b"\0")
+    (root / "var/lib/aurora/firstboot").mkdir()
+    (root / "tmp/signing.py").write_bytes(Path("/picker_signing.py").read_bytes())
+    pid = os.fork()
+    if pid == 0:
+        os.chroot(root)
+        os.chdir("/")
+        os.execv("/usr/bin/python3", ["python3", "-IB", "/tmp/signing.py"])
+    assert os.waitpid(pid, 0) == (pid, 0)
+    print("PASS GUEST INACTIVE SIGNED COPIES", flush=True)
 
 
 def main():
     case, stage = ram()
-    seed = stage in ("direct", "interrupted")
+    seed = stage in ("direct", "interrupted", "seed")
     rows = geometry(case, "seed" if seed else stage)
-    primary(seed)
-    if stage == "evidence":
-        evidence(case, rows)
+    if not case["picker"]:
+        primary(seed)
     else:
+        assert stage in ("evidence", "signing")
+    if stage == "signing":
+        assert case["picker"]
+        signing(rows)
+    elif stage == "evidence":
+        evidence(case, rows)
+    elif stage != "seed":
         if stage == "resume":
             assert target.attributes(Path("/dev/vda9"))["TYPE"] == "ext4"
         install(case, stage)
@@ -220,6 +272,7 @@ def main():
 try:
     main()
 except BaseException as error:
-    site = traceback.extract_tb(error.__traceback__)[-1]
+    stack = traceback.extract_tb(error.__traceback__)
+    site = next((frame for frame in reversed(stack) if frame.filename == __file__), stack[-1])
     print(f"STOP GUEST {Path(site.filename).name}:{site.lineno}", flush=True)
 time.sleep(180)

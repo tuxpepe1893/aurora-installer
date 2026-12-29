@@ -138,7 +138,8 @@ def boot_config(boot, root, plan, init_files):
         return values[0]
 
     release = field("version")
-    require(re.fullmatch(r"[a-zA-Z0-9_.+-]{1,100}\.aarch64", release)
+    shared = catalog.SHARED_KERNEL.fullmatch(release)
+    require((shared or re.fullmatch(r"[a-zA-Z0-9_.+-]{1,100}\.aarch64", release))
             and field("linux") == f"/vmlinuz-{release}"
             and field("initrd") in (f"/initramfs-{release}.img", f"/initramfs-{release}.img $tuned_initrd"),
             "unexpected Fedora kernel or initramfs")
@@ -151,6 +152,8 @@ def boot_config(boot, root, plan, init_files):
             "this kernel cannot isolate the original system's SEP identity")
     kernel = child(boot, f"vmlinuz-{release}")
     require(kernel.stat().st_size > MIB, "missing Fedora kernel")
+    if shared:
+        catalog.check_kernel_image(kernel, release)
     options = field("options")
     require([o for o in options.split() if o.startswith("root=")] == ["root=UUID=" + ids["root_uuid"]]
             and "rootflags=subvol=root" in options.split(), "unexpected boot entry root")

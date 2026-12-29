@@ -92,17 +92,8 @@ def _check_executable(raw):
     return memoryview(raw)[start:start + span]
 
 
-def _developer_team(executable):
-    """Read the vendor pin from the catalog-authenticated template, never APFS.
-
-    The CMS inventory and CodeDirectory must agree. Parsing either is *not*
-    signature validation. In 1TR Apple's codesign applies the same Developer ID
-    requirement as NativeRecoveryTemplate.swift to the installed app.
-    """
-    from cryptography import x509
-    from cryptography.hazmat.primitives.serialization import pkcs7
-
-    why = "cannot establish a Developer ID team from the signed Recovery template"
+def signature_slots(executable, why):
+    """Bound the Mach-O signature blobs before applying the caller's own signing contract."""
     signature = _check_executable(executable)
     size, count = struct.unpack_from(">II", signature, 4)
     index_end = 12 + 8 * count
@@ -117,6 +108,21 @@ def _developer_team(executable):
                 all(end <= a or start >= b for a, b in ranges), why)
         ranges.append((start, end))
         slots[slot] = (magic, signature[start:end])
+    return signature, slots
+
+
+def _developer_team(executable):
+    """Read the vendor pin from the catalog-authenticated template, never APFS.
+
+    The CMS inventory and CodeDirectory must agree. Parsing either is *not*
+    signature validation. In 1TR Apple's codesign applies the same Developer ID
+    requirement as NativeRecoveryTemplate.swift to the installed app.
+    """
+    from cryptography import x509
+    from cryptography.hazmat.primitives.serialization import pkcs7
+
+    why = "cannot establish a Developer ID team from the signed Recovery template"
+    _, slots = signature_slots(executable, why)
     require(0 in slots and 0x10000 in slots, why)
     cd_magic, cd = slots[0]
     cms_magic, cms = slots[0x10000]

@@ -19,6 +19,8 @@ import tempfile
 import uuid
 import zipfile
 
+import catalog
+
 ROOT = Path(__file__).resolve().parents[2]
 STUB = Path("/usr/lib/systemd/boot/efi/linuxaa64.efi.stub")
 INSTALL = "/usr/lib/dracut/dracut-install"
@@ -40,7 +42,7 @@ tar xz gzip zstd unzip truncate env stty cpio
 DRIVERS = """
 virtio_pci virtio_mmio virtio_blk virtio_rng virtio_scsi
 pinctrl_apple_gpio gpio_macsmc macsmc_reboot spi_apple i2c_pasemi_platform
-tps6598x phy_apple_atc phy_apple_t6040_usb2 dwc3_apple xhci_plat_hcd
+tps6598x phy_apple_atc phy_apple_t6040_usb2 dwc3_apple xhci_plat_hcd xhci_pci
 usb_storage uas usbhid hid_apple hid_magicmouse hid_multitouch
 spi_hid_apple_of dockchannel_hid macsmc_input macsmc_power
 nvme nvme_apple scsi_mod sd_mod loop dm_mod dm_crypt
@@ -96,9 +98,9 @@ def _module_name(filename):
     return Path(filename).name.split(".ko", 1)[0].replace("-", "_")
 
 
-def _modules(root, release):
-    source = Path("/usr/lib/modules") / release
-    dst = root / source.relative_to("/")
+def _modules(root, release, kernel_dir=None):
+    source = kernel_dir or Path("/usr/lib/modules") / release
+    dst = root / "usr/lib/modules" / release
     builtins = {_module_name(p) for p in (source / "modules.builtin").read_text().splitlines()}
     if "apple_sep" in builtins:
         raise ValueError("the USB kernel must not have built-in apple_sep")
@@ -125,7 +127,8 @@ def _modules(root, release):
             continue
         if _module_name(name) == "apple_sep":
             raise ValueError("the installer must not load SEP")
-        if name not in dependencies or ".." in Path(name).parts:
+        if (name not in dependencies or ".." in Path(name).parts
+                or (source / name).resolve(strict=True) != source / name):
             raise ValueError("unexpected non-kernel module dependency")
         _copy(source / name, dst / name)
         copied.add(name)
@@ -225,12 +228,15 @@ def _verify_uki(image, kernel, initrd, release):
 
 
 def _release(value):
-    if not isinstance(value, str) or not re.fullmatch(r"[0-9][\w.+-]*\.aurora\.aarch64", value, re.ASCII):
+    # Shared Aurora kernels use the same uname -r across distributions.
+    if not isinstance(value, str) or not (
+            re.fullmatch(r"[0-9][\w.+-]{0,99}\.aurora\.aarch64", value, re.ASCII)
+            or catalog.SHARED_KERNEL.fullmatch(value)):
         raise ValueError("expected a Fedora Aurora aarch64 kernel")
     return value
 
 
-def _base(root, release):
+def _base(root, release, kernel_dir=None):
     for name in ("dev", "proc", "sys", "run", "etc", "tmp", "root", "var", "usr/bin",
                  "usr/lib", "usr/lib64", "mnt"):
         (root / name).mkdir(parents=True, exist_ok=True)
@@ -241,24 +247,33 @@ def _base(root, release):
     _runtime(root)
     (root / "etc/passwd").write_text("root:x:0:0:root:/root:/sbin/nologin\n")
     (root / "etc/group").write_text("root:x:0:\n")
-    return _modules(root, release)
+    return _modules(root, release, kernel_dir)
 
 
-def export_runtime(output, kernel_release=None):
+def export_runtime(output, kernel_release=None, kernel_dir=None):
     """Package only the generic ARM64 OS runtime. No target data, credentials or firmware."""
     if os.geteuid() == 0 or os.uname().machine != "aarch64":
         raise PermissionError("export the runtime as an ordinary user on Fedora Aurora arm64")
-    release = _release(kernel_release or os.uname().release)
+    if kernel_dir is None:
+        release = _release(kernel_release or os.uname().release)
+        kernel_dir = Path("/usr/lib/modules") / release
+    else:
+        if kernel_release is not None or kernel_dir.is_symlink() or not kernel_dir.is_dir():
+            raise ValueError("choose one trusted kernel module directory")
+        kernel_dir = kernel_dir.resolve(strict=True)
+        release = _release(kernel_dir.name)
+    image = kernel_dir / "vmlinuz"
+    catalog.check_kernel_image(image, release)
     output = Path(output)
     with tempfile.TemporaryDirectory(dir=output.parent) as folder:
         work = Path(folder)
-        modules = _base(work / "base", release)
+        modules = _base(work / "base", release, kernel_dir)
         _archive(work / "base", work / "runtime.zst")
         path = work / "arm64.zip"
         with zipfile.ZipFile(path, "x", compression=zipfile.ZIP_STORED) as kit:
             kit.writestr("runtime.json", json.dumps({"version": 2, "modules": modules,
                                                      "kernel": release}, sort_keys=True))
-            kit.write(Path("/usr/lib/modules") / release / "vmlinuz", "vmlinuz")
+            kit.write(image, "vmlinuz")
             kit.write(STUB, "linuxaa64.efi.stub")
             kit.write(work / "runtime.zst", "runtime.zst")
         with path.open("rb") as inp:
@@ -347,6 +362,7 @@ def build_uki(output, data_partuuid, *, manifest_sha256, kernel_release=None, so
             release, config["modules"] = _import_runtime(tmp, Path(runtime), runtime_sha256)
             kernel = tmp / "vmlinuz"
             stub = tmp / "linuxaa64.efi.stub"
+        catalog.check_kernel_image(kernel, release)
         _embed(root, source_root or ROOT)
         (root / "etc/aurora-live.json").write_text(json.dumps(config, sort_keys=True))
         (root / "etc/os-release").write_text('ID=aurora-live\nPRETTY_NAME="Aurora Linux installer"\n')

@@ -10,12 +10,15 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools/linux-installer"))
 try:
+    import catalog
     import live
     import live_init
 finally:
@@ -38,6 +41,73 @@ def fixture(folder):
 
 
 class LiveTests(unittest.TestCase):
+    def test_only_aurora_kernel_releases(self):
+        for release in ("7.4.0-aurora27", "7.5.0-rc1-aurora1", "7.3.0-10.fc45.aurora.aarch64"):
+            self.assertEqual(live._release(release), release)
+        for release in ("7.4.0-aurora", "7.4.0-aurora27.x86_64", "../7.4.0-aurora1",
+                        "7.4.0-aurora27\n", "7.4.0-j715trial.fc45.aurora.sprr.aarch64", None):
+            with self.subTest(release=release), self.assertRaises(ValueError):
+                live._release(release)
+
+    def test_extracted_modules_stay_in_the_release_tree(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder).resolve()
+            source = base / "7.4.0-aurora27"
+            (source / "kernel").mkdir(parents=True)
+            for name in ("modules.order", "modules.builtin", "modules.builtin.modinfo"):
+                (source / name).write_text("")
+            driver = "kernel/xhci-pci.ko"
+            dependency = "kernel/xhci-hcd.ko"
+            (source / driver).write_bytes(b"driver")
+            (source / dependency).write_bytes(b"dependency")
+            (source / "modules.dep").write_text(f"{driver}: {dependency}\n{dependency}:\n")
+            output = base / "ram"
+            with patch.object(live, "DRIVERS", ["xhci_pci"]), patch.object(live, "DISPLAY", ()), \
+                    patch.object(live, "_run") as depmod:
+                self.assertEqual(live._modules(output, source.name, source), ["xhci_pci"])
+                dest = output / "usr/lib/modules" / source.name
+                self.assertEqual((dest / driver).read_bytes(), b"driver")
+                self.assertEqual((dest / dependency).read_bytes(), b"dependency")
+                (source / "kernel").rename(base / "outside")
+                (source / "kernel").symlink_to(base / "outside")
+                with self.assertRaisesRegex(ValueError, "module dependency"):
+                    live._modules(output, source.name, source)
+                depmod.assert_called_once()
+
+    @patch.object(os, "geteuid", return_value=1000)
+    def test_export_uses_the_extracted_arm64_kernel_and_modules_together(self, _uid):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            modules = base / "7.4.0-aurora27"
+            modules.mkdir()
+            image = modules / "vmlinuz"
+            header = b"MZ" + bytes(54) + b"ARMd\x40\0\0\0PE\0\0"
+            banner = b"Linux version 7.4.0-aurora27 (fixture)"
+            image.write_bytes(header + b"\x64\xaa" + banner)
+            stub = base / "stub"
+            stub.write_bytes(b"fixture stub")
+            output = base / "runtime.zip"
+
+            def archive(root, dest):
+                dest.write_bytes(b"test modules")
+
+            with patch.object(os, "uname", return_value=SimpleNamespace(machine="aarch64")), \
+                    patch.object(live, "STUB", stub), patch.object(live, "_archive", archive), \
+                    patch.object(live, "_base", return_value=["vfat"]) as build:
+                digest = live.export_runtime(output, kernel_dir=modules)
+                self.assertEqual(build.call_args.args[1:], (modules.name, modules.resolve()))
+                self.assertEqual(live._import_runtime(None, output, digest), (modules.name, ["vfat"]))
+                with zipfile.ZipFile(output) as runtime:
+                    self.assertEqual(runtime.read("vmlinuz"), image.read_bytes())
+                with self.assertRaises(ValueError):
+                    live.export_runtime(output, "7.4.0-aurora28", modules)
+                with self.assertRaises(ValueError):
+                    catalog.check_kernel_image(image, "7.4.0-aurora28")
+                image.write_bytes(header + b"\x64\x86" + banner)
+                with self.assertRaises(ValueError):
+                    live.export_runtime(output, kernel_dir=modules)
+                build.assert_called_once()
+
     def test_bindings(self):
         self.assertEqual(live._bindings(PART.upper(), DIGEST),
                          {"partuuid": PART, "manifest_sha256": DIGEST})
@@ -188,7 +258,10 @@ class LiveGuestTests(unittest.TestCase):
             (source / "manifest.json").write_bytes(PAYLOAD)
             (fixture(root) / "aurora_linux.py").write_text(GUEST)
             uki = base / "BOOTAA64.EFI"
-            result = live.build_uki(uki, PART, source_root=root, manifest_sha256=DIGEST)
+            runtime = os.environ.get("AURORA_LIVE_RUNTIME")
+            result = live.build_uki(uki, PART, source_root=root, manifest_sha256=DIGEST,
+                                    runtime=Path(runtime) if runtime else None,
+                                    runtime_sha256=os.environ.get("AURORA_LIVE_RUNTIME_SHA256"))
             self.assertEqual(result["sha256"], hashlib.sha256(uki.read_bytes()).hexdigest())
             disk = base / "fixture.img"
             with disk.open("xb") as out:

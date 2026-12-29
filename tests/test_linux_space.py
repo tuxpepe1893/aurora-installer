@@ -36,9 +36,9 @@ def uid(n):
     return f"dec01222-abcd-4fff-beef-{n:012x}"
 
 
-def fixture(*, dual=True, luks=False, gap=0):
+def fixture(*, dual=True, luks=False, gap=0, tail=TAIL):
     sector = 4096
-    sizes = [500 * MIB, FRONT, 2499805184, 500 * MIB, 2 * GIB, TAIL, 5368664064]
+    sizes = [500 * MIB, FRONT, 2499805184, 500 * MIB, 2 * GIB, tail, 5368664064]
     types = [wd.ISC, wd.LINUX if dual else wd.APFS, wd.APFS, wd.EFI,
              wd.LINUX, wd.LINUX, wd.RECOVERY]
     at = 6 * sector
@@ -65,7 +65,7 @@ def fixture(*, dual=True, luks=False, gap=0):
         members.insert(0, {"number": 2, "devid": "2", "offset": 0, "luks": None})
     identity = {"firmware": facts, "fsid": uid(42), "group": uid(43), "boot": uid(44),
                 "members": members}
-    evidence = {"identity": identity, "sizes": [FRONT, TAIL] if dual else [TAIL - offset],
+    evidence = {"identity": identity, "sizes": [FRONT, tail] if dual else [tail - offset],
                 "allocated": 60 * GIB, "available": 72 * GIB, "minimum": 56 * GIB}
     return table, evidence
 

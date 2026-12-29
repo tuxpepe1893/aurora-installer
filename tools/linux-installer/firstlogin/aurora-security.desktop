@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Aurora Security Setup
+Comment=Set up Touch ID and check your disk and startup protection
+Exec=/usr/libexec/aurora/security-setup
+Icon=security-high
+Terminal=false
+OnlyShowIn=KDE;
+Categories=System;Security;
+StartupNotify=false

@@ -89,8 +89,7 @@ def menu():
         if not prompt_choice("Aurora Linux installer",
                              {"usb": "Create a USB installer for an Apple silicon Mac"}):
             return
-    print("The target Mac needs an existing Apple-authorized U-Boot startup path that accepts this USB.")
-    print("The image cannot initialize a blank Mac from Apple's Startup Options.")
+    print("These installers require a working Apple-authorized Linux startup on the Mac.")
     target = prompt_choice("Target Mac", MODELS)
     if not target:
         return
@@ -100,18 +99,24 @@ def menu():
     print(f"Selected {MODELS[target]} / {PROFILES[distro]} ({target}, {distro}, Beta).")
     print("Internal side-by-side installation is being tested on the M1 Air.")
     print("Other models can prepare media and check its contents only.")
-    mode = prompt_choice("Next step", {"preview": "Check the signed release without downloading an OS",
-                                       "build": "Download the OS and create a private disk image"})
+    modes = {"preview": "Check the signed release without downloading an OS",
+             "build": "Build EFI media for an existing Linux boot manager"}
+    if target == "j313" and distro == "fedora-kde":
+        modes["picker-build"] = "Build Apple Startup Options media to replace Linux from paired Aurora Recovery"
+    mode = prompt_choice("Next step", modes)
     if not mode:
         return
-    argv = [mode, "--model", target, "--profile", distro]
-    if mode == "build":
+    argv = [mode] if mode == "picker-build" else [mode, "--model", target, "--profile", distro]
+    if mode in ("build", "picker-build"):
+        if mode == "picker-build":
+            print("This experimental installer erases the existing Linux system after owner confirmation.")
+            print("It needs working paired Recovery with a finalized Aurora owner and independent backups.")
         output = input("New disk image file (Enter cancels) ").strip()
         if not output:
             return
         argv += ["--output", output]
         runtime = "archive"
-        if board:
+        if board and mode == "build":
             runtime = prompt_choice("Installer runtime", {
                 "archive": "Use a trusted ARM64 runtime ZIP",
                 "local": "Use the Fedora Aurora kernel and tools installed on this Mac",
@@ -140,6 +145,8 @@ def arguments():
         ("prepare", "fetch the authenticated OS and model firmware to a new directory"),
         ("build", "prepare and build an offline USB disk image in one step"),
         ("image", "build an offline disk image from a prepared directory"),
+        ("picker-image", "create a J313 KDE installer for Apple Startup Options and Recovery"),
+        ("picker-build", "download and build the J313 KDE Recovery reset image in one step"),
         ("verify", "verify the offline payload, firmware binding and Recovery app"),
         ("plan", "review space and Recovery for an add-only installation"),
         ("install", "confirm a reviewed plan and deploy into unallocated space"),
@@ -159,15 +166,21 @@ def arguments():
         if name in ("preview", "prepare", "build"):
             p.add_argument("--profile", choices=tuple(PROFILES), default="fedora-kde")
             p.add_argument("--channel", choices=("rc", "testing"), default="rc")
-        if name in ("image", "verify", "plan", "install", "live"):
+        if name in ("image", "picker-image", "verify", "plan", "install", "live"):
             p.add_argument("--source", type=Path, required=True)
             p.add_argument("--manifest-sha256", required=True)
-        if name in ("prepare", "build", "image", "export-runtime", "extract-legacy", "extract-latest"):
+        if name in ("prepare", "build", "image", "picker-image", "picker-build",
+                    "export-runtime", "extract-legacy", "extract-latest"):
             p.add_argument("--output", type=Path, required=True)
+        if name in ("image", "build", "picker-image", "picker-build"):
+            p.add_argument("--runtime", type=Path, required=name.startswith("picker-"))
+            p.add_argument("--runtime-sha256", required=name.startswith("picker-"))
+        if name == "export-runtime":
+            kernel = p.add_mutually_exclusive_group()
+            kernel.add_argument("--kernel-release")
+            kernel.add_argument("--kernel-dir", type=Path,
+                                help="trusted, extracted usr/lib/modules/<release> including vmlinuz")
         if name in ("image", "build"):
-            p.add_argument("--runtime", type=Path)
-            p.add_argument("--runtime-sha256")
-        if name in ("image", "build", "export-runtime"):
             p.add_argument("--kernel-release")
         if name == "extract-latest":
             p.add_argument("--ipsw", type=Path, help="use an existing Apple download after verification")
@@ -248,9 +261,21 @@ def execute(args):
         return firmware_research.stage_legacy(board, args.output)
     if name == "export-runtime":
         import live
-        return {"runtime_sha256": live.export_runtime(args.output, args.kernel_release)}
+        return {"runtime_sha256": live.export_runtime(args.output, args.kernel_release, args.kernel_dir)}
     if name == "prepare":
         return prepare(args.output, board, args.profile, args.channel)
+    if name in ("picker-image", "picker-build"):
+        import picker
+        if name == "picker-image":
+            return picker.create_image(args.output, args.source, args.manifest_sha256,
+                                       args.runtime, args.runtime_sha256)
+        import tempfile
+        picker.check_builder(args.output, args.runtime, args.runtime_sha256)
+        with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
+            source = Path(tmp) / "source"
+            result = prepare(source, "j313", "fedora-kde", "rc")
+            return result | picker.create_image(args.output, source, result["manifest_sha256"],
+                                                args.runtime, args.runtime_sha256)
     if name in ("image", "build"):
         if os.geteuid() == 0 or os.path.lexists(args.output):
             raise ValueError("choose a new image file and run as an ordinary user")

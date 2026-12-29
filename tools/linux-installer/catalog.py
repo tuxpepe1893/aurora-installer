@@ -36,6 +36,8 @@ FLOORS = {
     "fedora-minimal": {"rc": 1797923934, "testing": 1797918159},
 }
 CATALOG = "catalog.signed.json"
+# The cross-distribution release no longer ends in a Fedora architecture suffix.
+SHARED_KERNEL = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-rc[0-9]+)?-aurora[0-9]+")
 
 
 class Refusal(ValueError):
@@ -407,6 +409,18 @@ def metadata(directory, row):
             and esp.get("volume_id") == "0x" + ids["esp_serial"].replace("-", ""),
             "missing or inconsistent per-install filesystem IDs")
     return tuple(sizes), ids
+
+
+def check_kernel_image(path, release):
+    """Require the bootable ARM64 Image from this release, not a renamed host kernel."""
+    if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= 160 << 20:
+        raise ValueError("expected a regular ARM64 kernel image")
+    data = path.read_bytes()
+    pe = int.from_bytes(data[60:64], "little")
+    if (data[:2] != b"MZ" or data[56:60] != b"ARMd" or pe < 64
+            or data[pe:pe + 6] != b"PE\0\0\x64\xaa"
+            or b"Linux version " + release.encode("ascii") + b" " not in data):
+        raise ValueError("expected an ARM64 EFI kernel matching the module directory")
 
 
 def check_member(info):
