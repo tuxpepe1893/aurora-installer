@@ -440,6 +440,41 @@
       XCTAssertEqual(edge, .available)
     }
 
+    func testSignedModelPauseIsVisibleWithoutAdmittingTheBoardAndClearsOnRecheck() async throws {
+      let configuration = try configuration()
+      let mac = "apple,j514m"
+      let peer = "apple,j516c"
+      let url = configuration.catalogURL(for: .rc)
+      let published = modelCatalog(devices: [mac, peer], channel: .rc)
+      let paused = modelCatalog(devices: [mac, peer], channel: .rc, disabled: [mac])
+      let held = coordinator(serving: [url: try envelope(paused)])
+      func check(_ source: InstallerReleaseAssetCoordinator, _ device: String) async
+        -> ReleaseChannelAvailability
+      {
+        await source.availability(
+          configuration: configuration, channel: .rc,
+          deviceIdentifier: device, validationTime: now, previouslyAcceptedCatalog: nil)
+      }
+
+      let status = await check(held, mac)
+      XCTAssertEqual(status, .modelPaused(deviceIdentifier: mac))
+      XCTAssertFalse(status.isSelectable)
+      let admitted = try await held.supportedDeviceIdentifiers(
+        configuration: configuration,
+        channel: .rc, validationTime: now, previouslyAcceptedCatalog: nil)
+      XCTAssertEqual(admitted, [peer])
+      let unaffected = await check(held, peer)
+      XCTAssertEqual(unaffected, .available)
+
+      let tampered = coordinator(serving: [
+        url: envelope(payload: paused, signature: try key.signature(for: published))
+      ])
+      let unverified = await check(tampered, mac)
+      XCTAssertEqual(unverified, .checkFailed(.verification))
+      let refreshed = try await check(coordinator(serving: [url: envelope(published)]), mac)
+      XCTAssertEqual(refreshed, .available)
+    }
+
     func testAnEmptyCatalogWithABadSignatureIsNeverReadAsNoRelease() async throws {
       let configuration = try configuration()
       let payload = emptyCatalog(sequence: 5, channel: .stable)
@@ -694,10 +729,12 @@
       return try JSONSerialization.data(withJSONObject: object)
     }
 
-    private func modelCatalog(devices: [String], channel: ReleaseChannel = .testing) -> Data {
+    private func modelCatalog(
+      devices: [String], channel: ReleaseChannel = .testing, disabled: Set<String> = []
+    ) -> Data {
       let models = devices.map { device in
         """
-        {"deviceIdentifier":"\(device)","status":"enabled","asahiInstallerTag":"v0.9.0","asahiInstallerRevision":"\(String(repeating: "a", count: 40))","asahiInstallerDataRevision":"\(String(repeating: "b", count: 40))","downstreamRevision":"\(String(repeating: "c", count: 40))","metadataDigest":"sha256:\(String(repeating: "2", count: 64))","payloadDigest":"sha256:\(String(repeating: "3", count: 64))","evidenceRevision":"evidence-s4","metadataArtifact":{"sourceURL":"https://downloads.example.com/metadata.json","fileName":"metadata.json","sizeBytes":1},"payloadArtifact":{"sourceURL":"https://downloads.example.com/payload.zip","fileName":"payload.zip","sizeBytes":1}}
+        {"deviceIdentifier":"\(device)","status":"\(disabled.contains(device) ? "disabled" : "enabled")","asahiInstallerTag":"v0.9.0","asahiInstallerRevision":"\(String(repeating: "a", count: 40))","asahiInstallerDataRevision":"\(String(repeating: "b", count: 40))","downstreamRevision":"\(String(repeating: "c", count: 40))","metadataDigest":"sha256:\(String(repeating: "2", count: 64))","payloadDigest":"sha256:\(String(repeating: "3", count: 64))","evidenceRevision":"evidence-s4","metadataArtifact":{"sourceURL":"https://downloads.example.com/metadata.json","fileName":"metadata.json","sizeBytes":1},"payloadArtifact":{"sourceURL":"https://downloads.example.com/payload.zip","fileName":"payload.zip","sizeBytes":1}}
         """
       }
       return Data(

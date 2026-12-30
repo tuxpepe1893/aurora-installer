@@ -358,6 +358,25 @@ final class TransportTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(server.received().count, 1)
   }
 
+  func testCancelledAttemptDoesNotAnnounceOrWaitForARetry() async throws {
+    let fixture = RangeExchangeFixture(image: Data())
+    let task = Task {
+      try await FirmwareTransferLog.$observer.withValue({ _, message in
+        XCTFail("Unexpected transfer log after cancellation: \(message)")
+      }) {
+        try await fixture.exchange.retrying {
+          withUnsafeCurrentTask { $0?.cancel() }
+          throw URLError(.networkConnectionLost)
+        }
+      }
+    }
+    do {
+      try await task.value
+      XCTFail("Cancelled transfer succeeded")
+    } catch is CancellationError {}
+    XCTAssertTrue(fixture.waits.isEmpty)
+  }
+
   func testRestoreRangeResumesAfterTransientFailuresAndStopsOnFinalOnes() async throws {
     let url = try XCTUnwrap(URL(string: "https://updates.cdn-apple.com/fixture.ipsw"))
     let image = Data((0..<64).map { UInt8($0) })

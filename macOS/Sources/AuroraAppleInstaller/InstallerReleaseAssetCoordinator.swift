@@ -85,7 +85,7 @@
         channel: channel,
         validationTime: validationTime,
         previouslyAcceptedCatalog: previouslyAcceptedCatalog
-      ).deviceIdentifiers
+      ).support.deviceIdentifiers
     }
 
     /// One channel's catalog, after its signature, rollback floor (the stored
@@ -95,7 +95,7 @@
       channel: ReleaseChannel,
       validationTime: Date,
       previouslyAcceptedCatalog: AcceptedCatalogIdentity?
-    ) async throws -> (payload: Data, deviceIdentifiers: [String]) {
+    ) async throws -> (payload: Data, support: ValidatedSupportCatalog) {
       let documents = try await catalogFetcher.fetch(
         configuration: configuration,
         channel: channel
@@ -109,7 +109,7 @@
         minimumSequence: configuration.minimumCatalogSequence[channel]
       )
       try ReleaseCatalogChannelPolicy.validate(payload: documents.payload, channel: channel)
-      return (documents.payload, support.deviceIdentifiers)
+      return (documents.payload, support)
     }
 
     public func prepareRelease(

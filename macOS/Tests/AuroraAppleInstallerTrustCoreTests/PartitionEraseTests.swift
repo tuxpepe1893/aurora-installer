@@ -294,6 +294,119 @@
         before.filter { ![esp, boot, root, stub].contains($0.uuid) })
     }
 
+    func testErasingLinuxKeepsTheNextSystemsEFIOnAMultibootMac() throws {
+      // The J516c had an alignment gap before Windows data. Windows Setup
+      // can also put a reserved or recovery partition after the EFI partition,
+      // and macOS reports some Windows GPT types by raw GUID.
+      let layouts: [(gap: UInt64, intermediates: [String])] = [
+        (0, []), (8 << 30, []),
+        (0, ["Microsoft Reserved"]), (8 << 30, ["Microsoft Reserved"]),
+        (0, ["E3C9E316-0B5C-4DB8-817D-F92DF00215AE"]),
+        (0, ["Windows Recovery"]), (8 << 30, ["Windows Recovery"]),
+        (0, ["DE94BBA4-06D1-4D40-A16A-BFD50179D6AC"]),
+        (0, ["Microsoft Reserved", "Windows Recovery"]),
+        (8 << 30, ["Microsoft Reserved", "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC"]),
+      ]
+      for (gap, intermediates) in layouts {
+        let fixture = try Fixture.base()
+        let esp = fixture.add(
+          "EFI", uuid: Fixture.uuid(801), size: 512 << 20, name: "EFI - AUROR", after: 1 << 30)
+        let boot = fixture.add("Linux Filesystem", uuid: Fixture.uuid(802), size: 1 << 30)
+        let winEFI = fixture.add(
+          "EFI", uuid: Fixture.uuid(803), size: 512 << 20,
+          name: gap == 0 ? "WINEFI" : "", after: gap)
+        for (offset, intermediate) in intermediates.enumerated() {
+          fixture.add(
+            intermediate, uuid: Fixture.uuid(805 + offset),
+            size: intermediate.lowercased().contains("reserved")
+              || intermediate.hasPrefix("E3C9E316") ? 16 << 20 : 768 << 20)
+        }
+        fixture.add(
+          "Microsoft Basic Data", uuid: Fixture.uuid(804), size: 20 << 30,
+          name: "Windows11", after: intermediates.isEmpty ? 16 << 20 : 0)
+        let before = fixture.disk.state.partitions
+        let layout = try NativeDiskLayout(fixture.collect())
+        let row = layout.regions.first { $0.uuid == winEFI }
+        XCTAssertEqual(row?.kind, .other)
+        XCTAssertTrue(row?.name.contains("EFI") == true)
+        XCTAssertEqual(row?.isErasable, false)
+        XCTAssertThrowsError(
+          try AuroraRemovalPlan(erasing: winEFI, disks: fixture.disk, collect: fixture.collect))
+        let plan = try AuroraRemovalPlan(
+          erasing: esp, disks: fixture.disk, collect: fixture.collect)
+        XCTAssertEqual(plan.members.map(\.uuid), [esp, boot])
+        try AuroraRemovalExecutor(disks: fixture.disk, collect: fixture.collect).execute(plan) {
+          _ in
+        }
+        XCTAssertEqual(
+          fixture.disk.state.partitions, before.filter { $0.uuid != esp && $0.uuid != boot })
+      }
+    }
+
+    func testErasingLinuxKeepsAnotherLinuxOrUnknownSystemsEFIAfterIt() throws {
+      // Another Linux immediately after our Linux stays in its own row and is
+      // never folded into our erase plan.
+      do {
+        let fixture = try Fixture.base()
+        let esp1 = fixture.add(
+          "EFI", uuid: Fixture.uuid(821), size: 512 << 20, name: "EFI - AUROR", after: 1 << 30)
+        let root1 = fixture.add("Linux Filesystem", uuid: Fixture.uuid(822), size: 10 << 30)
+        let esp2 = fixture.add(
+          "EFI", uuid: Fixture.uuid(823), size: 512 << 20, name: "EFI - OTHER")
+        let root2 = fixture.add("Linux Filesystem", uuid: Fixture.uuid(824), size: 10 << 30)
+        let before = fixture.disk.state.partitions
+        let layout = try NativeDiskLayout(fixture.collect())
+        let first = try XCTUnwrap(layout.regions.first { $0.uuid == esp1 })
+        let second = try XCTUnwrap(layout.regions.first { $0.uuid == esp2 })
+        XCTAssertEqual(first.memberUUIDs, [esp1, root1])
+        XCTAssertEqual(second.memberUUIDs, [esp2, root2])
+        let plan = try AuroraRemovalPlan(
+          erasing: esp1, disks: fixture.disk, collect: fixture.collect)
+        XCTAssertEqual(plan.members.map(\.uuid), [esp1, root1])
+        try AuroraRemovalExecutor(disks: fixture.disk, collect: fixture.collect).execute(plan) {
+          _ in
+        }
+        XCTAssertEqual(
+          fixture.disk.state.partitions, before.filter { $0.uuid != esp1 && $0.uuid != root1 })
+      }
+
+      // An unknown system's EFI (FreeBSD, unknown GUID, or lone EFI) is kept
+      // out of our Linux row and is never erasable on its own.
+      let unknownFollowers: [String?] = [
+        "516E7CB6-6ECF-11D6-8FF8-00022D09712B",
+        "11111111-2222-3333-4444-555555555555",
+        nil,
+      ]
+      for follower in unknownFollowers {
+        for gap: UInt64 in [0, 4 << 30] {
+          let fixture = try Fixture.base()
+          let esp = fixture.add(
+            "EFI", uuid: Fixture.uuid(831), size: 512 << 20, name: "EFI - AUROR", after: 1 << 30)
+          let boot = fixture.add("Linux Filesystem", uuid: Fixture.uuid(832), size: 1 << 30)
+          let otherEFI = fixture.add(
+            "EFI", uuid: Fixture.uuid(833), size: 512 << 20, name: "OTHER", after: gap)
+          if let follower {
+            fixture.add(follower, uuid: Fixture.uuid(834), size: 8 << 30)
+          }
+          let before = fixture.disk.state.partitions
+          let layout = try NativeDiskLayout(fixture.collect())
+          let row = try XCTUnwrap(layout.regions.first { $0.uuid == otherEFI })
+          XCTAssertEqual(row.kind, .other)
+          XCTAssertFalse(row.isErasable)
+          XCTAssertThrowsError(
+            try AuroraRemovalPlan(erasing: otherEFI, disks: fixture.disk, collect: fixture.collect))
+          let plan = try AuroraRemovalPlan(
+            erasing: esp, disks: fixture.disk, collect: fixture.collect)
+          XCTAssertEqual(plan.members.map(\.uuid), [esp, boot])
+          try AuroraRemovalExecutor(disks: fixture.disk, collect: fixture.collect).execute(plan) {
+            _ in
+          }
+          XCTAssertEqual(
+            fixture.disk.state.partitions, before.filter { $0.uuid != esp && $0.uuid != boot })
+        }
+      }
+    }
+
     func testAPartitionWithAnotherFileSystemIsErasedAndAnAPFSDataContainerDeleted() throws {
       var fixture = try Fixture.base()
       let windows = fixture.add(

@@ -1,9 +1,29 @@
 #if os(macOS)
+  import AppKit
+  import CoreImage
   import XCTest
   @testable import AuroraAppleInstallerApp
 
   @MainActor
   final class RecoveryHandoffViewTests: XCTestCase {
+    func testGuideQRCodeEncodesAndDecodesRecoveryGuideURL() throws {
+      let url = RecoveryHandoffView.Copy.guideURL
+      XCTAssertEqual(url.absoluteString, "https://aurorasilicon.org/docs/recovery/")
+      let image = try XCTUnwrap(RecoveryGuideQRCode.image(for: url))
+      XCTAssertGreaterThanOrEqual(image.size.width, 200)
+      XCTAssertEqual(image.size.width, image.size.height)
+
+      let cgImage = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+      let ciImage = CIImage(cgImage: cgImage)
+      let detector = try XCTUnwrap(
+        CIDetector(
+          ofType: CIDetectorTypeQRCode, context: nil,
+          options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]))
+      let decoded = detector.features(in: ciImage)
+        .compactMap { ($0 as? CIQRCodeFeature)?.messageString }
+      XCTAssertEqual(decoded, [url.absoluteString])
+    }
+
     func testDeclinedShutdownIsAnInstructionWithOneLinePerIdea() {
       let lines = RecoveryHandoffView.declinedShutdownNote.split(separator: "\n")
       XCTAssertEqual(lines.count, 2)

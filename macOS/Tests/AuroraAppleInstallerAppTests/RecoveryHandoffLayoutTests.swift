@@ -80,6 +80,7 @@
           let label = "\(Int(size.width))x\(Int(size.height)) \(name) \(frames)"
           let art = try XCTUnwrap(frames["handoff-art"], label)
           let steps = try XCTUnwrap(frames["handoff-steps"], label)
+          let qr = try XCTUnwrap(frames["handoff-qr"], label)
           let dialog = try XCTUnwrap(frames["handoff-dialog"], label)
           let note = try XCTUnwrap(frames["handoff-note"], label)
           // SwiftUI's global space runs top down, from the window's corner.
@@ -89,12 +90,16 @@
             "not low: \(label)")
           XCTAssertEqual(
             dialog.width, RecoveryHandoffView.dialogWidth, accuracy: 1, "width: \(label)")
-          // Nothing meets the dialog: the picture and step 3 end above it,
-          // and the footer starts below it.
+          // Nothing meets the dialog: the picture, QR code and step 3 end above
+          // it, and the footer starts below it.
           XCTAssertLessThanOrEqual(
             art.maxY + Space.m, dialog.minY, "the dialog covers the art: \(label)")
           XCTAssertLessThanOrEqual(
             steps.maxY + Space.m, dialog.minY, "the dialog meets step 3: \(label)")
+          XCTAssertLessThanOrEqual(
+            qr.maxY + Space.m, dialog.minY, "the dialog covers the QR code: \(label)")
+          XCTAssertEqual(qr.width, qr.height, accuracy: 1, "QR code not square: \(label)")
+          XCTAssertGreaterThanOrEqual(qr.width, 56, "QR code too small to scan: \(label)")
           XCTAssertLessThanOrEqual(
             dialog.maxY + Space.l, note.minY, "the dialog meets the footer: \(label)")
           // The picture keeps a useful size and the steps stay on the page.

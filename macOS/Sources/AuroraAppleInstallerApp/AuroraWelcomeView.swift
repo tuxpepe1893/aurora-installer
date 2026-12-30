@@ -49,8 +49,8 @@ struct AuroraWelcomeView: View {
   @Binding var selection: AuroraInstallationSelection
   var device: MacHeaderDisplay
   var channel: ReleaseChannel?
-  /// What that channel offers the selection on this Mac, once it is known.
-  var availability: ReleaseChannelAvailability?
+  /// The chooser report for this selection, including possible alternatives.
+  var availability: [ReleaseChannel: ReleaseChannelAvailability]
   /// Developer mode may add distributions that aren't ready for everyone.
   var distributions: [DistributionDescriptor]
   var onContinue: () -> Void
@@ -61,7 +61,8 @@ struct AuroraWelcomeView: View {
 
   init(
     selection: Binding<AuroraInstallationSelection>, device: MacHeaderDisplay = .unknown,
-    channel: ReleaseChannel? = nil, availability: ReleaseChannelAvailability? = nil,
+    channel: ReleaseChannel? = nil,
+    availability: [ReleaseChannel: ReleaseChannelAvailability] = [:],
     distributions: [DistributionDescriptor] = DistributionRegistry.installable,
     onContinue: @escaping () -> Void, onLayoutFrame: ((String, CGRect) -> Void)? = nil
   ) {

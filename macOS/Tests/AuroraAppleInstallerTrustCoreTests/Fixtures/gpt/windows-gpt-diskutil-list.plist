@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>AllDisks</key>
+	<array>
+		<string>disk8</string>
+		<string>disk8s1</string>
+		<string>disk8s2</string>
+		<string>disk8s3</string>
+		<string>disk8s4</string>
+		<string>disk8s5</string>
+		<string>disk8s6</string>
+	</array>
+	<key>AllDisksAndPartitions</key>
+	<array>
+		<dict>
+			<key>Content</key>
+			<string>GUID_partition_scheme</string>
+			<key>DeviceIdentifier</key>
+			<string>disk8</string>
+			<key>OSInternal</key>
+			<false/>
+			<key>Partitions</key>
+			<array>
+				<dict>
+					<key>Content</key>
+					<string>EFI</string>
+					<key>DeviceIdentifier</key>
+					<string>disk8s1</string>
+					<key>DiskUUID</key>
+					<string>10000000-0000-4000-8000-000000000001</string>
+					<key>Size</key>
+					<integer>2097152</integer>
+				</dict>
+				<dict>
+					<key>Content</key>
+					<string>Microsoft Reserved</string>
+					<key>DeviceIdentifier</key>
+					<string>disk8s2</string>
+					<key>DiskUUID</key>
+					<string>10000000-0000-4000-8000-000000000002</string>
+					<key>Size</key>
+					<integer>2097152</integer>
+				</dict>
+				<dict>
+					<key>Content</key>
+					<string>Windows Recovery</string>
+					<key>DeviceIdentifier</key>
+					<string>disk8s3</string>
+					<key>DiskUUID</key>
+					<string>10000000-0000-4000-8000-000000000003</string>
+					<key>Size</key>
+					<integer>2097152</integer>
+				</dict>
+				<dict>
+					<key>Content</key>
+					<string>Microsoft Basic Data</string>
+					<key>DeviceIdentifier</key>
+					<string>disk8s4</string>
+					<key>DiskUUID</key>
+					<string>10000000-0000-4000-8000-000000000004</string>
+					<key>Size</key>
+					<integer>2097152</integer>
+				</dict>
+				<dict>
+					<key>Content</key>
+					<string>Linux Filesystem</string>
+					<key>DeviceIdentifier</key>
+					<string>disk8s5</string>
+					<key>DiskUUID</key>
+					<string>10000000-0000-4000-8000-000000000005</string>
+					<key>Size</key>
+					<integer>2097152</integer>
+				</dict>
+				<dict>
+					<key>Content</key>
+					<string>FreeBSD UFS</string>
+					<key>DeviceIdentifier</key>
+					<string>disk8s6</string>
+					<key>DiskUUID</key>
+					<string>10000000-0000-4000-8000-000000000006</string>
+					<key>Size</key>
+					<integer>2097152</integer>
+				</dict>
+			</array>
+			<key>Size</key>
+			<integer>33554432</integer>
+		</dict>
+	</array>
+	<key>VolumesFromDisks</key>
+	<array/>
+	<key>WholeDisks</key>
+	<array>
+		<string>disk8</string>
+	</array>
+</dict>
+</plist>

@@ -166,6 +166,83 @@
           macOSBytes: 256_000_000_000))
     }
 
+    func testSizingGuidanceExplainsFinalSizeAndGamesRecommendation() {
+      let roomy = Self.makePlan(
+        source: .macOSResize, diskTotalBytes: 994_662_584_320,
+        auroraBytes: 137_438_953_472, isResizable: true,
+        minimumBytes: 32_000_000_000, maximumBytes: 500_000_000_000)
+      XCTAssertEqual(
+        SpaceSplitCard.sizingGuidance(for: roomy, targetName: "Fedora Remix"),
+        "You can’t make Fedora Remix bigger later without reinstalling. "
+          + "Choose at least 100 GB if you want room for games.")
+
+      let exactGamesThreshold = Self.makePlan(
+        source: .otherContainerResize, diskTotalBytes: 512_000_000_000,
+        auroraBytes: 64_000_000_000, isResizable: true,
+        minimumBytes: 32_000_000_000, maximumBytes: 100_000_000_000,
+        fixedMacOSBytes: 256_000_000_000, baselineMacOSBytes: 256_000_000_000,
+        otherAllocatedBytes: 192_000_000_000)
+      XCTAssertEqual(
+        SpaceSplitCard.sizingGuidance(for: exactGamesThreshold, targetName: "Debian"),
+        "You can’t make Debian bigger later without reinstalling. "
+          + "Choose at least 100 GB if you want room for games.")
+
+      let tightResizable = Self.makePlan(
+        source: .macOSResize, diskTotalBytes: 245_000_000_000,
+        auroraBytes: 40_000_000_000, isResizable: true,
+        minimumBytes: 32_000_000_000, maximumBytes: 85_000_000_000)
+      XCTAssertEqual(
+        SpaceSplitCard.sizingGuidance(for: tightResizable, targetName: "Arch"),
+        "You can’t make Arch bigger later without reinstalling. "
+          + "Games can take 100 GB or more, so give Arch as much room as you can spare.")
+
+      let tightFixedResize = Self.makePlan(
+        source: .macOSResize, diskTotalBytes: 245_000_000_000,
+        auroraBytes: 40_000_000_000, isResizable: true,
+        minimumBytes: 40_000_000_000, maximumBytes: 40_000_000_000)
+      XCTAssertEqual(
+        SpaceSplitCard.sizingGuidance(for: tightFixedResize, targetName: "Omarchy"),
+        "You can’t make Omarchy bigger later without reinstalling.")
+
+      let freeExtent = Self.makePlan(
+        source: .freeExtent, diskTotalBytes: 512_000_000_000,
+        auroraBytes: 192_000_000_000, isResizable: false,
+        minimumBytes: 192_000_000_000, maximumBytes: 192_000_000_000,
+        fixedMacOSBytes: 256_000_000_000, baselineMacOSBytes: 256_000_000_000,
+        otherAllocatedBytes: 64_000_000_000)
+      XCTAssertNil(SpaceSplitCard.sizingGuidance(for: freeExtent, targetName: "Fedora Remix"))
+    }
+
+    func testSpaceCardShowsSizingGuidanceTextInViewHierarchy() {
+      let plan = Self.makePlan()
+      let view = InstallerPage(
+        header: InstallerPageHeader(device: .simulation, channel: .testing),
+        step: .space, title: "How much space for Fedora Remix?"
+      ) {
+        SpaceSplitCard(plan: plan, targetName: "Fedora Remix", onSizeChosen: { _ in })
+      } actions: {
+        Button("Back", action: {}).auroraSecondaryButton()
+        Button("Continue", action: {}).auroraPrimaryButton()
+      }
+      .environment(\.installerFlavour, .aurora)
+      .frame(width: 840, height: 680)
+
+      let (window, host) = Self.hostedWindow(view)
+      defer {
+        window.contentView = nil
+        window.close()
+      }
+      func findIdentifier(_ identifier: String, in element: AnyObject) -> AnyObject? {
+        if element.accessibilityIdentifier?() == identifier { return element }
+        for child in element.accessibilityChildren?() ?? [] {
+          if let found = findIdentifier(identifier, in: child as AnyObject) { return found }
+        }
+        return nil
+      }
+      let guidanceNode = findIdentifier("plan-sizing-guidance", in: host)
+      XCTAssertNotNil(guidanceNode, "Expected sizing guidance note in the Space card")
+    }
+
     // SwiftUI can expose a checkbox as an accessibility element without
     // putting an NSButton in the hosting view's subviews.
     private static func countCheckboxes(in element: AnyObject) -> Int {
@@ -176,7 +253,7 @@
       return count
     }
 
-    private static func hostAndCountCheckboxes<V: View>(_ content: V) -> Int {
+    private static func hostedWindow<V: View>(_ content: V) -> (NSWindow, NSView) {
       let window = NSWindow(
         contentRect: CGRect(x: 0, y: 0, width: 840, height: 680), styleMask: [.borderless],
         backing: .buffered, defer: false)
@@ -189,6 +266,11 @@
         host.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.015))
       }
+      return (window, host)
+    }
+
+    private static func hostAndCountCheckboxes<V: View>(_ content: V) -> Int {
+      let (window, host) = hostedWindow(content)
       defer {
         window.contentView = nil
         window.close()
@@ -240,6 +322,55 @@
     // The simulation environment and OnePageInstallerView(renderingSession:)
     // exist only in debug builds; the release test run compiles without them.
     #if DEBUG
+      private static func element(in root: AnyObject, named name: String) -> AnyObject? {
+        if root.accessibilityLabel?() == name { return root }
+        for child in root.accessibilityChildren?() ?? [] {
+          if let match = element(in: child as AnyObject, named: name) { return match }
+        }
+        return nil
+      }
+
+      func testSpaceBarShowsCheckedSizeWhenMaxClampsBackToOriginalSize() async throws {
+        let session = InstallerSession(
+          environment: InstallerSimulationEnvironment(scenario: .allocationClamped, delay: .zero))
+        await session.inspect()
+        if case .welcome = session.phase { await session.continueToPlan() }
+        if case .planPrepared = session.phase { session.continueToPlanReview() }
+        guard case .planReview(let initial, _) = session.phase else {
+          return XCTFail("Expected the Space page")
+        }
+        let revision = session.planRevision
+        let selection = AuroraInstallationSelection(.fedora)
+        let view = OnePageInstallerView(renderingSession: session, selection: selection)
+          .frame(width: 840, height: 680)
+        let (window, host) = Self.hostedWindow(view)
+        defer {
+          window.contentView = nil
+          window.close()
+        }
+        let maxButton = try XCTUnwrap(Self.element(in: host, named: "Max"))
+        XCTAssertEqual(maxButton.accessibilityPerformPress?(), true)
+        let name = selection.distribution.descriptor?.shortTitle ?? selection.distribution.title
+        let macOS = PlainLanguage.bytes(initial.macOSBytes(for: initial.auroraBytes))
+        let expected = "macOS \(macOS), \(name) \(PlainLanguage.bytes(initial.auroraBytes))"
+        // Wait for both the new plan and the SwiftUI update that consumes it.
+        var displayed: String?
+        for _ in 0..<100 {
+          try await Task.sleep(for: .milliseconds(10))
+          guard session.planRevision != revision else { continue }
+          host.layoutSubtreeIfNeeded()
+          displayed = Self.element(in: host, named: "Space for \(name)")?
+            .accessibilityValueDescription?()
+          if displayed == expected { break }
+        }
+        XCTAssertNotNil(session.allocationNotice)
+        guard case .planReview(let checked, _) = session.phase else {
+          return XCTFail("Expected the checked plan")
+        }
+        XCTAssertEqual(checked.auroraBytes, initial.auroraBytes)
+        XCTAssertEqual(displayed, expected)
+      }
+
       func testOnePageSpaceScreenHasNoConfirmationCheckboxesInEitherFlavour() async {
         for scenario: InstallerSimulationScenario in [.success, .freeSpace, .tightDisk] {
           let session = InstallerSession(

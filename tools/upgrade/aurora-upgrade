@@ -238,6 +238,15 @@ def out(*cmd):
     return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
 
 
+TARGET_IBOOT = "mBoot-20457.41.3"
+_NUMERIC_VERSION_RE = re.compile(r"[0-9]+(?:\.[0-9]+)*")
+_SYSTEM_FW_RE = re.compile(
+    r"([0-9]+(?:\.[0-9]+)*)(?: (beta|rc)(?: ?([0-9]+))? ?)?",
+    re.IGNORECASE,
+)
+_IBOOT_VERSION_RE = re.compile(r"(?:iBoot|mBoot)-([0-9]+(?:\.[0-9]+){2,})")
+
+
 def boot_group(value):
     try:
         parsed = uuid.UUID(value)
@@ -248,7 +257,7 @@ def boot_group(value):
     return str(parsed).upper()
 
 
-def chosen(name, *, chosen_dir=None):
+def chosen(name, *, chosen_dir=None, optional=False):
     """Accept legacy spellings only when all available boot facts agree."""
     values = set()
     for prefix in ("aurora,", "asahi,", ""):
@@ -261,10 +270,20 @@ def chosen(name, *, chosen_dir=None):
             raise Stop(f"cannot read {name} from the device tree") from exc
         if name == "apfs-preboot-uuid":
             value = boot_group(value)
-        elif not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", value):
+        elif name == "system-fw-version":
+            if value != "unknown":
+                if not _SYSTEM_FW_RE.fullmatch(value):
+                    raise Stop(f"invalid {name} in the device tree")
+                value = value.rstrip(" ")
+        elif name == "iboot1-version":
+            if not value or not value.isprintable():
+                raise Stop(f"invalid {name} in the device tree")
+        elif not _NUMERIC_VERSION_RE.fullmatch(value):
             raise Stop(f"invalid {name} in the device tree")
         values.add(value)
     if not values:
+        if optional:
+            return None
         raise Stop(f"missing {name} in the device tree")
     if len(values) != 1:
         raise Stop(f"conflicting {name} values in the device tree")
@@ -296,6 +315,38 @@ def number(version):
         return tuple(int(x) for x in version.split("."))
     except ValueError:
         raise Stop("invalid firmware version") from None
+
+
+def _trim_version_parts(text):
+    parts = [int(x) for x in text.split(".")]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
+
+
+def system_fw_key(version):
+    """Order numeric and beta/RC macOS system-fw-version strings.
+
+    Pre-releases sort strictly below the corresponding final release
+    (e.g. "27.2 beta" < "27.2" < "27.3 beta" < "27.4 beta").
+    """
+    match = _SYSTEM_FW_RE.fullmatch(version)
+    if not match:
+        raise Stop("invalid firmware version")
+    nums = _trim_version_parts(match.group(1))
+    tag = match.group(2)
+    if not tag:
+        return (nums, 2, 0)
+    rank = 1 if tag.lower() == "rc" else 0
+    return (nums, rank, int(match.group(3) or 1))
+
+
+def parse_iboot_version(version):
+    """Parse an Apple iBoot/mBoot version string into comparable integer parts."""
+    match = _IBOOT_VERSION_RE.fullmatch(version)
+    if not match:
+        return None
+    return _trim_version_parts(match.group(1))
 
 
 def parse_bless_volumes(text):
@@ -876,6 +927,7 @@ class Upgrade:
         self.group = chosen("apfs-preboot-uuid")
         self.old = chosen("os-fw-version")
         self.system = chosen("system-fw-version")
+        self.iboot1 = chosen("iboot1-version", optional=True)
         devices = list(partitions())
         isc = [d for d, t in devices if t == ISC_TYPE]
         if len(isc) != 1:
@@ -1163,13 +1215,35 @@ class Upgrade:
     def firmware(self, *more):
         return self.run("update-firmware", *more, "--personalize", *self.restore_args())
 
+    def check_system_firmware(self):
+        if self.system != "unknown":
+            print(f"System firmware  {self.system}")
+            if system_fw_key(self.system) < system_fw_key(TARGET):
+                raise Stop(f"the system firmware is {self.system}; macOS {TARGET} needs at least {TARGET}. "
+                           "Update macOS on this Mac first. Nothing was changed.")
+            return
+        iboot_display = self.iboot1 if self.iboot1 is not None else "missing"
+        print(f"System firmware  unknown (iboot1-version: {iboot_display})")
+        iboot_ver = parse_iboot_version(self.iboot1) if self.iboot1 is not None else None
+        if iboot_ver is None:
+            raise Stop(
+                f'cannot verify the system firmware floor for macOS {TARGET}: '
+                f'device tree reports system-fw-version="{self.system}" and '
+                f'iboot1-version="{iboot_display}". '
+                f"Update Stage 1 and Stage 2 aura (or check that the Mac's system firmware is at least "
+                f"macOS {TARGET} / {TARGET_IBOOT}) before retrying. Nothing was changed."
+            )
+        if iboot_ver < parse_iboot_version(TARGET_IBOOT):
+            raise Stop(
+                f'the system firmware is unrecognized (system-fw-version="{self.system}", '
+                f'iboot1-version="{self.iboot1}"); macOS {TARGET} needs at least {TARGET} ({TARGET_IBOOT}). '
+                "Update macOS on this Mac first. Nothing was changed."
+            )
+
     def check(self):
         self.check_upgrade_record()
         print(f'Startup volume   "{self.name}" ({self.stub}), macOS {self.old} firmware')
-        print(f"System firmware  {self.system}")
-        if number(self.system) < number(TARGET):
-            raise Stop(f"the system firmware is {self.system}; macOS {TARGET} needs at least {TARGET}. "
-                       "Update macOS on this Mac first. Nothing was changed.")
+        self.check_system_firmware()
         if number(self.old) >= number(TARGET):
             raise Stop(f"already on macOS {self.old} firmware: nothing to upgrade")
         if not re.search(r"^journal .+: no update in progress$", self.state, re.MULTILINE):

@@ -543,6 +543,7 @@ struct OnePageInstallerView: View {
       } else {
         SpaceSplitCard(
           plan: plan, targetName: targetName,
+          planRevision: session.planRevision,
           pendingAllocationBytes: session.draftAllocationBytes,
           onSizeChosen: { bytes in
             session.setAcknowledged(false)

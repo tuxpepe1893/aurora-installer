@@ -9,6 +9,56 @@
   /// It preserves Apple's system container and Recovery partition, the
   /// running macOS, and EFI partitions needed by startup containers that stay.
   enum NativePartitionErase {
+    /// GPT partition types used by Windows, matched both by macOS MediaKit
+    /// content names and by raw GPT Type GUIDs (case-insensitive).
+    private static let windowsPartitionTypes: Set<String> = [
+      "microsoft basic data",
+      "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7",
+      "microsoft reserved",
+      "e3c9e316-0b5c-4db8-817d-f92df00215ae",
+      "windows recovery",
+      "de94bba4-06d1-4d40-a16a-bfd50179d6ac",
+      "microsoft ldm metadata",
+      "5808c8aa-7e8f-42e0-85d2-e1e90434cfb3",
+      "microsoft ldm data",
+      "af9b60a0-1431-4f62-bc68-3311714a69ad",
+    ]
+
+    static func isWindowsPartitionType(_ type: String) -> Bool {
+      windowsPartitionTypes.contains(type.lowercased())
+    }
+
+    /// Windows may put a reserved or recovery partition between its EFI and
+    /// data partitions. Use physical partition order, ignoring labels and gaps.
+    static func possibleWindowsESPs(in diskOrder: [RemovalPartition]) -> Set<String> {
+      Set(
+        zip(diskOrder, diskOrder.dropFirst()).compactMap { esp, next in
+          guard esp.type == "EFI", isWindowsPartitionType(next.type) else { return nil }
+          return esp.uuid
+        })
+    }
+
+    /// EFI partitions that neither immediately precede a Linux Filesystem
+    /// partition nor are claimed by a startup container on disk. What the
+    /// installer doesn't recognize as Linux is never erasable.
+    static func unrecognizedESPs(in disk: NativeCollectedDisk) -> Set<String> {
+      let diskOrder = disk.snapshot.partitions.sorted { $0.offset < $1.offset }
+      let claimedByStub = Set(
+        disk.containers.flatMap { container in
+          container.systems.filter(\.stub).flatMap { $0.bootPartitions ?? [] }
+        })
+      var result = Set<String>()
+      for (index, part) in diskOrder.enumerated() where part.type == "EFI" {
+        if claimedByStub.contains(part.uuid) { continue }
+        if index + 1 < diskOrder.count {
+          let next = diskOrder[index + 1]
+          if next.type == "Linux Filesystem", next.offset == part.end { continue }
+        }
+        result.insert(part.uuid)
+      }
+      return result
+    }
+
     static func refusal(
       members: [RemovalPartition], disk: NativeCollectedDisk, deferPermissionDenied: Bool = false
     ) -> String? {
@@ -41,6 +91,9 @@
       // An EFI partition stays while a kept container may start from it.
       let erased = Set(members.map(\.uuid))
       guard members.contains(where: { $0.type == "EFI" }) else { return nil }
+      if !possibleWindowsESPs(in: parts).isDisjoint(with: erased) {
+        return "This EFI partition may be needed to start Windows. The installer will keep it."
+      }
       func unknown(_ name: String) -> String {
         "The installer can’t tell which EFI partition \(name) starts from, so it won’t erase any while \(name) is there. Erase \(name) first."
       }
@@ -77,6 +130,10 @@
               "“\(system.label)” starts Linux from the EFI partition \(part.identifier). Erase “\(system.label)” together with it."
           }
         }
+      }
+      if !unrecognizedESPs(in: disk).isDisjoint(with: erased) {
+        return
+          "The installer can’t tell which operating system starts from this EFI partition, so it will keep it."
       }
       return nil
     }

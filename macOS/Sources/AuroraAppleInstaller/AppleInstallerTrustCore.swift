@@ -254,6 +254,11 @@ public struct ValidatedSupportCatalog: Sendable {
     catalog.deviceIdentifiers
   }
 
+  /// A listed but disabled model has no installable record.
+  func isDisabled(_ deviceIdentifier: String) -> Bool {
+    catalog.disabledDeviceIdentifiers.contains(deviceIdentifier)
+  }
+
   public func admission(for deviceIdentifier: String) -> ModelAdmission {
     guard let record = catalog.record(for: deviceIdentifier) else {
       return .unsupported(deviceIdentifier: deviceIdentifier)

@@ -15,7 +15,18 @@
     case notPublished
     /// The verified catalog admits other Macs but not this one.
     case modelUnavailable(supportedDeviceIdentifiers: [String])
+    /// The signed catalog explicitly disables this model.
+    case modelPaused(deviceIdentifier: String)
     case checkFailed(ReleaseChannelCheckFailure)
+
+    init(support: ValidatedSupportCatalog, deviceIdentifier: String) {
+      if support.isDisabled(deviceIdentifier) {
+        self = .modelPaused(deviceIdentifier: deviceIdentifier)
+      } else {
+        self.init(
+          admittedDeviceIdentifiers: support.deviceIdentifiers, deviceIdentifier: deviceIdentifier)
+      }
+    }
 
     public init(admittedDeviceIdentifiers: [String], deviceIdentifier: String) {
       if admittedDeviceIdentifiers.isEmpty {
@@ -40,7 +51,7 @@
     public var isSelectable: Bool {
       switch self {
       case .available, .checkFailed: true
-      case .noRelease, .notPublished, .modelUnavailable: false
+      case .noRelease, .notPublished, .modelUnavailable, .modelPaused: false
       }
     }
   }
@@ -101,7 +112,7 @@
         )
         return EdgeCatalogCheck(
           availability: ReleaseChannelAvailability(
-            admittedDeviceIdentifiers: catalog.deviceIdentifiers,
+            support: catalog.support,
             deviceIdentifier: deviceIdentifier
           ),
           qualifiesThisMac: ReleaseCatalogChannelPolicy.qualifiedDeviceIdentifiers(
@@ -123,14 +134,14 @@
       previouslyAcceptedCatalog: AcceptedCatalogIdentity?
     ) async -> ReleaseChannelAvailability {
       do {
-        let admitted = try await supportedDeviceIdentifiers(
+        let catalog = try await verifiedCatalog(
           configuration: configuration,
           channel: channel,
           validationTime: validationTime,
           previouslyAcceptedCatalog: previouslyAcceptedCatalog
         )
         return ReleaseChannelAvailability(
-          admittedDeviceIdentifiers: admitted,
+          support: catalog.support,
           deviceIdentifier: deviceIdentifier
         )
       } catch {

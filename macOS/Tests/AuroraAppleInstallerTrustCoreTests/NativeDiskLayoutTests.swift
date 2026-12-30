@@ -297,9 +297,16 @@
       let elsewhere = "00000000-0000-0000-0000-00000000FFFF"
       XCTAssertEqual(try linux(movedStartupVolume(boots: [elsewhere])), [3, 1])
       XCTAssertEqual(try linux(movedStartupVolume(boots: nil)), [3, 1])
-      // Two EFI partitions may be two systems.
+      // Two EFI partitions may be two systems: the second is kept separate and
+      // never folded into the first Linux row or offered as erasable.
+      let extraLayout = try NativeDiskLayout(
+        movedStartupVolume(boots: [Self.movedESP], extraEFI: true))
       XCTAssertEqual(
-        try linux(movedStartupVolume(boots: [Self.movedESP], extraEFI: true)), [4, 1])
+        extraLayout.regions.filter { $0.kind == .linux }.map(\.memberUUIDs.count), [3, 1])
+      let extraRow = try XCTUnwrap(
+        extraLayout.regions.first { $0.uuid == "00000000-0000-0000-0000-000000000730" })
+      XCTAssertEqual(extraRow.kind, .other)
+      XCTAssertFalse(extraRow.isErasable)
       // Another startup volume uses the same EFI partition.
       XCTAssertEqual(
         try linux(movedStartupVolume(boots: [Self.movedESP], alsoStartedBy: true)), [1, 3, 1])

@@ -306,6 +306,12 @@ struct OmarchyInstallingView: View {
     return InstallPanel.phaseLine(progress.phaseTitle)
   }
 
+  func guidance(at date: Date, reduceMotion: Bool) -> String {
+    if let note = progress.resizeNote(at: date) { return note }
+    let elapsed = reduceMotion ? 0 : max(0, Int(date.timeIntervalSince(progress.startedAt)))
+    return strings.tipLine(at: elapsed)
+  }
+
   var body: some View {
     VStack(spacing: Space.l) {
       OmarchyProgressMark(perMille: shownPerMille)
@@ -325,24 +331,21 @@ struct OmarchyInstallingView: View {
           .truncationMode(.tail)
           .accessibilityAddTraits(.isHeader)
 
-        if reduceMotion || settled {
-          Text(progress.resizeNote(at: progress.startedAt) ?? strings.tipLine(at: 0))
-            .font(InstallerTheme.detail)
-            .foregroundStyle(flavour.palette.tertiaryText.color)
-            .multilineTextAlignment(.center)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: 560)
-        } else {
-          TimelineView(.periodic(from: progress.startedAt, by: 8)) { context in
-            let elapsed = max(0, Int(context.date.timeIntervalSince(progress.startedAt)))
-            Text(progress.resizeNote(at: context.date) ?? strings.tipLine(at: elapsed))
-              .font(InstallerTheme.detail)
-              .foregroundStyle(flavour.palette.tertiaryText.color)
-              .multilineTextAlignment(.center)
-              .fixedSize(horizontal: false, vertical: true)
-              .frame(maxWidth: 560)
+        Group {
+          // Reduce Motion freezes rotating tips, but the disk guidance still changes with time.
+          if settled || (reduceMotion && !progress.isMakingRoomOnDisk) {
+            Text(guidance(at: progress.startedAt, reduceMotion: true))
+          } else {
+            TimelineView(.periodic(from: progress.startedAt, by: 8)) { context in
+              Text(guidance(at: context.date, reduceMotion: reduceMotion))
+            }
           }
         }
+        .font(InstallerTheme.detail)
+        .foregroundStyle(flavour.palette.tertiaryText.color)
+        .multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: 560)
       }
 
       if progress.degraded {

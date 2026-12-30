@@ -100,14 +100,17 @@ struct SupportCatalog: Equatable, Sendable {
   let sequence: UInt64
   let installerCompatibility: InstallerCompatibility?
   private let records: [String: PinnedInstallerRecord]
+  let disabledDeviceIdentifiers: Set<String>
 
   init(
     sequence: UInt64,
     records: [String: PinnedInstallerRecord],
+    disabledDeviceIdentifiers: Set<String> = [],
     installerCompatibility: InstallerCompatibility? = nil
   ) {
     self.sequence = sequence
     self.records = records
+    self.disabledDeviceIdentifiers = disabledDeviceIdentifiers
     self.installerCompatibility = installerCompatibility
   }
 
@@ -267,6 +270,7 @@ struct SignedSupportCatalogVerifier: Sendable {
     return SupportCatalog(
       sequence: manifest.sequence,
       records: records,
+      disabledDeviceIdentifiers: seenDeviceIdentifiers.subtracting(records.keys),
       installerCompatibility: compatibility
     )
   }

@@ -157,7 +157,8 @@
       if beta == .available { return .rc }
       switch edge.availability {
       case .available: return edge.qualifiesThisMac ? .edge : descriptorDefault
-      case .checkFailed, .noRelease, .notPublished, .modelUnavailable: return descriptorDefault
+      case .checkFailed, .noRelease, .notPublished, .modelUnavailable, .modelPaused:
+        return descriptorDefault
       }
     }
 

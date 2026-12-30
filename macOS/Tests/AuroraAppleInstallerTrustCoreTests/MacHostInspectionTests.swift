@@ -108,7 +108,10 @@
       } else {
         XCTAssertTrue(result.identity.chip.hasPrefix("Apple M"))
       }
-      XCTAssertTrue(result.identity.deviceIdentifier.hasPrefix("apple,j"))
+      let target = try SysctlHardwarePropertyReader().string(named: "hw.targettype")
+        .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      XCTAssertEqual(
+        result.identity.deviceIdentifier, target.hasPrefix("apple,") ? target : "apple,\(target)")
       XCTAssertFalse(result.macOSVersion.isEmpty)
       XCTAssertTrue(result.storage.isInternal)
       XCTAssertGreaterThan(result.storage.containerSizeBytes, 0)

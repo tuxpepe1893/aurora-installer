@@ -492,7 +492,7 @@ struct AuroraAppleInstallerApp: App {
       AuroraWelcomeView(
         selection: $selection, device: .inspect(isSimulation: isSimulation),
         channel: selectedChannel,
-        availability: isSimulation ? nil : selectedChannel.flatMap { menuAvailability[$0] },
+        availability: isSimulation ? [:] : menuAvailability,
         distributions: InstallerFlavour.current.offered(
           from: Self.installable(DeveloperMode.distributions(isOn: developerMode)))
       ) {

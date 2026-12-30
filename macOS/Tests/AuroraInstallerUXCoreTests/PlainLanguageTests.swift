@@ -466,8 +466,10 @@
 
     func testTheChoosePageSaysWhenAChannelHasNoBuild() {
       func line(_ availability: ReleaseChannelAvailability?) -> String? {
-        PlainLanguage.channelHasNoBuild(
-          .edge, of: "Debian Testing", desktop: "GNOME", availability: availability)
+        var report: [ReleaseChannel: ReleaseChannelAvailability] = [.rc: .available]
+        report[.edge] = availability
+        return PlainLanguage.channelHasNoBuild(
+          .edge, of: "Debian Testing", desktop: "GNOME", availability: report)
       }
       XCTAssertEqual(
         line(.notPublished),
@@ -483,6 +485,55 @@
       XCTAssertNil(line(.available))
       XCTAssertNil(line(.checkFailed(.network)))
       XCTAssertNil(line(.checkFailed(.verification)))
+    }
+
+    func testChooserDoesNotSuggestSwitchingWhenEveryReleaseIsUnavailable() {
+      let held = ReleaseChannelAvailability.modelUnavailable(
+        supportedDeviceIdentifiers: ["apple,j516c"])
+      var report: [ReleaseChannel: ReleaseChannelAvailability] = [
+        .stable: .noRelease, .rc: held, .testing: held, .edge: .notPublished,
+      ]
+      func notice(_ channel: ReleaseChannel) -> String? {
+        PlainLanguage.channelHasNoBuild(
+          channel, of: "Arch Linux ARM", desktop: "KDE Plasma", availability: report)
+      }
+      let unavailable =
+        "No release channel offers Arch Linux ARM with KDE Plasma for this Mac yet. Check again later."
+      for channel in ReleaseChannel.allCases {
+        XCTAssertEqual(notice(channel), unavailable)
+      }
+      report[.testing] = nil
+      XCTAssertNotEqual(notice(.rc), unavailable)
+      for reason in [ReleaseChannelCheckFailure.network, .verification] {
+        report[.testing] = .checkFailed(reason)
+        XCTAssertNotEqual(notice(.rc), unavailable)
+      }
+      report[.testing] = .available
+      XCTAssertNil(notice(.testing))
+      XCTAssertTrue(notice(.rc)?.contains("Choose another channel") == true)
+    }
+
+    func testChooserIdentifiesAPausedMacEvenOnAnEmptyChannelUntilAReleaseIsAvailable() throws {
+      let paused = ReleaseChannelAvailability.modelPaused(deviceIdentifier: "apple,j514m")
+      var report: [ReleaseChannel: ReleaseChannelAvailability] = [
+        .stable: .noRelease, .rc: paused, .testing: paused, .edge: .notPublished,
+      ]
+      func notice(_ channel: ReleaseChannel) -> String? {
+        PlainLanguage.channelHasNoBuild(
+          channel, of: "Arch Linux ARM", desktop: "KDE Plasma", availability: report)
+      }
+      for channel in ReleaseChannel.allCases {
+        let message = try XCTUnwrap(notice(channel))
+        XCTAssertTrue(message.contains("J514M"))
+        XCTAssertTrue(message.contains("M3 Max"))
+        XCTAssertTrue(message.contains(PlainLanguage.channelMenuCheckAgain))
+        XCTAssertFalse(message.contains("Choose another channel"))
+      }
+      report[.testing] = .checkFailed(.network)
+      XCTAssertFalse(try XCTUnwrap(notice(.rc)).contains("all channels"))
+      report[.testing] = .available
+      XCTAssertTrue(try XCTUnwrap(notice(.rc)).contains("Nightly"))
+      XCTAssertNil(notice(.testing))
     }
 
     func testAllFourPublicChannelsAppearInOrderAndStaySelectable() {

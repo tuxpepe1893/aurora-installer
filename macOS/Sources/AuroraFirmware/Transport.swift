@@ -312,6 +312,7 @@ struct HTTPExchange: Sendable {
       do {
         return try await attempt()
       } catch {
+        try Task.checkCancellation()
         guard TransientTransport.isTransient(error), waited < TransientTransport.delays.count
         else { throw error }
         FirmwareTransferLog.note(

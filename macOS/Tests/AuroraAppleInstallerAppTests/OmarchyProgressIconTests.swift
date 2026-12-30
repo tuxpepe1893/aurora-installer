@@ -1,9 +1,38 @@
 #if os(macOS)
+  import AuroraInstallerUXCore
   import XCTest
   @testable import AuroraAppleInstallerApp
 
   @MainActor
   final class OmarchyProgressIconTests: XCTestCase {
+    func testReduceMotionStillShowsLongResizeGuidance() {
+      let entry = Date(timeIntervalSince1970: 1_000)
+      let progress = InstallProgressDisplay(
+        phaseTitle: PlainLanguage.installMakingRoomStep, stepIndex: 0,
+        stepFractions: [0], stepLabels: [PlainLanguage.installMakingRoomStep],
+        feed: [], degraded: false, startedAt: entry.addingTimeInterval(-30),
+        makingRoomStartedAt: entry)
+      let view = OmarchyInstallingView(progress: progress, targetName: "Omarchy")
+      XCTAssertEqual(
+        view.guidance(at: entry, reduceMotion: true), PlainLanguage.installResizePauseNote)
+      for reduced in [true, false] {
+        XCTAssertEqual(
+          view.guidance(at: entry.addingTimeInterval(61), reduceMotion: reduced),
+          PlainLanguage.installResizeSlowReassurance)
+      }
+    }
+
+    func testReduceMotionKeepsOrdinaryTipsStill() {
+      let start = Date(timeIntervalSince1970: 100)
+      let progress = InstallProgressDisplay(
+        phaseTitle: "Installing", stepIndex: 0, stepFractions: [0], stepLabels: ["Installing"],
+        feed: [], degraded: false, startedAt: start)
+      let view = OmarchyInstallingView(progress: progress, targetName: "Omarchy")
+      let later = start.addingTimeInterval(24)
+      XCTAssertEqual(view.guidance(at: later, reduceMotion: true), view.strings.tipLine(at: 0))
+      XCTAssertEqual(view.guidance(at: later, reduceMotion: false), view.strings.tipLine(at: 24))
+    }
+
     func testUnitTraceMatchesUpstream15x15MaskExactly() {
       let trace = OmarchyProgressIconTrace.unit
       XCTAssertEqual(trace.resolution, 15)

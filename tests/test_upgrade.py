@@ -1291,6 +1291,146 @@ class FlowTests(unittest.TestCase):
                     path.unlink()
             self.assertEqual(self._run(env, ["--check"])[0], 0)
 
+    def test_system_fw_version_beta_and_rc_floor(self):
+        for sys_fw in ("27.2.0", "27.3", "27.2.1 beta", "27.3 beta", "27.4 beta", "27.4 beta 2",
+                       "27.4 beta2", "27.4 RC", "27.4 RC 2"):
+            with self.subTest(allowed=sys_fw), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp, sys_fw=sys_fw)
+                rc, text = self._run(env, ["--check"])
+                self.assertEqual(rc, 0)
+                self.assertIn(f"System firmware  {sys_fw}", text)
+
+        for sys_fw, displayed in (
+            ("27.0", "27.0"),
+            ("27.2 beta", "27.2 beta"),
+            ("27.2.0 beta", "27.2.0 beta"),
+            ("27.2 RC", "27.2 RC"),
+            ("26.3 beta2", "26.3 beta2"),
+            ("15.1 beta ", "15.1 beta"),
+        ):
+            with self.subTest(refused=sys_fw), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp, sys_fw=sys_fw)
+                with self.assertRaises(UG.Stop) as ctx:
+                    self._run(env, ["--check"])
+                self.assertIn(f"the system firmware is {displayed}", str(ctx.exception))
+                self.assertIn(f"needs at least {UG.TARGET}", str(ctx.exception))
+
+        # Legacy asahi,system-fw-version beta string works on its own and when matching aurora,.
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp, sys_fw="27.4 beta")
+            (env.chosen / "asahi,system-fw-version").write_bytes(b"27.4 beta\0")
+            self.assertEqual(self._run(env, ["--check"])[0], 0)
+            (env.chosen / "aurora,system-fw-version").unlink()
+            self.assertEqual(self._run(env, ["--check"])[0], 0)
+
+    def test_system_fw_version_unknown_uses_iboot1_fallback_or_diagnostics(self):
+        # Unknown system-fw-version with iBoot1 meeting the 27.2 floor proceeds.
+        for prop, iboot in (
+            ("aurora,iboot1-version", "mBoot-20457.41.3"),
+            ("aurora,iboot1-version", "mBoot-20457.61.4"),
+            ("aurora,iboot1-version", "mBoot-20457.80.49.0.1"),
+            ("aurora,iboot1-version", "iBoot-20457.41.3"),
+            ("asahi,iboot1-version", "mBoot-20457.61.4"),
+        ):
+            with self.subTest(allowed=iboot, prop=prop), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp, sys_fw="unknown")
+                (env.chosen / prop).write_bytes(iboot.encode() + b"\0")
+                rc, text = self._run(env, ["--check"])
+                self.assertEqual(rc, 0)
+                self.assertIn(f"System firmware  unknown (iboot1-version: {iboot})", text)
+
+        # Unknown system-fw-version with older iBoot1 is refused cleanly.
+        for iboot in ("mBoot-20457.41.2", "mBoot-20457.40.99", "mBoot-20457.1.29",
+                      "mBoot-18000.161.10", "iBoot-13822.81.10"):
+            with self.subTest(older=iboot), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp, sys_fw="unknown")
+                (env.chosen / "aurora,iboot1-version").write_bytes(iboot.encode() + b"\0")
+                with self.assertRaises(UG.Stop) as ctx:
+                    self._run(env, ["--check"])
+                msg = str(ctx.exception)
+                self.assertIn('system-fw-version="unknown"', msg)
+                self.assertIn(f'iboot1-version="{iboot}"', msg)
+                self.assertIn(f"needs at least {UG.TARGET} ({UG.TARGET_IBOOT})", msg)
+
+        # Missing, "unknown", or unrecognized iboot1-version produces an actionable diagnostic.
+        for iboot, expected_iboot in (
+            (None, "missing"),
+            ("unknown", "unknown"),
+            ("mBoot-20457.41", "mBoot-20457.41"),
+            ("custom-1.2.3", "custom-1.2.3"),
+        ):
+            with self.subTest(unverifiable=iboot), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp, sys_fw="unknown")
+                if iboot is not None:
+                    (env.chosen / "aurora,iboot1-version").write_bytes(iboot.encode() + b"\0")
+                with self.assertRaises(UG.Stop) as ctx:
+                    self._run(env, ["--check"])
+                msg = str(ctx.exception)
+                self.assertIn('system-fw-version="unknown"', msg)
+                self.assertIn(f'iboot1-version="{expected_iboot}"', msg)
+                self.assertIn("Stage 1 and Stage 2 aura", msg)
+                self.assertIn(UG.TARGET_IBOOT, msg)
+
+        # Cancellation must still work when system-fw-version is "unknown" without iboot1-version.
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp, sys_fw="unknown")
+            (env.chosen / "aurora,iboot1-version").write_bytes(b"mBoot-20457.61.4\0")
+            self.assertEqual(self._run(env, ["--stage-only"])[0], 0)
+            (env.chosen / "aurora,iboot1-version").unlink()
+            self.assertEqual(self._run(env, ["--cancel"])[0], 0)
+
+    def test_malformed_and_conflicting_system_fw_and_iboot1_rejected_before_discovery(self):
+        cases = [
+            ("aurora,system-fw-version", b"", "invalid system-fw-version"),
+            ("aurora,system-fw-version", b"27.2 ", "invalid system-fw-version"),
+            ("aurora,system-fw-version", b" 27.2", "invalid system-fw-version"),
+            ("aurora,system-fw-version", b"27.4 beta\n", "invalid system-fw-version"),
+            ("aurora,system-fw-version", b"27.4 alpha", "invalid system-fw-version"),
+            ("aurora,system-fw-version", b"unknown2", "invalid system-fw-version"),
+            ("aurora,system-fw-version", b"beta", "invalid system-fw-version"),
+            ("aurora,os-fw-version", b"27.4 beta", "invalid os-fw-version"),
+            ("asahi,system-fw-version", b"27.4 beta", "conflicting system-fw-version"),
+            ("asahi,system-fw-version", b"unknown", "conflicting system-fw-version"),
+            ("aurora,iboot1-version", b"", "invalid iboot1-version"),
+            ("aurora,iboot1-version", b"mBoot-20457.61.4\0", "invalid iboot1-version"),
+            ("aurora,iboot1-version", b"mBoot-20457.61.4\xff", "cannot read iboot1-version"),
+            ("asahi,iboot1-version", None, "cannot read iboot1-version"),
+        ]
+        for name, value, reason in cases:
+            with self.subTest(name=name, value=value), tempfile.TemporaryDirectory() as tmp:
+                env = FakeEnv(tmp)
+                path = env.chosen / name
+                if value is None:
+                    path.mkdir()
+                else:
+                    path.write_bytes(value + b"\0")
+                with mock.patch.object(UG, "partitions", side_effect=AssertionError("disk discovery")):
+                    for argv in (["--check"], [], ["--cancel"]):
+                        with self.subTest(argv=argv), self.assertRaisesRegex(UG.Stop, reason):
+                            self._run(env, argv)
+
+        # Conflicting aurora, and asahi, iboot1-version stops before disk discovery.
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp, sys_fw="unknown")
+            (env.chosen / "aurora,iboot1-version").write_bytes(b"mBoot-20457.61.4\0")
+            (env.chosen / "asahi,iboot1-version").write_bytes(b"mBoot-18000.161.10\0")
+            with mock.patch.object(UG, "partitions", side_effect=AssertionError("disk discovery")):
+                for argv in (["--check"], [], ["--cancel"]):
+                    with self.assertRaisesRegex(UG.Stop, "conflicting iboot1-version"):
+                        self._run(env, argv)
+
+    def test_target_iboot_matches_policy_minimum_for_target(self):
+        source = (REPO / "macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift").read_text()
+        match = re.search(r'#"""\n(.*?)\n\s*"""#', source, re.DOTALL)
+        self.assertIsNotNone(match)
+        policy = json.loads(match.group(1))
+        universal = [
+            entry for entry in policy["firmware"]
+            if entry.get("version") == UG.TARGET and entry.get("pin", {}).get("build") == "26B123"
+        ]
+        self.assertEqual(len(universal), 1)
+        self.assertEqual(UG.TARGET_IBOOT, universal[0]["minimumBoot"])
+
     def test_check_refuses_already_upgraded(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = FakeEnv(tmp, os_fw="27.2")
